@@ -1,1 +1,0 @@
-# Aether FastAPI application package
