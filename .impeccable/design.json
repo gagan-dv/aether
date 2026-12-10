@@ -1,0 +1,475 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-10T16:25:00Z",
+  "title": "Design System: Aether Desktop",
+  "extensions": {
+    "colorMeta": {
+      "safety-amber": {
+        "role": "primary",
+        "displayName": "Safety Amber",
+        "canonical": "#e5a033",
+        "description": "Primary operational signal (--signal-amber) for active GPU sharing interlocks, primary auth CTAs, focus rings, carets, live shared VRAM segments, and In Use / Stopped badges.",
+        "tonalRamp": [
+          "oklch(15% 0.032 73.9)",
+          "oklch(26% 0.053 73.9)",
+          "oklch(38% 0.078 73.9)",
+          "oklch(50% 0.102 73.9)",
+          "oklch(62% 0.126 73.9)",
+          "oklch(74% 0.111 73.9)",
+          "oklch(85% 0.088 73.9)",
+          "oklch(95% 0.038 73.9)"
+        ]
+      },
+      "amber-hover": {
+        "role": "primary",
+        "displayName": "Amber Hover",
+        "canonical": "#eeb14c",
+        "description": "Fine-pointer hover highlight (--signal-amber-hover) on .btn-primary and .kill-switch-btn.is-enabled.",
+        "tonalRamp": [
+          "oklch(15% 0.031 77.0)",
+          "oklch(26% 0.053 77.0)",
+          "oklch(38% 0.077 77.0)",
+          "oklch(50% 0.101 77.0)",
+          "oklch(62% 0.125 77.0)",
+          "oklch(74% 0.105 77.0)",
+          "oklch(85% 0.083 77.0)",
+          "oklch(95% 0.041 77.0)"
+        ]
+      },
+      "phosphor-sage": {
+        "role": "secondary",
+        "displayName": "Phosphor Sage",
+        "canonical": "#38b27b",
+        "description": "Healthy readiness signal (--signal-sage) for free VRAM headroom segments, Online · Ready status, Available peers, Running jobs, Node Ready pill, and Copied confirmation.",
+        "tonalRamp": [
+          "oklch(15% 0.034 159.6)",
+          "oklch(26% 0.057 159.6)",
+          "oklch(38% 0.083 159.6)",
+          "oklch(50% 0.109 159.6)",
+          "oklch(62% 0.128 159.6)",
+          "oklch(74% 0.104 159.6)",
+          "oklch(85% 0.083 159.6)",
+          "oklch(95% 0.063 159.6)"
+        ]
+      },
+      "crisp-crimson": {
+        "role": "tertiary",
+        "displayName": "Crisp Crimson",
+        "canonical": "#ef6461",
+        "description": "Error and failure signal (--signal-crimson) for invalid input borders, field validation copy, .form-alert banners, and Failed job badges.",
+        "tonalRamp": [
+          "oklch(15% 0.060 24.1)",
+          "oklch(26% 0.101 24.1)",
+          "oklch(38% 0.138 24.1)",
+          "oklch(50% 0.169 24.1)",
+          "oklch(62% 0.164 24.1)",
+          "oklch(74% 0.133 24.1)",
+          "oklch(85% 0.078 24.1)",
+          "oklch(95% 0.024 24.1)"
+        ]
+      },
+      "slate-canvas": {
+        "role": "neutral",
+        "displayName": "Slate Canvas",
+        "canonical": "#0c0e11",
+        "description": "Root Electron BrowserWindow and workspace canvas (--bg-canvas), focused input surface, scrollbar track, and inverse ink (--text-inverse) on amber CTAs.",
+        "tonalRamp": [
+          "oklch(15% 0.003 258.4)",
+          "oklch(26% 0.004 258.4)",
+          "oklch(38% 0.006 258.4)",
+          "oklch(50% 0.007 258.4)",
+          "oklch(62% 0.007 258.4)",
+          "oklch(74% 0.006 258.4)",
+          "oklch(85% 0.004 258.4)",
+          "oklch(95% 0.003 258.4)"
+        ]
+      },
+      "recessed-well": {
+        "role": "neutral",
+        "displayName": "Recessed Well",
+        "canonical": "#0e1116",
+        "description": "Sunken control surface (--bg-recessed) for inputs, secondary/paused buttons, issued Aether ID well, mode tags, panel counters, empty icon frames, and skeletons.",
+        "tonalRamp": [
+          "oklch(15% 0.005 260.6)",
+          "oklch(26% 0.007 260.6)",
+          "oklch(38% 0.009 260.6)",
+          "oklch(50% 0.011 260.6)",
+          "oklch(62% 0.011 260.6)",
+          "oklch(74% 0.009 260.6)",
+          "oklch(85% 0.007 260.6)",
+          "oklch(95% 0.005 260.6)"
+        ]
+      },
+      "ash-plate": {
+        "role": "neutral",
+        "displayName": "Ash Plate",
+        "canonical": "#111419",
+        "description": "Primary surface plate (--bg-plate) for .auth-plate, 236px .sidebar, .workspace-meta, .interlock-card, .panel-card, and copy buttons.",
+        "tonalRamp": [
+          "oklch(15% 0.005 260.7)",
+          "oklch(26% 0.007 260.7)",
+          "oklch(38% 0.009 260.7)",
+          "oklch(50% 0.011 260.7)",
+          "oklch(62% 0.011 260.7)",
+          "oklch(74% 0.009 260.7)",
+          "oklch(85% 0.007 260.7)",
+          "oklch(95% 0.005 260.7)"
+        ]
+      },
+      "hover-slate": {
+        "role": "neutral",
+        "displayName": "Hover Slate",
+        "canonical": "#181d25",
+        "description": "Fine-pointer hover fill (--bg-hover) on secondary buttons, copy controls, logout button, paused kill-switch, and panel preview toggle.",
+        "tonalRamp": [
+          "oklch(15% 0.008 259.7)",
+          "oklch(26% 0.011 259.7)",
+          "oklch(38% 0.014 259.7)",
+          "oklch(50% 0.017 259.7)",
+          "oklch(62% 0.016 259.7)",
+          "oklch(74% 0.013 259.7)",
+          "oklch(85% 0.011 259.7)",
+          "oklch(95% 0.008 259.7)"
+        ]
+      },
+      "active-plate": {
+        "role": "neutral",
+        "displayName": "Active Plate",
+        "canonical": "#1a2029",
+        "description": "Active sidebar navigation highlight (--bg-active) applied to the current Home route button.",
+        "tonalRamp": [
+          "oklch(15% 0.009 258.4)",
+          "oklch(26% 0.012 258.4)",
+          "oklch(38% 0.016 258.4)",
+          "oklch(50% 0.019 258.4)",
+          "oklch(62% 0.018 258.4)",
+          "oklch(74% 0.015 258.4)",
+          "oklch(85% 0.012 258.4)",
+          "oklch(95% 0.009 258.4)"
+        ]
+      },
+      "segment-idle": {
+        "role": "neutral",
+        "displayName": "Idle Segment",
+        "canonical": "#1e242e",
+        "description": "Base background token (--bg-segment-idle) for inactive VRAM bar cells before live or free state classes apply.",
+        "tonalRamp": [
+          "oklch(15% 0.010 260.6)",
+          "oklch(26% 0.013 260.6)",
+          "oklch(38% 0.017 260.6)",
+          "oklch(50% 0.020 260.6)",
+          "oklch(62% 0.020 260.6)",
+          "oklch(74% 0.016 260.6)",
+          "oklch(85% 0.013 260.6)",
+          "oklch(95% 0.010 260.6)"
+        ]
+      },
+      "hairline-subtle": {
+        "role": "neutral",
+        "displayName": "Subtle Hairline",
+        "canonical": "#1b2028",
+        "description": "Low-contrast 1px structural hairline (--border-subtle) dividing table rows, auth headers/footers, metric bands, and sidebar sections.",
+        "tonalRamp": [
+          "oklch(15% 0.008 259.8)",
+          "oklch(26% 0.011 259.8)",
+          "oklch(38% 0.014 259.8)",
+          "oklch(50% 0.017 259.8)",
+          "oklch(62% 0.016 259.8)",
+          "oklch(74% 0.013 259.8)",
+          "oklch(85% 0.010 259.8)",
+          "oklch(95% 0.008 259.8)"
+        ]
+      },
+      "hairline-default": {
+        "role": "neutral",
+        "displayName": "Default Hairline",
+        "canonical": "#222730",
+        "description": "Primary 1px structural border (--border-default) framing cards, panels, sidebar, inputs, tables, and neutral badges.",
+        "tonalRamp": [
+          "oklch(15% 0.009 262.2)",
+          "oklch(26% 0.011 262.2)",
+          "oklch(38% 0.015 262.2)",
+          "oklch(50% 0.018 262.2)",
+          "oklch(62% 0.017 262.2)",
+          "oklch(74% 0.014 262.2)",
+          "oklch(85% 0.011 262.2)",
+          "oklch(95% 0.009 262.2)"
+        ]
+      },
+      "hairline-strong": {
+        "role": "neutral",
+        "displayName": "Strong Hairline",
+        "canonical": "#303744",
+        "description": "Emphasized 1px hairline (--border-strong) for hovered inputs/buttons, paused kill-switch, issued ID box, and link underlines.",
+        "tonalRamp": [
+          "oklch(15% 0.012 262.8)",
+          "oklch(26% 0.016 262.8)",
+          "oklch(38% 0.020 262.8)",
+          "oklch(50% 0.024 262.8)",
+          "oklch(62% 0.024 262.8)",
+          "oklch(74% 0.019 262.8)",
+          "oklch(85% 0.015 262.8)",
+          "oklch(95% 0.012 262.8)"
+        ]
+      },
+      "bone-chalk": {
+        "role": "neutral",
+        "displayName": "Bone-Chalk Ink",
+        "canonical": "#eceff4",
+        "description": "Primary ink (--text-primary) for headings, device names, metric readouts, primary table cells, and BrandMark chevron.",
+        "tonalRamp": [
+          "oklch(15% 0.003 260.7)",
+          "oklch(26% 0.005 260.7)",
+          "oklch(38% 0.006 260.7)",
+          "oklch(50% 0.007 260.7)",
+          "oklch(62% 0.007 260.7)",
+          "oklch(74% 0.006 260.7)",
+          "oklch(85% 0.005 260.7)",
+          "oklch(95% 0.003 260.7)"
+        ]
+      },
+      "ash-secondary": {
+        "role": "neutral",
+        "displayName": "Ash Secondary",
+        "canonical": "#9aa4b5",
+        "description": "Secondary ink (--text-secondary) for subtitles, labels, metric labels, idle nav items, mode tags, and paused worker status.",
+        "tonalRamp": [
+          "oklch(15% 0.013 261.1)",
+          "oklch(26% 0.017 261.1)",
+          "oklch(38% 0.022 261.1)",
+          "oklch(50% 0.027 261.1)",
+          "oklch(62% 0.026 261.1)",
+          "oklch(74% 0.021 261.1)",
+          "oklch(85% 0.017 261.1)",
+          "oklch(95% 0.013 261.1)"
+        ]
+      },
+      "slate-muted": {
+        "role": "neutral",
+        "displayName": "Slate Muted",
+        "canonical": "#7c8596",
+        "description": "Muted and disabled ink (--text-muted / --text-disabled) for table headers, timestamps, RTT sublines, stub routes, and paused local VRAM segments.",
+        "tonalRamp": [
+          "oklch(15% 0.013 263.2)",
+          "oklch(26% 0.017 263.2)",
+          "oklch(38% 0.022 263.2)",
+          "oklch(50% 0.027 263.2)",
+          "oklch(62% 0.026 263.2)",
+          "oklch(74% 0.022 263.2)",
+          "oklch(85% 0.017 263.2)",
+          "oklch(95% 0.013 263.2)"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "Auth headings (.auth-heading) and workspace header title (.workspace-title)."
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "Brand wordmark (.brand-name) and local GPU device title (.gpu-device-name)."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Base UI copy, form inputs, navigation items, panel titles, and primary CTA buttons."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Field labels, secondary/copy buttons, GPU architecture metadata, and compact pill/table metadata."
+      },
+      "mono-id": {
+        "displayName": "Mono ID",
+        "purpose": "Issued Aether ID confirmation code (.issued-id-value) with 0.04em tracking and tabular numerals."
+      },
+      "mono-data": {
+        "displayName": "Mono Data",
+        "purpose": "Tabular telemetry (.metric-value, .metric-sub, .sidebar-id-text, .panel-count, .mode-tag, worker names, RTT ms, VRAM MB, util %, timestamps)."
+      }
+    },
+    "shadows": [
+      {
+        "name": "shadow-auth",
+        "value": "0 18px 42px rgba(0, 0, 0, 0.45)",
+        "purpose": "Grounds the centered 420px .auth-plate above the #0c0e11 stage; authenticated workspace cards remain flat (box-shadow: none)."
+      }
+    ],
+    "motion": [
+      {
+        "name": "duration-fast",
+        "value": "140ms",
+        "purpose": "Active tactile scale(0.97) press feedback and interactive button, link, and input state transitions."
+      },
+      {
+        "name": "duration-base",
+        "value": "160ms",
+        "purpose": "@starting-style opacity and 4px translateY entry for .issued-panel confirmation."
+      },
+      {
+        "name": "duration-interlock",
+        "value": "120ms",
+        "purpose": "Interlock tally, kill-switch, VRAM segment color shifts, and reduced-motion .issued-panel opacity fade."
+      },
+      {
+        "name": "ease-out",
+        "value": "cubic-bezier(0.23, 1, 0.32, 1)",
+        "purpose": "Exponential ease-out curve for :active press transforms and @starting-style entrance."
+      },
+      {
+        "name": "ease-hover",
+        "value": "ease",
+        "purpose": "Color, background, and border transitions gated inside @media (hover: hover) and (pointer: fine)."
+      },
+      {
+        "name": "spinner-cycle",
+        "value": "650ms linear infinite",
+        "purpose": "Loader2 rotation during Login/Register submission (disabled under prefers-reduced-motion)."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "window-default",
+        "value": "1280px",
+        "purpose": "Default Electron BrowserWindow width (1280x800, zoomFactor 1.0, visual zoom limits 1-1)."
+      },
+      {
+        "name": "panels-collapse",
+        "value": "1120px",
+        "purpose": "max-width: 1120px — collapses .interlock-metrics to 2 columns and .dashboard-panels to 1 column (min-height 290px)."
+      },
+      {
+        "name": "window-min",
+        "value": "960px",
+        "purpose": "Electron BrowserWindow minWidth (960x680)."
+      },
+      {
+        "name": "rail-collapse",
+        "value": "820px",
+        "purpose": "max-width: 820px — converts 236px left .sidebar into a full-width top bar with wrapping horizontal nav."
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "High-contrast #e5a033 safety amber primary CTA with #0c0e11 ink for Sign in, Create Node Account, and Continue to Home.",
+      "html": "<div class=\"ds-btn-stage\"><button class=\"ds-btn-primary\" type=\"button\"><span>Continue to Home</span><svg width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M5 12h14\"/><path d=\"m12 5 7 7-7 7\"/></svg></button><button class=\"ds-btn-primary\" type=\"button\" disabled><span>Signing in...</span></button></div>",
+      "css": ".ds-btn-stage { display: flex; flex-wrap: wrap; gap: 10px; padding: 14px; background: var(--bg-plate, #111419); border: 1px solid var(--border-default, #222730); border-radius: var(--radius-lg, 8px); } .ds-btn-primary { height: 36px; padding: 0 16px; border: none; border-radius: var(--radius-md, 6px); background-color: var(--signal-amber, #e5a033); color: var(--text-inverse, #0c0e11); font-family: var(--font-sans, 'Inter', sans-serif); font-size: 13px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center; gap: 8px; cursor: pointer; transition: background-color var(--duration-fast, 140ms) var(--ease-hover, ease), opacity var(--duration-fast, 140ms) var(--ease-hover, ease), transform var(--duration-fast, 140ms) var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)); } .ds-btn-primary:hover:not(:disabled) { background-color: var(--signal-amber-hover, #eeb14c); } .ds-btn-primary:active:not(:disabled) { transform: scale(0.97); } .ds-btn-primary:focus-visible { outline: 2px solid var(--signal-amber, #e5a033); outline-offset: 2px; } .ds-btn-primary:disabled { opacity: 0.55; cursor: not-allowed; }"
+    },
+    {
+      "name": "Secondary & Demo Buttons",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Recessed #0e1116 secondary controls (including disabled 28px New Training Job stub) paired with amber-tinted Fill demo node button.",
+      "html": "<div class=\"ds-sec-stage\"><button class=\"ds-demo-btn\" type=\"button\">Fill demo node</button><button class=\"ds-btn-secondary\" type=\"button\">Inspect node</button><button class=\"ds-btn-secondary ds-panel-stub\" type=\"button\" disabled><svg width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M5 12h14\"/><path d=\"M12 5v14\"/></svg><span>New Training Job</span></button></div>",
+      "css": ".ds-sec-stage { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 14px; background: var(--bg-plate, #111419); border: 1px solid var(--border-default, #222730); border-radius: var(--radius-lg, 8px); } .ds-btn-secondary { height: 34px; padding: 0 12px; border-radius: var(--radius-md, 6px); background-color: var(--bg-recessed, #0e1116); border: 1px solid var(--border-default, #222730); color: var(--text-primary, #eceff4); font-family: var(--font-sans, 'Inter', sans-serif); font-size: 12px; font-weight: 500; display: inline-flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap; cursor: pointer; transition: border-color var(--duration-fast, 140ms) var(--ease-hover, ease), background-color var(--duration-fast, 140ms) var(--ease-hover, ease), transform var(--duration-fast, 140ms) var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)); } .ds-btn-secondary:hover:not(:disabled) { background-color: var(--bg-hover, #181d25); border-color: var(--border-strong, #303744); } .ds-btn-secondary:active:not(:disabled) { transform: scale(0.97); } .ds-btn-secondary:focus-visible { outline: 2px solid var(--signal-amber, #e5a033); outline-offset: 2px; } .ds-btn-secondary:disabled { color: var(--text-disabled, #7c8596); border-color: var(--border-subtle, #1b2028); cursor: not-allowed; } .ds-panel-stub { height: 28px; padding: 0 9px; font-size: 11.5px; } .ds-demo-btn { font-family: var(--font-sans, 'Inter', sans-serif); font-size: 11px; font-weight: 500; color: var(--signal-amber, #e5a033); padding: 4px 8px; border-radius: var(--radius-sm, 4px); border: 1px solid var(--signal-amber-border, rgba(229, 160, 51, 0.38)); background: var(--signal-amber-dim, rgba(229, 160, 51, 0.14)); cursor: pointer; transition: background-color var(--duration-fast, 140ms) var(--ease-hover, ease), transform var(--duration-fast, 140ms) var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)); } .ds-demo-btn:hover { background: rgba(229, 160, 51, 0.22); } .ds-demo-btn:active { transform: scale(0.97); }"
+    },
+    {
+      "name": "Provider Interlock & Kill-Switch",
+      "kind": "custom",
+      "refersTo": "kill-switch-enabled",
+      "description": "Signature Hardware Interlock Card pairing SHARING ENABLED tally, 196px local GPU kill-switch, 24-segment VRAM allocation bar, and 4-column telemetry.",
+      "html": "<section class=\"ds-interlock\"><div class=\"ds-interlock-header\"><div class=\"ds-interlock-id\"><span class=\"ds-tally ds-is-on\"><svg width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z\"/><path d=\"m9 12 2 2 4-4\"/></svg><span>SHARING ENABLED</span></span><span class=\"ds-gpu-name\">NVIDIA GeForce RTX 4090</span><span class=\"ds-gpu-spec\">24 GB GDDR6X &middot; PCIe 4.0 &middot; CUDA 12.4</span></div><button type=\"button\" class=\"ds-kill-btn ds-is-on\" aria-pressed=\"true\"><svg width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.1\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M12 2v10\"/><path d=\"M18.4 6.6a9 9 0 1 1-12.77.04\"/></svg><span>Disable GPU Sharing</span></button></div><div class=\"ds-vram-bar\" role=\"img\" aria-label=\"Local VRAM allocation: 19,456 / 24,576 MB\"><span class=\"ds-seg ds-live\"></span><span class=\"ds-seg ds-live\"></span><span class=\"ds-seg ds-live\"></span><span class=\"ds-seg ds-live\"></span><span class=\"ds-seg ds-live\"></span><span class=\"ds-seg ds-free\"></span><span class=\"ds-seg ds-free\"></span><span class=\"ds-seg ds-free\"></span><span class=\"ds-seg ds-free\"></span><span class=\"ds-seg ds-free\"></span><span class=\"ds-seg ds-free\"></span><span class=\"ds-seg ds-free\"></span><span class=\"ds-seg ds-free\"></span><span class=\"ds-seg ds-free\"></span><span class=\"ds-seg ds-free\"></span><span class=\"ds-seg ds-free\"></span><span class=\"ds-seg ds-free\"></span><span class=\"ds-seg ds-free\"></span><span class=\"ds-seg ds-free\"></span><span class=\"ds-seg ds-free\"></span><span class=\"ds-seg ds-free\"></span><span class=\"ds-seg ds-free\"></span><span class=\"ds-seg ds-free\"></span><span class=\"ds-seg ds-free\"></span></div><div class=\"ds-metrics\"><div class=\"ds-mcell\"><span class=\"ds-mlbl\">Available / Total VRAM</span><span class=\"ds-mval\">19,456 / 24,576 MB</span><span class=\"ds-msub\">19.0 / 24.0 GB free</span></div><div class=\"ds-mcell\"><span class=\"ds-mlbl\">GPU Utilization</span><span class=\"ds-mval\">12%</span><span class=\"ds-msub\">41&deg;C core temp</span></div><div class=\"ds-mcell\"><span class=\"ds-mlbl\">Worker Status</span><span class=\"ds-wstatus\">Online &middot; Ready</span><span class=\"ds-msub\">Accepting trusted peers</span></div><div class=\"ds-mcell\"><span class=\"ds-mlbl\">Local Worker</span><span class=\"ds-mval\">worker-aarav-01</span><span class=\"ds-msub\">Peer listen :8443</span></div></div></section>",
+      "css": ".ds-interlock { width: 100%; max-width: 780px; box-sizing: border-box; background-color: var(--bg-plate, #111419); border: 1px solid var(--border-default, #222730); border-radius: var(--radius-lg, 8px); padding: 18px 22px; display: flex; flex-direction: column; gap: 14px; font-family: var(--font-sans, 'Inter', sans-serif); } .ds-interlock-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; } .ds-interlock-id { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; } .ds-tally { width: 164px; height: 26px; padding: 0 10px; border-radius: var(--radius-sm, 4px); font-size: 11px; font-weight: 600; letter-spacing: 0.04em; display: inline-flex; align-items: center; justify-content: center; gap: 6px; background: var(--signal-amber-dim, rgba(229, 160, 51, 0.14)); border: 1px solid var(--signal-amber-border, rgba(229, 160, 51, 0.38)); color: var(--signal-amber, #e5a033); } .ds-gpu-name { font-size: 15px; font-weight: 600; color: var(--text-primary, #eceff4); } .ds-gpu-spec { font-size: 12px; color: var(--text-secondary, #9aa4b5); } .ds-kill-btn { width: 196px; height: 36px; padding: 0 14px; border-radius: var(--radius-md, 6px); font-family: inherit; font-size: 12.5px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center; gap: 8px; background-color: var(--signal-amber, #e5a033); color: var(--text-inverse, #0c0e11); border: 1px solid var(--signal-amber, #e5a033); cursor: pointer; transition: background-color 120ms ease, transform var(--duration-fast, 140ms) var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)); } .ds-kill-btn:hover { background-color: var(--signal-amber-hover, #eeb14c); } .ds-kill-btn:active { transform: scale(0.97); } .ds-kill-btn:focus-visible { outline: 2px solid var(--signal-amber, #e5a033); outline-offset: 2px; } .ds-vram-bar { display: grid; grid-template-columns: repeat(24, minmax(0, 1fr)); gap: 3px; height: 10px; } .ds-seg { height: 100%; border-radius: 1px; background-color: var(--bg-segment-idle, #1e242e); } .ds-seg.ds-live { background-color: var(--signal-amber, #e5a033); } .ds-seg.ds-free { background-color: var(--signal-sage, #38b27b); } .ds-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; padding-top: 12px; border-top: 1px solid var(--border-subtle, #1b2028); } .ds-mcell { display: flex; flex-direction: column; gap: 3px; } .ds-mlbl { font-size: 11.5px; color: var(--text-secondary, #9aa4b5); } .ds-mval { font-family: var(--font-mono, 'JetBrains Mono', monospace); font-variant-numeric: tabular-nums; font-size: 16px; font-weight: 600; color: var(--text-primary, #eceff4); } .ds-wstatus { font-size: 14px; font-weight: 600; color: var(--signal-sage, #38b27b); } .ds-msub { font-family: var(--font-mono, 'JetBrains Mono', monospace); font-variant-numeric: tabular-nums; font-size: 11.5px; color: var(--text-muted, #7c8596); }"
+    },
+    {
+      "name": "Auth Text Field & Alert",
+      "kind": "input",
+      "refersTo": "input-field",
+      "description": "Recessed 36px dark text input shifting to #0c0e11 and #e5a033 focus border, with reserved 16px error slot and crimson form alert.",
+      "html": "<div class=\"ds-field-plate\"><div class=\"ds-fgroup\"><label class=\"ds-flabel\" for=\"ds-email\">Email</label><input id=\"ds-email\" class=\"ds-finput\" type=\"email\" value=\"aarav@aether.dev\" placeholder=\"you@example.com\" /><div class=\"ds-ferror\"></div></div><div class=\"ds-fgroup\"><label class=\"ds-flabel\" for=\"ds-pw\">Password</label><input id=\"ds-pw\" class=\"ds-finput ds-has-error\" type=\"password\" value=\"short\" /><div class=\"ds-ferror\">Password must be at least 8 characters.</div></div><div class=\"ds-falert\"><svg width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"12\" r=\"10\"/><line x1=\"12\" x2=\"12\" y1=\"8\" y2=\"12\"/><line x1=\"12\" x2=\"12.01\" y1=\"16\" y2=\"16\"/></svg><span>Invalid email or password.</span></div></div>",
+      "css": ".ds-field-plate { width: 340px; max-width: 100%; padding: 16px; background: var(--bg-plate, #111419); border: 1px solid var(--border-default, #222730); border-radius: var(--radius-lg, 8px); display: flex; flex-direction: column; gap: 8px; font-family: var(--font-sans, 'Inter', sans-serif); } .ds-fgroup { display: flex; flex-direction: column; gap: 4px; } .ds-flabel { font-size: 12px; font-weight: 500; color: var(--text-secondary, #9aa4b5); } .ds-finput { box-sizing: border-box; width: 100%; height: 36px; padding: 0 11px; background-color: var(--bg-recessed, #0e1116); border: 1px solid var(--border-default, #222730); border-radius: var(--radius-md, 6px); color: var(--text-primary, #eceff4); font-family: inherit; font-size: 13px; caret-color: var(--signal-amber, #e5a033); transition: border-color var(--duration-fast, 140ms) var(--ease-hover, ease), background-color var(--duration-fast, 140ms) var(--ease-hover, ease); } .ds-finput::placeholder { color: var(--text-muted, #7c8596); } .ds-finput:hover:not(:disabled) { border-color: var(--border-strong, #303744); } .ds-finput:focus { outline: none; border-color: var(--signal-amber, #e5a033); background-color: var(--bg-canvas, #0c0e11); } .ds-finput.ds-has-error { border-color: var(--signal-crimson, #ef6461); } .ds-ferror { min-height: 16px; font-size: 11.5px; line-height: 16px; color: var(--signal-crimson, #ef6461); } .ds-falert { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-radius: var(--radius-md, 6px); background: var(--signal-crimson-dim, rgba(239, 100, 97, 0.13)); border: 1px solid var(--signal-crimson-border, rgba(239, 100, 97, 0.36)); color: var(--signal-crimson, #ef6461); font-size: 12px; }"
+    },
+    {
+      "name": "Sidebar Navigation Rail",
+      "kind": "nav",
+      "refersTo": "nav-item-active",
+      "description": "236px persistent left rail with BrandMark + v0.1 tag, active Home route, Soon-tagged stub routes, and amber Copy ID pill.",
+      "html": "<aside class=\"ds-sidebar\"><div><div class=\"ds-sbrand\"><div class=\"ds-blockup\"><svg width=\"20\" height=\"20\" viewBox=\"0 0 20 20\" fill=\"none\" aria-hidden=\"true\"><rect x=\"2\" y=\"2\" width=\"16\" height=\"16\" rx=\"3\" stroke=\"#2F3643\" stroke-width=\"1.5\" fill=\"#0E1116\"/><path d=\"M6.25 14L10 5.5L13.75 14\" stroke=\"#ECEFF4\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><circle cx=\"10\" cy=\"11.5\" r=\"1.5\" fill=\"#E5A033\"/></svg><span class=\"ds-bname\">Aether</span></div><span class=\"ds-envtag\">v0.1</span></div><nav class=\"ds-snav\"><button type=\"button\" class=\"ds-nbtn ds-active\" aria-current=\"page\"><span class=\"ds-nleft\"><svg width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8\"/><path d=\"M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z\"/></svg><span>Home</span></span></button><button type=\"button\" class=\"ds-nbtn ds-stub\" disabled><span class=\"ds-nleft\"><svg width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect x=\"16\" y=\"16\" width=\"6\" height=\"6\" rx=\"1\"/><rect x=\"2\" y=\"16\" width=\"6\" height=\"6\" rx=\"1\"/><rect x=\"9\" y=\"2\" width=\"6\" height=\"6\" rx=\"1\"/><path d=\"M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3\"/><path d=\"M12 12V8\"/></svg><span>Peers &amp; GPUs</span></span><span class=\"ds-soon\">Soon</span></button></nav></div><div class=\"ds-sfoot\"><div class=\"ds-umeta\"><span class=\"ds-uname\">Aarav Mehta</span><span class=\"ds-unode\">aarav-workstation</span></div><div class=\"ds-idpill\"><span class=\"ds-idtxt\">AETH-7K2P-9M4X</span><button type=\"button\" class=\"ds-cpill\"><svg width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect width=\"14\" height=\"14\" x=\"8\" y=\"8\" rx=\"2\" ry=\"2\"/><path d=\"M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2\"/></svg><span>Copy</span></button></div></div></aside>",
+      "css": ".ds-sidebar { width: 236px; box-sizing: border-box; background-color: var(--bg-plate, #111419); border: 1px solid var(--border-default, #222730); border-radius: var(--radius-lg, 8px); padding: 18px 14px; display: flex; flex-direction: column; gap: 20px; font-family: var(--font-sans, 'Inter', sans-serif); } .ds-sbrand { display: flex; align-items: center; justify-content: space-between; padding: 2px 6px 16px; border-bottom: 1px solid var(--border-subtle, #1b2028); } .ds-blockup { display: inline-flex; align-items: center; gap: 9px; } .ds-bname { font-size: 15px; font-weight: 600; letter-spacing: -0.015em; color: var(--text-primary, #eceff4); } .ds-envtag { font-family: var(--font-mono, 'JetBrains Mono', monospace); font-size: 11px; color: var(--text-muted, #7c8596); padding: 2px 7px; border-radius: var(--radius-sm, 4px); border: 1px solid var(--border-default, #222730); background: var(--bg-recessed, #0e1116); } .ds-snav { margin-top: 12px; display: flex; flex-direction: column; gap: 3px; } .ds-nbtn { width: 100%; height: 36px; padding: 0 10px; border-radius: var(--radius-md, 6px); display: flex; align-items: center; justify-content: space-between; font-family: inherit; font-size: 13px; background: none; border: 1px solid transparent; color: var(--text-secondary, #9aa4b5); } .ds-nleft { display: inline-flex; align-items: center; gap: 9px; } .ds-nbtn.ds-active { background-color: var(--bg-active, #1a2029); border-color: var(--border-default, #222730); color: var(--text-primary, #eceff4); font-weight: 500; } .ds-nbtn.ds-stub { color: var(--text-disabled, #7c8596); cursor: not-allowed; } .ds-soon { font-size: 10px; font-weight: 500; padding: 2px 6px; border-radius: var(--radius-sm, 4px); background: var(--bg-recessed, #0e1116); border: 1px solid var(--border-subtle, #1b2028); color: var(--text-muted, #7c8596); } .ds-sfoot { border-top: 1px solid var(--border-subtle, #1b2028); padding-top: 14px; display: flex; flex-direction: column; gap: 10px; } .ds-umeta { display: flex; flex-direction: column; gap: 2px; padding: 0 2px; } .ds-uname { font-size: 13px; font-weight: 600; color: var(--text-primary, #eceff4); } .ds-unode { font-size: 11.5px; color: var(--text-muted, #7c8596); } .ds-idpill { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 8px; background: var(--bg-recessed, #0e1116); border: 1px solid var(--border-default, #222730); border-radius: var(--radius-md, 6px); } .ds-idtxt { font-family: var(--font-mono, 'JetBrains Mono', monospace); font-variant-numeric: tabular-nums; font-size: 11.5px; font-weight: 500; letter-spacing: 0.02em; color: var(--text-primary, #eceff4); } .ds-cpill { min-width: 76px; height: 24px; padding: 0 8px; border-radius: var(--radius-sm, 4px); border: 1px solid var(--border-default, #222730); background: var(--bg-plate, #111419); color: var(--signal-amber, #e5a033); font-family: inherit; font-size: 11px; font-weight: 500; display: inline-flex; align-items: center; justify-content: center; gap: 4px; cursor: pointer; transition: background-color var(--duration-fast, 140ms) var(--ease-hover, ease), border-color var(--duration-fast, 140ms) var(--ease-hover, ease), transform var(--duration-fast, 140ms) var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)); } .ds-cpill:hover { background: var(--bg-hover, #181d25); border-color: var(--border-strong, #303744); } .ds-cpill:active { transform: scale(0.97); }"
+    },
+    {
+      "name": "Issued Aether ID Box",
+      "kind": "card",
+      "refersTo": "copy-button",
+      "description": "Post-registration confirmation box featuring sage Node Ready pill, 18px JetBrains Mono Aether ID, and 88px Copy ID button.",
+      "html": "<div class=\"ds-issued-card\"><div class=\"ds-issued-top\"><span class=\"ds-issued-title\">Aether ID Issued</span><span class=\"ds-node-pill\"><svg width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"12\" r=\"10\"/><path d=\"m9 12 2 2 4-4\"/></svg><span>Node Ready</span></span></div><div class=\"ds-id-box\"><span class=\"ds-id-val\">AETH-7K2P-9M4X</span><button type=\"button\" class=\"ds-copy-btn\"><svg width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect width=\"14\" height=\"14\" x=\"8\" y=\"8\" rx=\"2\" ry=\"2\"/><path d=\"M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2\"/></svg><span>Copy ID</span></button></div></div>",
+      "css": ".ds-issued-card { width: 380px; max-width: 100%; box-sizing: border-box; padding: 18px 20px; background: var(--bg-plate, #111419); border: 1px solid var(--border-default, #222730); border-radius: var(--radius-lg, 8px); display: flex; flex-direction: column; gap: 12px; font-family: var(--font-sans, 'Inter', sans-serif); } .ds-issued-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; } .ds-issued-title { font-size: 16px; font-weight: 600; color: var(--text-primary, #eceff4); } .ds-node-pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: var(--radius-sm, 4px); background: var(--signal-sage-dim, rgba(56, 178, 123, 0.13)); border: 1px solid var(--signal-sage-border, rgba(56, 178, 123, 0.36)); color: var(--signal-sage, #38b27b); font-size: 11.5px; font-weight: 600; } .ds-id-box { background: var(--bg-recessed, #0e1116); border: 1px solid var(--border-strong, #303744); border-radius: var(--radius-md, 6px); padding: 14px; display: flex; align-items: center; justify-content: space-between; gap: 12px; } .ds-id-val { font-family: var(--font-mono, 'JetBrains Mono', monospace); font-variant-numeric: tabular-nums; font-size: 18px; font-weight: 600; letter-spacing: 0.04em; color: var(--text-primary, #eceff4); } .ds-copy-btn { min-width: 88px; height: 32px; padding: 0 10px; border-radius: var(--radius-sm, 4px); background: var(--bg-plate, #111419); border: 1px solid var(--border-default, #222730); color: var(--text-primary, #eceff4); font-family: inherit; font-size: 12px; font-weight: 500; display: inline-flex; align-items: center; justify-content: center; gap: 6px; cursor: pointer; transition: background-color var(--duration-fast, 140ms) var(--ease-hover, ease), border-color var(--duration-fast, 140ms) var(--ease-hover, ease), transform var(--duration-fast, 140ms) var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)); } .ds-copy-btn:hover { background: var(--bg-hover, #181d25); border-color: var(--border-strong, #303744); } .ds-copy-btn:active { transform: scale(0.97); } .ds-copy-btn:focus-visible { outline: 2px solid var(--signal-amber, #e5a033); outline-offset: 2px; }"
+    },
+    {
+      "name": "Status Badges & Mode Tags",
+      "kind": "chip",
+      "refersTo": "button-secondary",
+      "description": "4px-radius operational badges (sage, amber, crimson, neutral) and 54px tabular mode tags (DDP / SINGLE).",
+      "html": "<div class=\"ds-badge-stage\"><span class=\"ds-sbadge ds-sage\">Available</span><span class=\"ds-sbadge ds-amber\">In Use</span><span class=\"ds-sbadge ds-neutral\">Completed</span><span class=\"ds-sbadge ds-amber\">Stopped</span><span class=\"ds-sbadge ds-crimson\">Failed</span><span class=\"ds-mode\">DDP</span><span class=\"ds-mode\">SINGLE</span></div>",
+      "css": ".ds-badge-stage { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 14px; background: var(--bg-plate, #111419); border: 1px solid var(--border-default, #222730); border-radius: var(--radius-lg, 8px); font-family: var(--font-sans, 'Inter', sans-serif); } .ds-sbadge { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: var(--radius-sm, 4px); font-size: 11px; font-weight: 500; border: 1px solid transparent; white-space: nowrap; } .ds-sbadge.ds-sage { color: var(--signal-sage, #38b27b); background: var(--signal-sage-dim, rgba(56, 178, 123, 0.13)); border-color: var(--signal-sage-border, rgba(56, 178, 123, 0.36)); } .ds-sbadge.ds-amber { color: var(--signal-amber, #e5a033); background: var(--signal-amber-dim, rgba(229, 160, 51, 0.14)); border-color: var(--signal-amber-border, rgba(229, 160, 51, 0.38)); } .ds-sbadge.ds-crimson { color: var(--signal-crimson, #ef6461); background: var(--signal-crimson-dim, rgba(239, 100, 97, 0.13)); border-color: var(--signal-crimson-border, rgba(239, 100, 97, 0.36)); } .ds-sbadge.ds-neutral { color: var(--text-secondary, #9aa4b5); background: var(--bg-recessed, #0e1116); border-color: var(--border-default, #222730); } .ds-mode { display: inline-flex; align-items: center; justify-content: center; min-width: 54px; padding: 2px 7px; border-radius: var(--radius-sm, 4px); font-family: var(--font-mono, 'JetBrains Mono', monospace); font-variant-numeric: tabular-nums; font-size: 11px; font-weight: 500; background: var(--bg-recessed, #0e1116); border: 1px solid var(--border-default, #222730); color: var(--text-secondary, #9aa4b5); text-transform: uppercase; }"
+    },
+    {
+      "name": "Dispatch Ledger Panel",
+      "kind": "card",
+      "refersTo": "panel-card",
+      "description": "Shadowless #111419 panel card housing count pill, 108px preview toggle, and fixed-layout peer GPU telemetry table.",
+      "html": "<section class=\"ds-panel\"><header class=\"ds-phead\"><div class=\"ds-ptitle-g\"><h2 class=\"ds-ptitle\">Available Peer GPUs</h2><span class=\"ds-pcount\">3 ready</span></div><button type=\"button\" class=\"ds-ptoggle\"><svg width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49\"/><path d=\"M14.084 14.158a3 3 0 0 1-4.242-4.242\"/><path d=\"M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143\"/><path d=\"m2 2 20 20\"/></svg><span>Empty state</span></button></header><table class=\"ds-table\"><thead><tr><th>Worker</th><th>GPU</th><th class=\"ds-right\">Free VRAM</th><th class=\"ds-right\">Status</th></tr></thead><tbody><tr><td><div class=\"ds-cp ds-mono\">rohan-rig</div><div class=\"ds-cs\">Rohan Kulkarni</div></td><td><div class=\"ds-cp\">RTX 3090 Ti</div><div class=\"ds-cs ds-mono\">14 ms RTT</div></td><td class=\"ds-right ds-mono\">21,120 MB</td><td class=\"ds-right\"><span class=\"ds-bdg-sage\">Available</span></td></tr></tbody></table></section>",
+      "css": ".ds-panel { width: 100%; max-width: 540px; box-sizing: border-box; background-color: var(--bg-plate, #111419); border: 1px solid var(--border-default, #222730); border-radius: var(--radius-lg, 8px); padding: 16px 20px; font-family: var(--font-sans, 'Inter', sans-serif); color: var(--text-primary, #eceff4); } .ds-phead { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-bottom: 12px; border-bottom: 1px solid var(--border-default, #222730); } .ds-ptitle-g { display: flex; align-items: center; gap: 8px; } .ds-ptitle { margin: 0; font-size: 13px; font-weight: 600; color: var(--text-primary, #eceff4); } .ds-pcount { font-family: var(--font-mono, 'JetBrains Mono', monospace); font-variant-numeric: tabular-nums; font-size: 11px; color: var(--text-secondary, #9aa4b5); padding: 2px 7px; border-radius: var(--radius-sm, 4px); background: var(--bg-recessed, #0e1116); border: 1px solid var(--border-subtle, #1b2028); } .ds-ptoggle { min-width: 108px; height: 28px; padding: 0 9px; border-radius: var(--radius-sm, 4px); border: 1px solid var(--border-default, #222730); background: var(--bg-recessed, #0e1116); color: var(--text-secondary, #9aa4b5); font-family: inherit; font-size: 11.5px; font-weight: 500; display: inline-flex; align-items: center; justify-content: center; gap: 5px; cursor: pointer; transition: background-color var(--duration-fast, 140ms) var(--ease-hover, ease), color var(--duration-fast, 140ms) var(--ease-hover, ease), border-color var(--duration-fast, 140ms) var(--ease-hover, ease), transform var(--duration-fast, 140ms) var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)); } .ds-ptoggle:hover { background: var(--bg-hover, #181d25); border-color: var(--border-strong, #303744); color: var(--text-primary, #eceff4); } .ds-ptoggle:active { transform: scale(0.97); } .ds-table { width: 100%; border-collapse: collapse; table-layout: fixed; } .ds-table th { text-align: left; font-size: 11px; font-weight: 500; color: var(--text-muted, #7c8596); padding: 10px 8px 10px 0; border-bottom: 1px solid var(--border-default, #222730); } .ds-table td { padding: 11px 8px 11px 0; font-size: 12.5px; vertical-align: middle; } .ds-table th.ds-right, .ds-table td.ds-right { text-align: right; padding-right: 0; } .ds-cp { font-weight: 500; color: var(--text-primary, #eceff4); } .ds-cs { font-size: 11.5px; color: var(--text-muted, #7c8596); } .ds-mono { font-family: var(--font-mono, 'JetBrains Mono', monospace); font-variant-numeric: tabular-nums; } .ds-bdg-sage { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: var(--radius-sm, 4px); font-size: 11px; font-weight: 500; color: var(--signal-sage, #38b27b); background: var(--signal-sage-dim, rgba(56, 178, 123, 0.13)); border: 1px solid var(--signal-sage-border, rgba(56, 178, 123, 0.36)); }"
+    }
+  ],
+  "narrative": {
+    "northStar": "Beamline Dispatch Ledger",
+    "overview": "Aether Desktop is an accelerator dispatch console in `desktop/` where trusted peer GPU capacity, instant hardware sharing state, and single/DDP job readiness read like a beamline interlock board rather than a SaaS dashboard. Over a deep slate-charcoal ground (`#0c0e11`), cool ash plates (`#111419`) and recessed wells (`#0e1116`) step cleanly apart along crisp `1px` slate hairlines (`#222730` / `#1b2028` / `#303744`), anchoring the eye on the full-width `ProviderInterlockCard` and its `24`-segment VRAM bar before dropping into side-by-side peer and job ledger tables.\n\nChromatic color is strictly operational: safety amber (`#e5a033`) arms the local GPU sharing interlock, primary auth CTAs, keyboard focus outlines, and live shared VRAM segments; phosphor sage (`#38b27b`) signals free VRAM headroom, `Online · Ready` worker status, `Available` peer nodes, `Running` jobs, and `Copied` feedback; crisp crimson (`#ef6461`) flags validation errors and `Failed` runs. Every metric cell, button width, and validation slot locks to fixed geometry inside the zoom-locked `1280×800` Electron window (`desktop/electron/main.ts`) so toggling the kill-switch or switching empty states never shifts surrounding UI.",
+    "keyCharacteristics": [
+      "Dark slate-charcoal canvas (`#0c0e11`) paired with cool ash plates (`#111419`), recessed control wells (`#0e1116`), and a 3-step `1px` border ladder (`#1b2028`, `#222730`, `#303744`) defined in `desktop/src/styles/tokens.css`.",
+      "Tri-signal operational palette reserving safety amber (`#e5a033`) for active sharing interlocks and primary CTAs, phosphor sage (`#38b27b`) for ready nodes and free VRAM headroom, and crisp crimson (`#ef6461`) for errors and failed jobs.",
+      "Self-hosted `Inter` (`400 700`) and `JetBrains Mono` (`400 600` with `tabular-nums`) WOFF2 fonts bundled in `desktop/src/assets/fonts/` and declared in `desktop/src/styles/fonts.css`.",
+      "Signature `24`-segment `10px` VRAM allocation strip (`ProviderInterlockCard`) paired with a single-click `196px` hardware kill-switch and `4`-column telemetry readout.",
+      "Fixed-geometry control footprints, reserved validation slots, `140ms`/`160ms` `cubic-bezier(0.23, 1, 0.32, 1)` press/entry transitions, `@media (hover: hover) and (pointer: fine)` hover gating, and static loading skeletons."
+    ],
+    "rules": [
+      {
+        "name": "The Tri-Signal Interlock Rule",
+        "body": "Safety amber (`#e5a033`) belongs strictly to active sharing controls, primary auth actions, focus/caret indicators, and `In Use` / `Stopped` tags; phosphor sage (`#38b27b`) signals ready/available/free headroom and copy confirmation; crisp crimson (`#ef6461`) signals validation errors and failed jobs—never introduce decorative multi-hue gradients or SaaS marketing tints onto workspace plates.",
+        "section": "colors"
+      },
+      {
+        "name": "The Contrast Floor Rule",
+        "body": "All readable foreground text meets or exceeds WCAG AA on `#111419` ash plates and `#0c0e11` canvas (`#7c8596` muted `4.97:1` on plates / `5.20:1` on canvas, `#9aa4b5` secondary `7.34:1`, `#eceff4` primary `16.01:1`, `#0c0e11` inverse on `#e5a033` `8.66:1`).",
+        "section": "colors"
+      },
+      {
+        "name": "The Tabular Telemetry Rule",
+        "body": "Every `aether_id`, VRAM readout, percentage, temperature, port, peer count, RTT latency, mode tag, and timestamp renders with `font-variant-numeric: tabular-nums` (`.mono-data` using `JetBrains Mono`) so live updates never introduce horizontal jitter.",
+        "section": "typography"
+      },
+      {
+        "name": "The Interlock-First Hierarchy Rule",
+        "body": "`HomeView` anchors the full-width `ProviderInterlockCard` immediately beneath `.workspace-header`, above the `1.04fr 1fr` `PeerGpusPanel` and `RecentJobsPanel` split, keeping local GPU headroom and kill-switch reversibility unmistakable at `1280×800`.",
+        "section": "layout"
+      },
+      {
+        "name": "The Zero-Jump Geometry Rule",
+        "body": "Interactive toggles and async validation preserve exact outer dimensions via fixed/minimum widths (`196px` `.kill-switch-btn`, `164px` `.sharing-tally`, `238px` min-width `.workspace-meta`, `108px` min-width `.panel-toggle-btn`, `88px` min-width `.copy-btn-fixed`, `76px` min-width `.copy-pill-btn`, `54px` min-width `.mode-tag`), reserved slots (`16px` `.field-error-slot`, `36px` `.form-alert-slot`), and `table-layout: fixed`.",
+        "section": "layout"
+      },
+      {
+        "name": "The Hairline-Plate Separation Rule",
+        "body": "Authenticated workspace cards (`.interlock-card`, `.panel-card`, `.sidebar`, `.workspace-meta`) remain shadowless on `#111419` bounded by `1px` `#222730` hairlines; drop shadows are reserved strictly for `.auth-plate`.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "**Do** anchor surfaces on `#0c0e11` canvas, `#111419` ash plates, `#0e1116` recessed wells, and `1px` slate hairlines (`#1b2028` / `#222730` / `#303744`), keeping ambient drop shadow exclusive to `.auth-plate`.",
+      "**Do** obey `The Tri-Signal Interlock Rule`, reserving `#e5a033` amber for active sharing/primary CTAs/focus, `#38b27b` sage for ready/available/free VRAM/copied states, and `#ef6461` crimson for errors/failed runs.",
+      "**Do** pair `Inter` UI typography with tabular `JetBrains Mono` (`.mono-data`) across `aether_id` codes, VRAM pairs, utilization %, thermals, ports, RTT latencies, mode tags, and timestamps.",
+      "**Do** enforce `The Zero-Jump Geometry Rule` with fixed widths on dynamic controls (`196px` kill-switch, `164px` tally, `238px` min-width workspace meta, `108px` min-width preview toggle, `88px`/`76px` min-width copy controls), reserved validation slots (`16px` / `36px`), and `table-layout: fixed`.",
+      "**Do** gate hover transitions inside `@media (hover: hover) and (pointer: fine)` and preserve `@media (prefers-reduced-motion: reduce)` fallbacks (`transform: none`, `animation: none`, `120ms` opacity fade) plus static `.skeleton-block` loading geometry."
+    ],
+    "donts": [
+      "**Don't** add drop shadows to workspace cards (`.interlock-card`, `.panel-card`), or introduce decorative multi-hue gradients and marketplace/billing chrome.",
+      "**Don't** animate `.skeleton-block` placeholders with sub-300ms shimmer effects or allow dynamic status labels to jump surrounding layout geometry.",
+      "**Don't** render new telemetry or IDs in proportional sans-serif typography, or drop `.mono-data` from future job/peer table columns.",
+      "**Don't** place kickers or eyebrows above headings, or substitute Unicode glyphs/emoji for `lucide-react` and `BrandMark` SVGs.",
+      "**Don't** bypass `desktop/src/services/api.ts` and `desktop/src/types/aether.ts` with hardcoded state, replace self-hosted `Inter`/`JetBrains Mono` in `desktop/src/assets/fonts/`, or remove the `1.0` zoom lock in `desktop/electron/main.ts`."
+    ]
+  }
+}

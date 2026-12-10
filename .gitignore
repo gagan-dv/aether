@@ -1,0 +1,19 @@
+# Dependencies & build artifacts
+node_modules/
+dist/
+dist-electron/
+.vite/
+*.tsbuildinfo
+
+# Logs & OS files
+*.log
+npm-debug.log*
+.DS_Store
+
+# Local & runtime Impeccable artifacts
+.impeccable/config.local.json
+.impeccable/hook.cache.json
+.impeccable/questions/
+.impeccable/mocks/
+.impeccable/review/
+.impeccable/reference/
