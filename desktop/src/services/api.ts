@@ -1,26 +1,45 @@
 import type {
+  ApiFieldValidation,
   AuthResponse,
+  FriendActionResult,
+  FriendListResponse,
+  FriendRelationshipStatus,
+  FriendRequestDecision,
+  FriendRequestRecord,
+  FriendSearchResult,
+  FriendsSnapshot,
+  FriendSummary,
   HomeDashboardSnapshot,
   LocalGpuTelemetry,
   LoginPayload,
   PeerGpu,
+  PeerLookupResult,
+  PeerRelationshipStatus,
   RegisterPayload,
+  SendFriendRequestPayload,
   TrainingJob,
+  TrustedFriend,
   User,
 } from '../types/aether';
+
+type FormField = NonNullable<ApiFieldValidation['field']>;
+
+const VALID_FORM_FIELDS = new Set<string>([
+  'name',
+  'email',
+  'password',
+  'confirmPassword',
+  'aether_id',
+]);
 
 /**
  * Typed service error carrying optional field attribution for inline form feedback.
  */
 export class ApiError extends Error {
   readonly code: string;
-  readonly field?: 'name' | 'email' | 'password' | 'confirmPassword';
+  readonly field?: FormField;
 
-  constructor(
-    message: string,
-    code = 'API_ERROR',
-    field?: 'name' | 'email' | 'password' | 'confirmPassword',
-  ) {
+  constructor(message: string, code = 'API_ERROR', field?: FormField) {
     super(message);
     this.name = 'ApiError';
     this.code = code;
@@ -28,71 +47,154 @@ export class ApiError extends Error {
   }
 }
 
-interface StoredAccount {
+interface BackendAuthResponse {
   user: User;
-  password: string;
+  access_token: string;
+  token_type?: string;
 }
 
-const SESSION_STORAGE_KEY = 'aether.desktop.session.v1';
-const AETHER_ID_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+interface BackendErrorDetailItem {
+  loc?: Array<string | number>;
+  msg?: string;
+}
+
+interface BackendErrorPayload {
+  detail?: string | BackendErrorDetailItem[];
+  code?: string;
+  field?: string;
+}
+
+const TOKEN_STORAGE_KEY = 'aether.desktop.token.v1';
+const API_BASE_URL = (
+  import.meta.env.VITE_API_BASE_URL ?? 'http://127.0.0.1:8000'
+).replace(/\/+$/, '');
+
+let inMemoryToken: string | null = null;
+
+function readStoredToken(): string | null {
+  if (inMemoryToken) {
+    return inMemoryToken;
+  }
+  try {
+    const raw = window.localStorage.getItem(TOKEN_STORAGE_KEY);
+    if (raw) {
+      inMemoryToken = raw;
+      return raw;
+    }
+  } catch {
+    // Ignore storage access failures; fall back to in-memory token.
+  }
+  return null;
+}
+
+function persistToken(token: string | null): void {
+  inMemoryToken = token;
+  try {
+    if (token) {
+      window.localStorage.setItem(TOKEN_STORAGE_KEY, token);
+    } else {
+      window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Token remains stored in memory when storage is restricted.
+  }
+}
+
+function toFieldKey(rawField?: string): FormField | undefined {
+  return rawField && VALID_FORM_FIELDS.has(rawField)
+    ? (rawField as FormField)
+    : undefined;
+}
+
+function parseErrorPayload(
+  payload: BackendErrorPayload | null,
+  status: number,
+): ApiError {
+  if (payload && Array.isArray(payload.detail) && payload.detail.length > 0) {
+    const first = payload.detail[0];
+    const locField = first.loc?.[first.loc.length - 1];
+    return new ApiError(
+      first.msg ?? 'Validation failed.',
+      'VALIDATION_ERROR',
+      typeof locField === 'string' ? toFieldKey(locField) : undefined,
+    );
+  }
+
+  if (payload && typeof payload.detail === 'string') {
+    return new ApiError(
+      payload.detail,
+      payload.code ?? `HTTP_${status}`,
+      toFieldKey(payload.field),
+    );
+  }
+
+  return new ApiError(`Request failed with status ${status}.`, `HTTP_${status}`);
+}
+
+async function requestJson<T>(
+  path: string,
+  options: RequestInit = {},
+): Promise<T> {
+  const headers = new Headers(options.headers);
+  if (options.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, {
+      ...options,
+      headers,
+    });
+  } catch {
+    throw new ApiError(
+      'Unable to reach Aether backend. Ensure the API server is running.',
+      'NETWORK_ERROR',
+    );
+  }
+
+  let body: unknown = null;
+  const contentType = response.headers.get('content-type') ?? '';
+  if (contentType.includes('application/json')) {
+    try {
+      body = await response.json();
+    } catch {
+      body = null;
+    }
+  }
+
+  if (!response.ok) {
+    throw parseErrorPayload(
+      (body && typeof body === 'object' ? body : null) as BackendErrorPayload | null,
+      response.status,
+    );
+  }
+
+  return body as T;
+}
+
+async function authorizedRequestJson<T>(
+  path: string,
+  options: RequestInit = {},
+): Promise<T> {
+  const token = readStoredToken();
+  if (!token) {
+    throw new ApiError('Session expired. Sign in again.', 'NOT_AUTHENTICATED');
+  }
+
+  const headers = new Headers(options.headers);
+  headers.set('Authorization', `Bearer ${token}`);
+  return requestJson<T>(path, {
+    ...options,
+    headers,
+  });
+}
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => {
     window.setTimeout(resolve, ms);
   });
 }
-
-function randomChunk(length: number): string {
-  let out = '';
-  for (let i = 0; i < length; i += 1) {
-    const idx = Math.floor(Math.random() * AETHER_ID_ALPHABET.length);
-    out += AETHER_ID_ALPHABET[idx];
-  }
-  return out;
-}
-
-function generateAetherId(): string {
-  return `AETH-${randomChunk(4)}-${randomChunk(4)}`;
-}
-
-function normalizeEmail(email: string): string {
-  return email.trim().toLowerCase();
-}
-
-function deriveNodeLabel(name: string): string {
-  const slug = name
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '');
-  return slug ? `${slug}-node` : 'local-node';
-}
-
-const DEMO_CREDENTIALS: LoginPayload = {
-  email: 'aarav@aether.dev',
-  password: 'aether-local',
-};
-
-const SEEDED_USER: User = {
-  id: 'usr_aarav_01',
-  name: 'Aarav Mehta',
-  email: DEMO_CREDENTIALS.email,
-  aether_id: 'AETH-7K2P-9M4X',
-  node_label: 'aarav-workstation',
-  created_at: '2026-12-08T14:20:00Z',
-};
-
-const accountStore = new Map<string, StoredAccount>([
-  [
-    normalizeEmail(DEMO_CREDENTIALS.email),
-    {
-      user: SEEDED_USER,
-      password: DEMO_CREDENTIALS.password,
-    },
-  ],
-]);
-
-let currentSession: AuthResponse | null = null;
 
 let localGpuState: LocalGpuTelemetry = {
   gpu_name: 'NVIDIA GeForce RTX 4090',
@@ -194,149 +296,272 @@ const SEEDED_RECENT_JOBS: TrainingJob[] = [
   },
 ];
 
+function deriveNodeLabel(name: string): string {
+  const slug = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return slug ? `${slug}-node` : 'local-node';
+}
+
+function mapFriendRelationshipStatus(
+  status: FriendRelationshipStatus,
+): PeerRelationshipStatus {
+  if (status === 'accepted') return 'friends';
+  if (status === 'pending_outgoing') return 'outgoing_pending';
+  if (status === 'pending_incoming') return 'incoming_pending';
+  return 'none';
+}
+
+function toBasePeerSummary(item: FriendSummary) {
+  return {
+    friendship_id: item.friendship_id,
+    peer_id: item.user_id,
+    name: item.name,
+    aether_id: item.aether_id,
+    node_label: deriveNodeLabel(item.name),
+  };
+}
+
+function toFriendRequestRecord(item: FriendSummary): FriendRequestRecord {
+  return {
+    ...toBasePeerSummary(item),
+    created_at: item.created_at,
+  };
+}
+
+function toTrustedFriend(item: FriendSummary): TrustedFriend {
+  return {
+    ...toBasePeerSummary(item),
+    connected_at: item.created_at,
+  };
+}
+
+function normalizeFriendRequestBody(
+  target: string | SendFriendRequestPayload,
+): Record<string, string> {
+  if (typeof target === 'string') {
+    return { aether_id: target.trim().toUpperCase() };
+  }
+  if ('aether_id' in target && typeof target.aether_id === 'string') {
+    return { aether_id: target.aether_id.trim().toUpperCase() };
+  }
+  return { receiver_id: target.receiver_id };
+}
+
 let peersEmptyPreview = false;
 let jobsEmptyPreview = false;
 
-function readPersistedSession(): AuthResponse | null {
-  if (currentSession) {
-    return currentSession;
-  }
-  try {
-    const raw = window.sessionStorage.getItem(SESSION_STORAGE_KEY);
-    if (!raw) {
-      return null;
-    }
-    const parsed = JSON.parse(raw) as AuthResponse;
-    if (parsed?.user?.aether_id && parsed?.token) {
-      currentSession = parsed;
-      if (!accountStore.has(normalizeEmail(parsed.user.email))) {
-        accountStore.set(normalizeEmail(parsed.user.email), {
-          user: parsed.user,
-          password: DEMO_CREDENTIALS.password,
-        });
-      }
-      return parsed;
-    }
-  } catch {
-    // Ignore corrupt or unavailable session storage.
-  }
-  return null;
-}
-
-function persistSession(session: AuthResponse | null): void {
-  currentSession = session;
-  try {
-    if (session) {
-      window.sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
-    } else {
-      window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
-    }
-  } catch {
-    // Session remains active in memory when storage is restricted.
-  }
-}
-
 export const api = {
   /**
-   * Returns seeded demo account credentials so login UI can populate them without hardcoding strings.
-   */
-  getDemoCredentials(): LoginPayload {
-    return { ...DEMO_CREDENTIALS };
-  },
-
-  /**
-   * Restores an active desktop session if the user has already signed in during this window session.
+   * Restores an active session by validating the stored Bearer JWT with GET /api/v1/auth/me.
    */
   async getSession(): Promise<AuthResponse | null> {
-    return readPersistedSession();
+    const token = readStoredToken();
+    if (!token) {
+      return null;
+    }
+
+    try {
+      const user = await requestJson<User>('/api/v1/auth/me', {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      return { user, token };
+    } catch (error) {
+      if (error instanceof ApiError && error.code !== 'NETWORK_ERROR') {
+        persistToken(null);
+      }
+      return null;
+    }
   },
 
   /**
-   * Registers a new local Aether operator and issues a human-readable Aether ID.
+   * Registers a new Aether user through POST /api/v1/auth/register and stores the returned JWT.
    */
   async register(payload: RegisterPayload): Promise<AuthResponse> {
-    await delay(340);
-
-    const normalized = normalizeEmail(payload.email);
-    if (!payload.name.trim()) {
-      throw new ApiError('Display name is required.', 'VALIDATION_ERROR', 'name');
-    }
-    if (!normalized || !normalized.includes('@')) {
-      throw new ApiError('Enter a valid email address.', 'VALIDATION_ERROR', 'email');
-    }
-    if (payload.password.length < 8) {
-      throw new ApiError('Password must be at least 8 characters.', 'VALIDATION_ERROR', 'password');
-    }
-    if (accountStore.has(normalized)) {
-      throw new ApiError(
-        'Email already registered. Sign in instead.',
-        'EMAIL_EXISTS',
-        'email',
-      );
-    }
-
-    const user: User = {
-      id: `usr_${Date.now().toString(36)}`,
-      name: payload.name.trim(),
-      email: normalized,
-      aether_id: generateAetherId(),
-      node_label: deriveNodeLabel(payload.name),
-      created_at: new Date().toISOString(),
-    };
-
-    accountStore.set(normalized, {
-      user,
-      password: payload.password,
+    const data = await requestJson<BackendAuthResponse>('/api/v1/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: payload.name.trim(),
+        email: payload.email.trim(),
+        password: payload.password,
+      }),
     });
-
-    const response: AuthResponse = {
-      user,
-      token: `aeth_tok_${randomChunk(16).toLowerCase()}`,
+    persistToken(data.access_token);
+    return {
+      user: data.user,
+      token: data.access_token,
     };
-    persistSession(response);
-    return response;
   },
 
   /**
-   * Authenticates an existing operator against the service store.
+   * Authenticates an operator through POST /api/v1/auth/login and stores the returned JWT.
    */
   async login(payload: LoginPayload): Promise<AuthResponse> {
-    await delay(280);
-
-    const normalized = normalizeEmail(payload.email);
-    if (!normalized || !normalized.includes('@')) {
-      throw new ApiError('Enter the email address for your node.', 'VALIDATION_ERROR', 'email');
-    }
-    if (!payload.password) {
-      throw new ApiError('Enter your password.', 'VALIDATION_ERROR', 'password');
-    }
-
-    const account = accountStore.get(normalized);
-    if (!account || account.password !== payload.password) {
-      throw new ApiError(
-        'Invalid email or password.',
-        'INVALID_CREDENTIALS',
-      );
-    }
-
-    const response: AuthResponse = {
-      user: account.user,
-      token: `aeth_tok_${randomChunk(16).toLowerCase()}`,
+    const data = await requestJson<BackendAuthResponse>('/api/v1/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({
+        email: payload.email.trim(),
+        password: payload.password,
+      }),
+    });
+    persistToken(data.access_token);
+    return {
+      user: data.user,
+      token: data.access_token,
     };
-    persistSession(response);
-    return response;
   },
 
   /**
-   * Ends the current desktop session.
+   * Invalidates the active Bearer JWT on the backend and clears local token storage.
    */
   async logout(): Promise<void> {
-    await delay(120);
-    persistSession(null);
+    const token = readStoredToken();
+    persistToken(null);
+    if (!token) {
+      return;
+    }
+    try {
+      await requestJson<{ detail: string }>('/api/v1/auth/logout', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+    } catch {
+      // Token is already cleared locally even if server revocation fails or token expired.
+    }
   },
 
   /**
-   * Fetches the authenticated Home dashboard state (provider telemetry, peer GPUs, recent jobs).
+   * Exact-match peer search via GET /api/v1/friends/search?aether_id=...
+   */
+  async searchPeerByAetherId(aetherId: string): Promise<FriendSearchResult> {
+    const query = encodeURIComponent(aetherId.trim().toUpperCase());
+    return authorizedRequestJson<FriendSearchResult>(
+      `/api/v1/friends/search?aether_id=${query}`,
+      { method: 'GET' },
+    );
+  },
+
+  /**
+   * Lists bidirectional friends and pending requests via GET /api/v1/friends.
+   */
+  async listFriends(): Promise<FriendListResponse> {
+    return authorizedRequestJson<FriendListResponse>('/api/v1/friends', {
+      method: 'GET',
+    });
+  },
+
+  /**
+   * Sends a friend request to an exact Aether ID or receiver user ID via POST /api/v1/friends/requests.
+   */
+  async sendFriendRequest(
+    target: string | SendFriendRequestPayload,
+  ): Promise<FriendActionResult> {
+    return authorizedRequestJson<FriendActionResult>('/api/v1/friends/requests', {
+      method: 'POST',
+      body: JSON.stringify(normalizeFriendRequestBody(target)),
+    });
+  },
+
+  /**
+   * Accepts or rejects an incoming friend request via POST /api/v1/friends/requests/{id}/respond.
+   */
+  async respondToFriendRequest(
+    friendshipId: string,
+    decision: FriendRequestDecision,
+  ): Promise<FriendActionResult> {
+    return authorizedRequestJson<FriendActionResult>(
+      `/api/v1/friends/requests/${encodeURIComponent(friendshipId)}/respond`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ decision }),
+      },
+    );
+  },
+
+  /**
+   * Unfriends an accepted peer or cancels a pending outgoing request via DELETE /api/v1/friends/{id}.
+   */
+  async removeFriend(friendshipId: string): Promise<{ detail: string }> {
+    return authorizedRequestJson<{ detail: string }>(
+      `/api/v1/friends/${encodeURIComponent(friendshipId)}`,
+      { method: 'DELETE' },
+    );
+  },
+
+  /**
+   * Legacy UI adapter mapping listFriends() into the PeersView snapshot shape.
+   */
+  async getFriendsSnapshot(): Promise<FriendsSnapshot> {
+    const data = await this.listFriends();
+    return {
+      friends: data.friends.map(toTrustedFriend),
+      incoming_requests: data.incoming_requests.map(toFriendRequestRecord),
+      outgoing_requests: data.outgoing_requests.map(toFriendRequestRecord),
+    };
+  },
+
+  /**
+   * Legacy UI adapter mapping searchPeerByAetherId() into the PeersView lookup shape.
+   */
+  async lookupPeerByAetherId(aetherId: string): Promise<PeerLookupResult> {
+    const result = await this.searchPeerByAetherId(aetherId);
+    return {
+      peer: {
+        id: result.user_id,
+        name: result.name,
+        aether_id: result.aether_id,
+        node_label: deriveNodeLabel(result.name),
+      },
+      relationship_status: mapFriendRelationshipStatus(result.relationship_status),
+      friendship_id: result.friendship_id ?? null,
+    };
+  },
+
+  /**
+   * Legacy UI adapter accepting an incoming friend request.
+   */
+  async acceptFriendRequest(friendshipId: string): Promise<TrustedFriend> {
+    const result = await this.respondToFriendRequest(friendshipId, 'accepted');
+    return {
+      friendship_id: result.friendship_id,
+      peer_id: result.user_id,
+      name: result.name,
+      aether_id: result.aether_id,
+      node_label: deriveNodeLabel(result.name),
+      connected_at: result.created_at,
+    };
+  },
+
+  /**
+   * Legacy UI adapter rejecting an incoming friend request.
+   */
+  async rejectFriendRequest(friendshipId: string): Promise<void> {
+    await this.respondToFriendRequest(friendshipId, 'rejected');
+  },
+
+  /**
+   * Legacy UI adapter cancelling an outgoing pending request.
+   */
+  async cancelFriendRequest(friendshipId: string): Promise<void> {
+    await this.removeFriend(friendshipId);
+  },
+
+  /**
+   * Legacy UI adapter unfriending an accepted peer.
+   */
+  async unfriend(friendshipId: string): Promise<void> {
+    await this.removeFriend(friendshipId);
+  },
+
+  /**
+   * Fetches the authenticated Home dashboard state (mocked until Phase 2 worker & job routes).
    */
   async getHomeDashboard(): Promise<HomeDashboardSnapshot> {
     await delay(180);
@@ -350,12 +575,13 @@ export const api = {
   },
 
   /**
-   * Immediately toggles local GPU sharing (Provider kill-switch) and updates worker readiness.
+   * Toggles local GPU sharing state (mocked until worker daemon integration).
    */
   async toggleGpuSharing(nextEnabled?: boolean): Promise<LocalGpuTelemetry> {
     await delay(35);
 
-    const enabled = typeof nextEnabled === 'boolean' ? nextEnabled : !localGpuState.sharing_enabled;
+    const enabled =
+      typeof nextEnabled === 'boolean' ? nextEnabled : !localGpuState.sharing_enabled;
     localGpuState = {
       ...localGpuState,
       sharing_enabled: enabled,
@@ -369,7 +595,7 @@ export const api = {
   },
 
   /**
-   * Toggles the empty state preview for trusted peer GPUs through the service layer.
+   * Toggles the empty state preview for trusted peer GPUs.
    */
   async setPeerGpusEmptyPreview(empty: boolean): Promise<PeerGpu[]> {
     await delay(120);
@@ -378,7 +604,7 @@ export const api = {
   },
 
   /**
-   * Toggles the empty state preview for recent training jobs through the service layer.
+   * Toggles the empty state preview for recent training jobs.
    */
   async setRecentJobsEmptyPreview(empty: boolean): Promise<TrainingJob[]> {
     await delay(120);

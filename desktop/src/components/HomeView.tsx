@@ -1,23 +1,16 @@
 import { useEffect, useState } from 'react';
 import { api } from '../services/api';
-import type { HomeDashboardSnapshot, User } from '../types/aether';
+import type { HomeDashboardSnapshot } from '../types/aether';
 import { PeerGpusPanel } from './PeerGpusPanel';
 import { ProviderInterlockCard } from './ProviderInterlockCard';
 import { RecentJobsPanel } from './RecentJobsPanel';
-import { Sidebar } from './Sidebar';
 
-interface HomeViewProps {
-  user: User;
-  onLogout: () => Promise<void>;
-}
-
-export function HomeView({ user, onLogout }: HomeViewProps) {
+export function HomeView() {
   const [snapshot, setSnapshot] = useState<HomeDashboardSnapshot | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isTogglingSharing, setIsTogglingSharing] = useState(false);
   const [isUpdatingPeersPreview, setIsUpdatingPeersPreview] = useState(false);
   const [isUpdatingJobsPreview, setIsUpdatingJobsPreview] = useState(false);
-  const [isLoggingOut, setIsLoggingOut] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -112,109 +105,90 @@ export function HomeView({ user, onLogout }: HomeViewProps) {
     }
   }
 
-  async function handleLogoutClick() {
-    if (isLoggingOut) return;
-    setIsLoggingOut(true);
-    try {
-      await onLogout();
-    } finally {
-      setIsLoggingOut(false);
-    }
-  }
-
   const isSharing = snapshot?.local_gpu.sharing_enabled ?? false;
   const readyPeerCount =
     snapshot?.peer_gpus.filter((p) => p.availability === 'available').length ??
     0;
 
   return (
-    <div className="app-shell">
-      <Sidebar
-        user={user}
-        activeNav="home"
-        onLogout={() => void handleLogoutClick()}
-        isLoggingOut={isLoggingOut}
-      />
+    <main className="main-workspace">
+      <header className="workspace-header">
+        <h1 className="workspace-title">Local Hardware &amp; Peer Mesh</h1>
+        <div className="workspace-meta">
+          <span
+            className={`meta-dot${isSharing ? '' : ' is-paused'}`}
+            aria-hidden="true"
+          />
+          <span>
+            {snapshot
+              ? isSharing
+                ? `Interlock Active · ${readyPeerCount} peers ready`
+                : `Local Only · ${readyPeerCount} peers ready`
+              : 'Syncing telemetry...'}
+          </span>
+        </div>
+      </header>
 
-      <main className="main-workspace">
-        <header className="workspace-header">
-          <h1 className="workspace-title">Local Hardware &amp; Peer Mesh</h1>
-          <div className="workspace-meta">
-            <span
-              className={`meta-dot${isSharing ? '' : ' is-paused'}`}
-              aria-hidden="true"
-            />
-            <span>
-              {snapshot
-                ? isSharing
-                  ? `Interlock Active · ${readyPeerCount} peers ready`
-                  : `Local Only · ${readyPeerCount} peers ready`
-                : 'Syncing telemetry...'}
-            </span>
-          </div>
-        </header>
-
-        {isLoading || !snapshot ? (
-          <>
-            <section
-              className="interlock-card"
-              aria-label="Loading local GPU telemetry"
-            >
-              <div className="interlock-header">
-                <div className="skeleton-block" style={{ height: '36px', width: '62%' }} />
-                <div className="skeleton-block" style={{ height: '36px', width: '196px' }} />
-              </div>
-              <div className="skeleton-block" style={{ height: '10px', width: '100%' }} />
-              <div className="interlock-metrics">
-                <div className="skeleton-block" style={{ height: '60px', width: '100%' }} />
-                <div className="skeleton-block" style={{ height: '60px', width: '100%' }} />
-                <div className="skeleton-block" style={{ height: '60px', width: '100%' }} />
-                <div className="skeleton-block" style={{ height: '60px', width: '100%' }} />
-              </div>
-            </section>
-            <section className="dashboard-panels">
-              <div className="panel-card">
-                <div className="panel-header">
-                  <div className="skeleton-block" style={{ height: '28px', width: '180px' }} />
-                  <div className="skeleton-block" style={{ height: '28px', width: '102px' }} />
-                </div>
-                <div className="skeleton-block" style={{ height: '220px', width: '100%', marginTop: '14px' }} />
-              </div>
-              <div className="panel-card">
-                <div className="panel-header">
-                  <div className="skeleton-block" style={{ height: '28px', width: '160px' }} />
-                  <div className="skeleton-block" style={{ height: '28px', width: '216px' }} />
-                </div>
-                <div className="skeleton-block" style={{ height: '220px', width: '100%', marginTop: '14px' }} />
-              </div>
-            </section>
-          </>
-        ) : (
-          <>
-            <ProviderInterlockCard
-              telemetry={snapshot.local_gpu}
-              isToggling={isTogglingSharing}
-              onToggleSharing={() => void handleToggleSharing()}
-            />
-
-            <div className="dashboard-panels">
-              <PeerGpusPanel
-                peers={snapshot.peer_gpus}
-                isEmptyPreview={snapshot.peers_empty_preview}
-                isUpdatingPreview={isUpdatingPeersPreview}
-                onToggleEmptyPreview={() => void handleTogglePeersEmpty()}
-              />
-
-              <RecentJobsPanel
-                jobs={snapshot.recent_jobs}
-                isEmptyPreview={snapshot.jobs_empty_preview}
-                isUpdatingPreview={isUpdatingJobsPreview}
-                onToggleEmptyPreview={() => void handleToggleJobsEmpty()}
-              />
+      {isLoading || !snapshot ? (
+        <>
+          <section
+            className="interlock-card"
+            aria-label="Loading local GPU telemetry"
+          >
+            <div className="interlock-header">
+              <div className="skeleton-block" style={{ height: '36px', width: '62%' }} />
+              <div className="skeleton-block" style={{ height: '36px', width: '196px' }} />
             </div>
-          </>
-        )}
-      </main>
-    </div>
+            <div className="skeleton-block" style={{ height: '10px', width: '100%' }} />
+            <div className="interlock-metrics">
+              <div className="skeleton-block" style={{ height: '60px', width: '100%' }} />
+              <div className="skeleton-block" style={{ height: '60px', width: '100%' }} />
+              <div className="skeleton-block" style={{ height: '60px', width: '100%' }} />
+              <div className="skeleton-block" style={{ height: '60px', width: '100%' }} />
+            </div>
+          </section>
+          <section className="dashboard-panels">
+            <div className="panel-card">
+              <div className="panel-header">
+                <div className="skeleton-block" style={{ height: '28px', width: '180px' }} />
+                <div className="skeleton-block" style={{ height: '28px', width: '102px' }} />
+              </div>
+              <div className="skeleton-block" style={{ height: '220px', width: '100%', marginTop: '14px' }} />
+            </div>
+            <div className="panel-card">
+              <div className="panel-header">
+                <div className="skeleton-block" style={{ height: '28px', width: '160px' }} />
+                <div className="skeleton-block" style={{ height: '28px', width: '216px' }} />
+              </div>
+              <div className="skeleton-block" style={{ height: '220px', width: '100%', marginTop: '14px' }} />
+            </div>
+          </section>
+        </>
+      ) : (
+        <>
+          <ProviderInterlockCard
+            telemetry={snapshot.local_gpu}
+            isToggling={isTogglingSharing}
+            onToggleSharing={() => void handleToggleSharing()}
+          />
+
+          <div className="dashboard-panels">
+            <PeerGpusPanel
+              peers={snapshot.peer_gpus}
+              isEmptyPreview={snapshot.peers_empty_preview}
+              isUpdatingPreview={isUpdatingPeersPreview}
+              onToggleEmptyPreview={() => void handleTogglePeersEmpty()}
+            />
+
+            <RecentJobsPanel
+              jobs={snapshot.recent_jobs}
+              isEmptyPreview={snapshot.jobs_empty_preview}
+              isUpdatingPreview={isUpdatingJobsPreview}
+              onToggleEmptyPreview={() => void handleToggleJobsEmpty()}
+            />
+          </div>
+        </>
+      )}
+    </main>
   );
 }

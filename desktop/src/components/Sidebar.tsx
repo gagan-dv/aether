@@ -6,25 +6,30 @@ import {
   Network,
   Settings,
 } from 'lucide-react';
-import type { SidebarNavId, User } from '../types/aether';
+import type { ActiveNavId, SidebarNavId, User } from '../types/aether';
 import { BrandMark } from './BrandMark';
 import { CopyIdControl } from './CopyIdControl';
 
 interface SidebarProps {
   user: User;
-  activeNav: SidebarNavId;
+  activeNav: ActiveNavId;
+  onSelectNav: (nav: ActiveNavId) => void;
   onLogout: () => void;
   isLoggingOut: boolean;
 }
 
-const NAV_ITEMS: Array<{
-  id: SidebarNavId;
-  label: string;
-  enabled: boolean;
-  icon: typeof Home;
-}> = [
+type SidebarNavItem =
+  | { id: ActiveNavId; label: string; enabled: true; icon: typeof Home }
+  | {
+      id: Exclude<SidebarNavId, ActiveNavId>;
+      label: string;
+      enabled: false;
+      icon: typeof Home;
+    };
+
+const NAV_ITEMS: SidebarNavItem[] = [
   { id: 'home', label: 'Home', enabled: true, icon: Home },
-  { id: 'peers', label: 'Peers & GPUs', enabled: false, icon: Network },
+  { id: 'peers', label: 'Peers & GPUs', enabled: true, icon: Network },
   { id: 'jobs', label: 'Jobs', enabled: false, icon: Activity },
   { id: 'settings', label: 'Settings', enabled: false, icon: Settings },
 ];
@@ -32,6 +37,7 @@ const NAV_ITEMS: Array<{
 export function Sidebar({
   user,
   activeNav,
+  onSelectNav,
   onLogout,
   isLoggingOut,
 }: SidebarProps) {
@@ -55,6 +61,9 @@ export function Sidebar({
                 key={item.id}
                 type="button"
                 disabled={!item.enabled}
+                onClick={
+                  item.enabled ? () => onSelectNav(item.id) : undefined
+                }
                 aria-current={isActive ? 'page' : undefined}
                 title={
                   item.enabled

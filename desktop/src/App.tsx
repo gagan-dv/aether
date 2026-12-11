@@ -1,14 +1,18 @@
 import { useEffect, useState } from 'react';
 import { HomeView } from './components/HomeView';
 import { LoginView } from './components/LoginView';
+import { PeersView } from './components/PeersView';
 import { RegisterView } from './components/RegisterView';
+import { Sidebar } from './components/Sidebar';
 import { api } from './services/api';
-import type { AppScreen, AuthResponse, User } from './types/aether';
+import type { ActiveNavId, AppScreen, AuthResponse, User } from './types/aether';
 
 export function App() {
   const [screen, setScreen] = useState<AppScreen>('login');
+  const [activeNav, setActiveNav] = useState<ActiveNavId>('home');
   const [user, setUser] = useState<User | null>(null);
   const [isHydrating, setIsHydrating] = useState(true);
+  const [isLoggingOut, setIsLoggingOut] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -33,13 +37,21 @@ export function App() {
 
   function handleAuthenticated(auth: AuthResponse) {
     setUser(auth.user);
+    setActiveNav('home');
     setScreen('home');
   }
 
   async function handleLogout() {
-    await api.logout();
-    setUser(null);
-    setScreen('login');
+    if (isLoggingOut) return;
+    setIsLoggingOut(true);
+    try {
+      await api.logout();
+      setUser(null);
+      setActiveNav('home');
+      setScreen('login');
+    } finally {
+      setIsLoggingOut(false);
+    }
   }
 
   if (isHydrating) {
@@ -47,7 +59,18 @@ export function App() {
   }
 
   if (screen === 'home' && user) {
-    return <HomeView user={user} onLogout={handleLogout} />;
+    return (
+      <div className="app-shell">
+        <Sidebar
+          user={user}
+          activeNav={activeNav}
+          onSelectNav={setActiveNav}
+          onLogout={() => void handleLogout()}
+          isLoggingOut={isLoggingOut}
+        />
+        {activeNav === 'peers' ? <PeersView user={user} /> : <HomeView />}
+      </div>
+    );
   }
 
   if (screen === 'register') {

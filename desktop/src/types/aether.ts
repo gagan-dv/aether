@@ -2,6 +2,8 @@ export type AppScreen = 'login' | 'register' | 'home';
 
 export type SidebarNavId = 'home' | 'peers' | 'jobs' | 'settings';
 
+export type ActiveNavId = 'home' | 'peers';
+
 export interface User {
   id: string;
   name: string;
@@ -25,6 +27,98 @@ export interface LoginPayload {
 export interface AuthResponse {
   user: User;
   token: string;
+}
+
+export type FriendRelationshipStatus =
+  | 'none'
+  | 'pending_outgoing'
+  | 'pending_incoming'
+  | 'accepted';
+
+export type FriendRequestDecision = 'accepted' | 'rejected';
+
+export type FriendshipRecordStatus = 'pending' | 'accepted' | 'rejected';
+
+export interface FriendSearchResult {
+  user_id: string;
+  name: string;
+  aether_id: string;
+  relationship_status: FriendRelationshipStatus;
+  friendship_id?: string | null;
+}
+
+export interface FriendSummary {
+  user_id: string;
+  name: string;
+  aether_id: string;
+  friendship_id: string;
+  created_at: string;
+}
+
+export interface FriendListResponse {
+  friends: FriendSummary[];
+  incoming_requests: FriendSummary[];
+  outgoing_requests: FriendSummary[];
+}
+
+export type SendFriendRequestPayload =
+  | { aether_id: string; receiver_id?: never }
+  | { receiver_id: string; aether_id?: never };
+
+export interface RespondToFriendRequestPayload {
+  decision: FriendRequestDecision;
+}
+
+export interface FriendActionResult {
+  friendship_id: string;
+  user_id: string;
+  name: string;
+  aether_id: string;
+  status: FriendshipRecordStatus;
+  created_at: string;
+}
+
+export type PeerRelationshipStatus =
+  | 'none'
+  | 'friends'
+  | 'outgoing_pending'
+  | 'incoming_pending';
+
+export interface PeerLookupPeer {
+  id: string;
+  name: string;
+  aether_id: string;
+  node_label: string;
+}
+
+export interface PeerLookupResult {
+  peer: PeerLookupPeer;
+  relationship_status: PeerRelationshipStatus;
+  friendship_id: string | null;
+}
+
+export interface TrustedFriend {
+  friendship_id: string;
+  peer_id: string;
+  name: string;
+  aether_id: string;
+  node_label: string;
+  connected_at: string;
+}
+
+export interface FriendRequestRecord {
+  friendship_id: string;
+  peer_id: string;
+  name: string;
+  aether_id: string;
+  node_label: string;
+  created_at: string;
+}
+
+export interface FriendsSnapshot {
+  friends: TrustedFriend[];
+  incoming_requests: FriendRequestRecord[];
+  outgoing_requests: FriendRequestRecord[];
 }
 
 export type WorkerStatus = 'online_ready' | 'sharing_paused' | 'busy' | 'offline';
@@ -80,5 +174,5 @@ export interface HomeDashboardSnapshot {
 }
 
 export interface ApiFieldValidation {
-  field?: 'name' | 'email' | 'password' | 'confirmPassword';
+  field?: 'name' | 'email' | 'password' | 'confirmPassword' | 'aether_id';
 }

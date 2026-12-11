@@ -61,14 +61,6 @@ export function LoginView({
     }
   }
 
-  function handleFillDemo() {
-    const demo = api.getDemoCredentials();
-    setEmail(demo.email);
-    setPassword(demo.password);
-    setFieldErrors({});
-    setFormError(null);
-  }
-
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setFormError(null);
@@ -117,17 +109,7 @@ export function LoginView({
         </div>
 
         <div className="auth-heading-group">
-          <div className="auth-title-row">
-            <h1 className="auth-heading">Sign in to Aether</h1>
-            <button
-              type="button"
-              className="demo-fill-btn"
-              onClick={handleFillDemo}
-              disabled={isSubmitting}
-            >
-              Fill demo node
-            </button>
-          </div>
+          <h1 className="auth-heading">Sign in to Aether</h1>
           <p className="auth-subtitle">
             Access your local GPU kill-switch, peer pool, and training runs.
           </p>

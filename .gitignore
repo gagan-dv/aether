@@ -5,6 +5,19 @@ dist-electron/
 .vite/
 *.tsbuildinfo
 
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Local environment files
+.env
+infra/.env
+backend/.env
+desktop/.env
+
 # Logs & OS files
 *.log
 npm-debug.log*
