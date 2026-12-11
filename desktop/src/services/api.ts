@@ -375,6 +375,26 @@ function normalizeFriendRequestBody(
   return { receiver_id: target.receiver_id };
 }
 
+async function requestRespondToFriend(
+  friendshipId: string,
+  decision: FriendRequestDecision,
+): Promise<FriendActionResult> {
+  return authorizedRequestJson<FriendActionResult>(
+    `/api/v1/friends/requests/${encodeURIComponent(friendshipId)}/respond`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ decision }),
+    },
+  );
+}
+
+async function requestDeleteFriendship(friendshipId: string): Promise<void> {
+  await authorizedRequestJson<{ detail: string }>(
+    `/api/v1/friends/${encodeURIComponent(friendshipId)}`,
+    { method: 'DELETE' },
+  );
+}
+
 export const api = {
   /**
    * Restores an active session by validating the stored Bearer JWT with GET /api/v1/auth/me.
@@ -460,23 +480,38 @@ export const api = {
   },
 
   /**
-   * Exact-match peer search via GET /api/v1/friends/search?aether_id=...
+   * Lists accepted friends and pending requests via GET /api/v1/friends.
    */
-  async searchPeerByAetherId(aetherId: string): Promise<FriendSearchResult> {
-    const query = encodeURIComponent(aetherId.trim().toUpperCase());
-    return authorizedRequestJson<FriendSearchResult>(
-      `/api/v1/friends/search?aether_id=${query}`,
-      { method: 'GET' },
-    );
+  async getFriendsSnapshot(): Promise<FriendsSnapshot> {
+    const data = await authorizedRequestJson<FriendListResponse>('/api/v1/friends', {
+      method: 'GET',
+    });
+    return {
+      friends: data.friends.map(toTrustedFriend),
+      incoming_requests: data.incoming_requests.map(toFriendRequestRecord),
+      outgoing_requests: data.outgoing_requests.map(toFriendRequestRecord),
+    };
   },
 
   /**
-   * Lists bidirectional friends and pending requests via GET /api/v1/friends.
+   * Exact-match peer search via GET /api/v1/friends/search?aether_id=...
    */
-  async listFriends(): Promise<FriendListResponse> {
-    return authorizedRequestJson<FriendListResponse>('/api/v1/friends', {
-      method: 'GET',
-    });
+  async lookupPeerByAetherId(aetherId: string): Promise<PeerLookupResult> {
+    const query = encodeURIComponent(aetherId.trim().toUpperCase());
+    const result = await authorizedRequestJson<FriendSearchResult>(
+      `/api/v1/friends/search?aether_id=${query}`,
+      { method: 'GET' },
+    );
+    return {
+      peer: {
+        id: result.user_id,
+        name: result.name,
+        aether_id: result.aether_id,
+        node_label: deriveNodeLabel(result.name),
+      },
+      relationship_status: mapFriendRelationshipStatus(result.relationship_status),
+      friendship_id: result.friendship_id ?? null,
+    };
   },
 
   /**
@@ -492,94 +527,31 @@ export const api = {
   },
 
   /**
-   * Accepts or rejects an incoming friend request via POST /api/v1/friends/requests/{id}/respond.
+   * Accepts an incoming friend request via POST /api/v1/friends/requests/{id}/respond.
    */
-  async respondToFriendRequest(
-    friendshipId: string,
-    decision: FriendRequestDecision,
-  ): Promise<FriendActionResult> {
-    return authorizedRequestJson<FriendActionResult>(
-      `/api/v1/friends/requests/${encodeURIComponent(friendshipId)}/respond`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ decision }),
-      },
-    );
+  async acceptFriendRequest(friendshipId: string): Promise<void> {
+    await requestRespondToFriend(friendshipId, 'accepted');
   },
 
   /**
-   * Unfriends an accepted peer or cancels a pending outgoing request via DELETE /api/v1/friends/{id}.
-   */
-  async removeFriend(friendshipId: string): Promise<{ detail: string }> {
-    return authorizedRequestJson<{ detail: string }>(
-      `/api/v1/friends/${encodeURIComponent(friendshipId)}`,
-      { method: 'DELETE' },
-    );
-  },
-
-  /**
-   * Legacy UI adapter mapping listFriends() into the PeersView snapshot shape.
-   */
-  async getFriendsSnapshot(): Promise<FriendsSnapshot> {
-    const data = await this.listFriends();
-    return {
-      friends: data.friends.map(toTrustedFriend),
-      incoming_requests: data.incoming_requests.map(toFriendRequestRecord),
-      outgoing_requests: data.outgoing_requests.map(toFriendRequestRecord),
-    };
-  },
-
-  /**
-   * Legacy UI adapter mapping searchPeerByAetherId() into the PeersView lookup shape.
-   */
-  async lookupPeerByAetherId(aetherId: string): Promise<PeerLookupResult> {
-    const result = await this.searchPeerByAetherId(aetherId);
-    return {
-      peer: {
-        id: result.user_id,
-        name: result.name,
-        aether_id: result.aether_id,
-        node_label: deriveNodeLabel(result.name),
-      },
-      relationship_status: mapFriendRelationshipStatus(result.relationship_status),
-      friendship_id: result.friendship_id ?? null,
-    };
-  },
-
-  /**
-   * Legacy UI adapter accepting an incoming friend request.
-   */
-  async acceptFriendRequest(friendshipId: string): Promise<TrustedFriend> {
-    const result = await this.respondToFriendRequest(friendshipId, 'accepted');
-    return {
-      friendship_id: result.friendship_id,
-      peer_id: result.user_id,
-      name: result.name,
-      aether_id: result.aether_id,
-      node_label: deriveNodeLabel(result.name),
-      connected_at: result.created_at,
-    };
-  },
-
-  /**
-   * Legacy UI adapter rejecting an incoming friend request.
+   * Rejects an incoming friend request via POST /api/v1/friends/requests/{id}/respond.
    */
   async rejectFriendRequest(friendshipId: string): Promise<void> {
-    await this.respondToFriendRequest(friendshipId, 'rejected');
+    await requestRespondToFriend(friendshipId, 'rejected');
   },
 
   /**
-   * Legacy UI adapter cancelling an outgoing pending request.
+   * Cancels an outgoing pending request via DELETE /api/v1/friends/{id}.
    */
   async cancelFriendRequest(friendshipId: string): Promise<void> {
-    await this.removeFriend(friendshipId);
+    await requestDeleteFriendship(friendshipId);
   },
 
   /**
-   * Legacy UI adapter unfriending an accepted peer.
+   * Unfriends an accepted peer via DELETE /api/v1/friends/{id}.
    */
   async unfriend(friendshipId: string): Promise<void> {
-    await this.removeFriend(friendshipId);
+    await requestDeleteFriendship(friendshipId);
   },
 
   /**

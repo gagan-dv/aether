@@ -18,7 +18,6 @@ from app.schemas.workers import (
     MyWorkersResponse,
     WorkerHeartbeatRequest,
     WorkerHeartbeatResponse,
-    WorkerOnlineStatus,
     WorkerRegisterRequest,
     WorkerResponse,
 )
@@ -37,15 +36,6 @@ def is_worker_online(
     if worker.status != "online" or worker.last_seen is None:
         return False
     return (now - worker.last_seen) <= timedelta(seconds=timeout_seconds)
-
-
-def compute_worker_status(
-    worker: Worker,
-    now: datetime,
-    timeout_seconds: int,
-) -> WorkerOnlineStatus:
-    """Resolve effective online/offline status against the heartbeat timeout."""
-    return "online" if is_worker_online(worker, now, timeout_seconds) else "offline"
 
 
 def _to_gpu_response(

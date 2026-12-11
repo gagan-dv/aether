@@ -65,10 +65,6 @@ export type SendFriendRequestPayload =
   | { aether_id: string; receiver_id?: never }
   | { receiver_id: string; aether_id?: never };
 
-export interface RespondToFriendRequestPayload {
-  decision: FriendRequestDecision;
-}
-
 export interface FriendActionResult {
   friendship_id: string;
   user_id: string;

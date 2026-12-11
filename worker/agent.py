@@ -7,7 +7,6 @@ from dataclasses import dataclass
 import logging
 import signal
 import socket
-import sys
 import threading
 from types import FrameType
 from typing import Sequence
