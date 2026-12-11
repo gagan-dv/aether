@@ -31,9 +31,13 @@ export function ProviderInterlockCard({
   );
 
   const isEnabled = telemetry.sharing_enabled;
+  const hasRegisteredWorker = telemetry.worker_id !== null;
+  const hasVramTelemetry =
+    telemetry.total_vram_mb > 0 && telemetry.worker_status !== 'offline';
   const workerBadgeReady =
     telemetry.worker_status === 'online_ready' ||
     telemetry.worker_status === 'busy';
+  const usedSegmentTone = isEnabled ? 'is-used-live' : 'is-used-local';
 
   return (
     <section
@@ -65,6 +69,12 @@ export function ProviderInterlockCard({
           type="button"
           aria-pressed={isEnabled}
           aria-busy={isToggling}
+          disabled={isToggling || !hasRegisteredWorker}
+          title={
+            hasRegisteredWorker
+              ? undefined
+              : 'Start a local worker agent to toggle GPU sharing'
+          }
           onClick={onToggleSharing}
           className={`kill-switch-btn ${
             isEnabled ? 'is-enabled' : 'is-paused'
@@ -77,20 +87,40 @@ export function ProviderInterlockCard({
         </button>
       </div>
 
-      <div
-        className="vram-segments"
-        role="img"
-        aria-label={`Local VRAM allocation: ${mbLabel}`}
-      >
-        {Array.from({ length: 24 }, (_, idx) => {
-          const isUsed = idx < usedSegments;
-          const segmentClass = isUsed
-            ? isEnabled
-              ? 'is-used-live'
-              : 'is-used-local'
-            : 'is-free';
-          return <div key={idx} className={`vram-segment ${segmentClass}`} />;
-        })}
+      <div className="vram-meter">
+        <div
+          className="vram-segments"
+          role="img"
+          aria-label={`Local VRAM allocation: ${mbLabel}`}
+        >
+          {Array.from({ length: 24 }, (_, idx) => {
+            if (!hasVramTelemetry) {
+              return <div key={idx} className="vram-segment is-idle" />;
+            }
+            const isUsed = idx < usedSegments;
+            const segmentClass = isUsed ? usedSegmentTone : 'is-free';
+            return <div key={idx} className={`vram-segment ${segmentClass}`} />;
+          })}
+        </div>
+
+        <div className="vram-legend" aria-hidden="true">
+          <span className="vram-legend-item">
+            <span
+              className={`vram-legend-swatch ${
+                hasVramTelemetry ? usedSegmentTone : 'is-idle'
+              }`}
+            />
+            <span>Used</span>
+          </span>
+          <span className="vram-legend-item">
+            <span
+              className={`vram-legend-swatch ${
+                hasVramTelemetry ? 'is-free' : 'is-idle'
+              }`}
+            />
+            <span>Free</span>
+          </span>
+        </div>
       </div>
 
       <div className="interlock-metrics">
@@ -106,7 +136,9 @@ export function ProviderInterlockCard({
             {telemetry.utilization_percent}%
           </span>
           <span className="metric-sub mono-data">
-            {telemetry.temperature_c}°C core temp
+            {telemetry.temperature_c !== null
+              ? `${telemetry.temperature_c}°C core temp`
+              : 'Thermal sensor offline'}
           </span>
         </div>
 
@@ -120,7 +152,11 @@ export function ProviderInterlockCard({
             {WORKER_STATUS_LABEL[telemetry.worker_status]}
           </span>
           <span className="metric-sub">
-            {isEnabled ? 'Accepting trusted peers' : 'Kill-switch disengaged'}
+            {!hasRegisteredWorker
+              ? 'No daemon registered'
+              : isEnabled
+                ? 'Accepting trusted peers'
+                : 'Kill-switch disengaged'}
           </span>
         </div>
 
@@ -130,9 +166,13 @@ export function ProviderInterlockCard({
             {telemetry.worker_name}
           </span>
           <span className="metric-sub mono-data">
-            {isEnabled
-              ? `Peer listen :${telemetry.listen_port}`
-              : 'Mesh port closed'}
+            {!hasRegisteredWorker
+              ? 'Run worker/agent.py'
+              : isEnabled
+                ? telemetry.listen_port
+                  ? `Peer listen :${telemetry.listen_port}`
+                  : 'Sharing enabled'
+                : 'Mesh port closed'}
           </span>
         </div>
       </div>

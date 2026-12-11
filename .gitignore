@@ -17,6 +17,7 @@ __pycache__/
 infra/.env
 backend/.env
 desktop/.env
+worker/.env
 
 # Logs & OS files
 *.log

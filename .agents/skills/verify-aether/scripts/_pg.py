@@ -84,11 +84,15 @@ async def check_doctor(db_name: str) -> dict[str, object]:
             alembic_rev = await conn.scalar(text("SELECT version_num FROM alembic_version"))
             users_count = await conn.scalar(text("SELECT COUNT(*) FROM users"))
             friendships_count = await conn.scalar(text("SELECT COUNT(*) FROM friendships"))
+            workers_count = await conn.scalar(text("SELECT COUNT(*) FROM workers"))
+            gpu_devices_count = await conn.scalar(text("SELECT COUNT(*) FROM gpu_devices"))
         return {
             "db_name": db_name,
             "alembic_revision": alembic_rev,
             "users_count": int(users_count or 0),
             "friendships_count": int(friendships_count or 0),
+            "workers_count": int(workers_count or 0),
+            "gpu_devices_count": int(gpu_devices_count or 0),
         }
     finally:
         await engine.dispose()

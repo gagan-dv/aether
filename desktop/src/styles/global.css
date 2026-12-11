@@ -764,7 +764,14 @@ a {
 }
 
 .kill-switch-btn:disabled {
-  opacity: 0.65;
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.vram-meter {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .vram-segments {
@@ -781,16 +788,45 @@ a {
   transition: background-color 120ms var(--ease-hover);
 }
 
-.vram-segment.is-used-live {
+.vram-segment.is-idle,
+.vram-legend-swatch.is-idle {
+  background-color: var(--bg-segment-idle);
+}
+
+.vram-segment.is-used-live,
+.vram-legend-swatch.is-used-live {
   background-color: var(--signal-amber);
 }
 
-.vram-segment.is-used-local {
+.vram-segment.is-used-local,
+.vram-legend-swatch.is-used-local {
   background-color: var(--text-muted);
 }
 
-.vram-segment.is-free {
+.vram-segment.is-free,
+.vram-legend-swatch.is-free {
   background-color: var(--signal-sage);
+}
+
+.vram-legend {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.vram-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vram-legend-swatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 1px;
+  background-color: var(--bg-segment-idle);
 }
 
 .interlock-metrics {

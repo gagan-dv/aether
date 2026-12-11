@@ -1,12 +1,9 @@
-import { Eye, EyeOff, ServerOff } from 'lucide-react';
+import { ServerOff } from 'lucide-react';
 import type { PeerAvailability, PeerGpu } from '../types/aether';
-import { formatVramMb } from '../utils/format';
+import { formatRelativeTime, formatVramMb } from '../utils/format';
 
 interface PeerGpusPanelProps {
   peers: PeerGpu[];
-  isEmptyPreview: boolean;
-  isUpdatingPreview: boolean;
-  onToggleEmptyPreview: () => void;
 }
 
 const AVAILABILITY_BADGE: Record<
@@ -18,12 +15,7 @@ const AVAILABILITY_BADGE: Record<
   offline: { label: 'Offline', tone: 'is-neutral' },
 };
 
-export function PeerGpusPanel({
-  peers,
-  isEmptyPreview,
-  isUpdatingPreview,
-  onToggleEmptyPreview,
-}: PeerGpusPanelProps) {
+export function PeerGpusPanel({ peers }: PeerGpusPanelProps) {
   const readyCount = peers.filter((p) => p.availability === 'available').length;
 
   return (
@@ -34,28 +26,6 @@ export function PeerGpusPanel({
           <span className="panel-count mono-data">
             {readyCount} ready
           </span>
-        </div>
-
-        <div className="panel-actions">
-          <button
-            type="button"
-            className="panel-toggle-btn"
-            disabled={isUpdatingPreview}
-            onClick={onToggleEmptyPreview}
-            aria-pressed={isEmptyPreview}
-          >
-            {isEmptyPreview ? (
-              <>
-                <Eye size={13} strokeWidth={1.75} aria-hidden="true" />
-                <span>Show peers</span>
-              </>
-            ) : (
-              <>
-                <EyeOff size={13} strokeWidth={1.75} aria-hidden="true" />
-                <span>Empty state</span>
-              </>
-            )}
-          </button>
         </div>
       </div>
 
@@ -103,7 +73,7 @@ export function PeerGpusPanel({
                     <td>
                       <div className="cell-primary">{peer.gpu_name}</div>
                       <div className="cell-secondary mono-data">
-                        {peer.latency_ms} ms RTT
+                        Seen {formatRelativeTime(peer.last_seen)}
                       </div>
                     </td>
                     <td className="is-right mono-data">

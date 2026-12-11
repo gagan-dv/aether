@@ -1,0 +1,10 @@
+[project]
+name = "aether-worker"
+version = "0.1.0"
+description = "Aether local GPU telemetry probe and heartbeat worker agent"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.28.1",
+    "nvidia-ml-py>=12.570.86",
+    "pydantic-settings>=2.8.1",
+]

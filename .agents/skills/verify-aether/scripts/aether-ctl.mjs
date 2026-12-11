@@ -11,9 +11,12 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..', '..', '..');
 const BACKEND_DIR = path.join(REPO_ROOT, 'backend');
 const DESKTOP_DIR = path.join(REPO_ROOT, 'desktop');
+const WORKER_DIR = path.join(REPO_ROOT, 'worker');
 const PG_HELPER = path.join(__dirname, '_pg.py');
 const BACKEND_PYTHON = path.join(BACKEND_DIR, '.venv', 'bin', 'python');
 const BACKEND_UVICORN = path.join(BACKEND_DIR, '.venv', 'bin', 'uvicorn');
+const WORKER_PYTHON = path.join(WORKER_DIR, '.venv', 'bin', 'python');
+const WORKER_AGENT = path.join(WORKER_DIR, 'agent.py');
 
 const desktopRequire = createRequire(path.join(DESKTOP_DIR, 'package.json'));
 
@@ -385,6 +388,11 @@ function killPidSafely(pid, expectedFragment) {
 
 function cleanupStateProcessesAndDb(paths, state) {
   if (state?.pids) {
+    if (Array.isArray(state.pids.workers)) {
+      for (const worker of state.pids.workers) {
+        killPidSafely(worker.pid, 'agent.py');
+      }
+    }
     killPidSafely(state.pids.electron, 'electron');
     killPidSafely(state.pids.vite, 'vite');
     killPidSafely(state.pids.backend, 'uvicorn');
@@ -852,13 +860,140 @@ function cmdCleanup(flags) {
   );
 }
 
+async function cmdWorkerStart(flags) {
+  const { paths, state } = readState(flags.run);
+  if (!fs.existsSync(WORKER_PYTHON)) {
+    throw new Error(`Worker Python not found at ${WORKER_PYTHON}. Run "uv sync" in worker/.`);
+  }
+  const hasToken = Boolean(flags.token);
+  const hasCreds = Boolean(flags.email && flags.password);
+  if (!hasToken && !hasCreds) {
+    throw new Error('worker-start requires --token <JWT> or --email <email> --password <pw>');
+  }
+
+  const workerName = String(flags['worker-name'] || `verify-worker-${Date.now()}`);
+  const interval = String(flags.interval || '2');
+  const args = [
+    WORKER_AGENT,
+    '--api-url',
+    state.urls.api,
+    '--worker-name',
+    workerName,
+    '--interval',
+    interval,
+  ];
+  if (hasToken) {
+    args.push('--token', String(flags.token));
+  } else {
+    args.push('--email', String(flags.email), '--password', String(flags.password));
+  }
+  if (flags.hostname) {
+    args.push('--hostname', String(flags.hostname));
+  }
+  if (flags.once) {
+    args.push('--once');
+  }
+
+  const logName = `worker-${workerName.replace(/[^a-zA-Z0-9_-]/g, '-')}.log`;
+  const logPath = path.join(paths.logsDir, logName);
+  const outFd = fs.openSync(logPath, 'w');
+
+  let childExited = null;
+  const workerChild = spawn(WORKER_PYTHON, args, {
+    cwd: WORKER_DIR,
+    env: { ...process.env, PYTHONUNBUFFERED: '1' },
+    detached: true,
+    stdio: ['ignore', outFd, outFd],
+  });
+  workerChild.on('exit', (code, sig) => {
+    childExited = { code, sig };
+  });
+  workerChild.unref();
+  fs.closeSync(outFd);
+
+  if (!flags.once) {
+    if (!Array.isArray(state.pids.workers)) {
+      state.pids.workers = [];
+    }
+    state.pids.workers.push({ pid: workerChild.pid, workerName, logPath });
+    fs.writeFileSync(paths.statePath, JSON.stringify(state, null, 2));
+  }
+
+  try {
+    const marker = flags.once ? 'Sent single heartbeat' : 'Registered worker=';
+    await waitUntil(async () => {
+      const log = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8') : '';
+      if (log.includes(marker)) {
+        return true;
+      }
+      if (childExited || (!flags.once && !isPidAlive(workerChild.pid, 'agent.py'))) {
+        throw new Error(`Worker exited early: ${log.trim() || JSON.stringify(childExited)}`);
+      }
+      return false;
+    }, Number(flags['timeout-ms'] || 10000), 150, `worker registration (${workerName})`);
+  } catch (err) {
+    if (!flags.once) {
+      killPidSafely(workerChild.pid, 'agent.py');
+    }
+    throw err;
+  }
+
+  const logText = fs.readFileSync(logPath, 'utf8');
+  console.log(
+    JSON.stringify(
+      {
+        started: true,
+        pid: workerChild.pid,
+        workerName,
+        once: Boolean(flags.once),
+        logPath,
+        lastLogLine: logText.trim().split('\n').slice(-1)[0] || '',
+      },
+      null,
+      2,
+    ),
+  );
+}
+
+function cmdWorkerStop(flags) {
+  const { paths, state } = readState(flags.run);
+  const tracked = Array.isArray(state.pids?.workers) ? state.pids.workers : [];
+  const targetName = flags['worker-name'] ? String(flags['worker-name']) : null;
+  const remaining = [];
+  const stopped = [];
+
+  for (const worker of tracked) {
+    if (targetName && worker.workerName !== targetName) {
+      remaining.push(worker);
+      continue;
+    }
+    if (isPidAlive(worker.pid, 'agent.py')) {
+      try {
+        process.kill(worker.pid, 'SIGINT');
+      } catch {
+        // Ignore if exited concurrently.
+      }
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline && isPidAlive(worker.pid, 'agent.py')) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+      }
+      killPidSafely(worker.pid, 'agent.py');
+    }
+    stopped.push(worker);
+  }
+
+  state.pids.workers = remaining;
+  fs.writeFileSync(paths.statePath, JSON.stringify(state, null, 2));
+  console.log(JSON.stringify({ stopped, remainingCount: remaining.length }, null, 2));
+}
+
 async function main() {
   const { positionals, flags } = parseArgs(process.argv.slice(2));
   const cmd = positionals[0];
 
   if (!cmd || cmd === '--help' || cmd === 'help') {
     console.log(
-      'Usage: aether-ctl.mjs <launch|doctor|snapshot|screenshot|click|fill|reload|wait-for|db-query|api|cleanup> [flags]',
+      'Usage: aether-ctl.mjs <launch|doctor|snapshot|screenshot|click|fill|reload|wait-for|db-query|api|worker-start|worker-stop|cleanup> [flags]',
     );
     return;
   }
@@ -873,6 +1008,8 @@ async function main() {
   if (cmd === 'wait-for') return cmdWaitFor(flags);
   if (cmd === 'db-query') return cmdDbQuery(flags);
   if (cmd === 'api') return cmdApi(flags);
+  if (cmd === 'worker-start') return cmdWorkerStart(flags);
+  if (cmd === 'worker-stop') return cmdWorkerStop(flags);
   if (cmd === 'cleanup') return cmdCleanup(flags);
 
   throw new Error(`Unknown subcommand: ${cmd}`);

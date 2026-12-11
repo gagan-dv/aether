@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     jwt_secret_key: str = "dev-only-change-me-use-at-least-32-random-bytes"
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 60 * 24 * 7
+    worker_heartbeat_timeout_seconds: int = 30
     cors_origins: Annotated[list[str], NoDecode] = [
         "http://localhost:5173",
         "http://127.0.0.1:5173",

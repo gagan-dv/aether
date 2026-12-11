@@ -1,147 +1,16 @@
 from __future__ import annotations
 
 import asyncio
-import os
-import subprocess
-import sys
-from collections.abc import AsyncGenerator
-from pathlib import Path
 from uuid import UUID
 
-import asyncpg
 import httpx
 import pytest
-import pytest_asyncio
-from sqlalchemy import select, text
-from sqlalchemy.engine import make_url
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import (
-    AsyncEngine,
-    AsyncSession,
-    async_sessionmaker,
-    create_async_engine,
-)
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.config import get_settings
-from app.core.database import get_db
-from app.main import create_app
-from app.models import Friendship, Job, JobApproval, User, Worker
-
-BACKEND_ROOT = Path(__file__).resolve().parents[1]
-
-
-def _build_test_database_urls() -> tuple[str, str, str]:
-    configured = os.environ.get("TEST_DATABASE_URL") or get_settings().database_url
-    parsed = make_url(configured)
-    test_db_name = f"{parsed.database or 'aether'}_test"
-    if parsed.database and parsed.database.endswith("_test"):
-        test_db_name = parsed.database
-    test_sa_url = parsed.set(database=test_db_name).render_as_string(hide_password=False)
-    admin_pg_url = (
-        parsed.set(drivername="postgresql", database=parsed.database or "postgres")
-        .render_as_string(hide_password=False)
-    )
-    return test_db_name, test_sa_url, admin_pg_url
-
-
-TEST_DB_NAME, TEST_DATABASE_URL, ADMIN_PG_URL = _build_test_database_urls()
-
-
-async def _ensure_test_database_exists() -> None:
-    conn = await asyncpg.connect(ADMIN_PG_URL)
-    try:
-        exists = await conn.fetchval(
-            "SELECT 1 FROM pg_database WHERE datname = $1",
-            TEST_DB_NAME,
-        )
-        if not exists:
-            safe_ident = TEST_DB_NAME.replace('"', '""')
-            await conn.execute(f'CREATE DATABASE "{safe_ident}"')
-    finally:
-        await conn.close()
-
-
-@pytest.fixture(scope="module", autouse=True)
-def migrate_test_database() -> None:
-    """Create the isolated test PostgreSQL database and migrate it to Alembic head."""
-    asyncio.run(_ensure_test_database_exists())
-    env = os.environ.copy()
-    env["DATABASE_URL"] = TEST_DATABASE_URL
-    alembic_exe = str(Path(sys.executable).with_name("alembic"))
-    subprocess.run(
-        [alembic_exe, "upgrade", "head"],
-        cwd=str(BACKEND_ROOT),
-        env=env,
-        check=True,
-    )
-
-
-@pytest_asyncio.fixture
-async def db_session_factory() -> AsyncGenerator[async_sessionmaker[AsyncSession], None]:
-    """Provide a clean live-PostgreSQL session factory truncated per test."""
-    engine: AsyncEngine = create_async_engine(TEST_DATABASE_URL, poolclass=NullPool)
-    session_factory = async_sessionmaker(
-        bind=engine,
-        class_=AsyncSession,
-        expire_on_commit=False,
-    )
-    async with engine.begin() as conn:
-        await conn.execute(
-            text(
-                "TRUNCATE TABLE "
-                "artifacts, job_events, job_workers, job_approvals, "
-                "jobs, gpu_devices, workers, friendships, revoked_tokens, users "
-                "CASCADE"
-            )
-        )
-    try:
-        yield session_factory
-    finally:
-        await engine.dispose()
-
-
-@pytest_asyncio.fixture
-async def client(
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> AsyncGenerator[httpx.AsyncClient, None]:
-    """FastAPI ASGI test client wired to the live PostgreSQL test database."""
-    app = create_app()
-
-    async def override_get_db() -> AsyncGenerator[AsyncSession, None]:
-        async with db_session_factory() as session:
-            yield session
-
-    app.dependency_overrides[get_db] = override_get_db
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(
-        transport=transport,
-        base_url="http://127.0.0.1:8000",
-    ) as async_client:
-        yield async_client
-
-
-async def _register_user(
-    client: httpx.AsyncClient,
-    name: str,
-    email: str,
-) -> dict[str, str]:
-    res = await client.post(
-        "/api/v1/auth/register",
-        json={"name": name, "email": email, "password": "password123"},
-    )
-    assert res.status_code == 201, res.text
-    payload = res.json()
-    return {
-        "user_id": payload["user"]["id"],
-        "name": payload["user"]["name"],
-        "aether_id": payload["user"]["aether_id"],
-        "token": payload["access_token"],
-    }
-
-
-def _auth_headers(token: str) -> dict[str, str]:
-    return {"Authorization": f"Bearer {token}"}
+from app.models import Friendship, Job, JobApproval, Worker
+from tests.conftest import auth_headers, register_user
 
 
 @pytest.mark.asyncio
@@ -161,8 +30,8 @@ async def test_friends_routes_require_valid_non_revoked_jwt(
     ).status_code == 401
     assert (await client.delete(f"/api/v1/friends/{fake_fid}")).status_code == 401
 
-    alice = await _register_user(client, "Alice Chen", "alice@aether.dev")
-    headers = _auth_headers(alice["token"])
+    alice = await register_user(client, "Alice Chen", "alice@aether.dev")
+    headers = auth_headers(alice["token"])
     logout_res = await client.post("/api/v1/auth/logout", headers=headers)
     assert logout_res.status_code == 200
 
@@ -178,9 +47,9 @@ async def test_friends_routes_require_valid_non_revoked_jwt(
 async def test_exact_search_hides_self_and_partial_queries(
     client: httpx.AsyncClient,
 ) -> None:
-    alice = await _register_user(client, "Alice Chen", "alice@aether.dev")
-    bob = await _register_user(client, "Bob Verma", "bob@aether.dev")
-    alice_headers = _auth_headers(alice["token"])
+    alice = await register_user(client, "Alice Chen", "alice@aether.dev")
+    bob = await register_user(client, "Bob Verma", "bob@aether.dev")
+    alice_headers = auth_headers(alice["token"])
 
     # Self-lookup returns 404 identical to missing peer (no enumeration).
     self_res = await client.get(
@@ -221,13 +90,13 @@ async def test_exact_search_hides_self_and_partial_queries(
 async def test_friend_request_lifecycle_guards_and_rerequest_after_reject(
     client: httpx.AsyncClient,
 ) -> None:
-    alice = await _register_user(client, "Alice Chen", "alice@aether.dev")
-    bob = await _register_user(client, "Bob Verma", "bob@aether.dev")
-    charlie = await _register_user(client, "Charlie Rao", "charlie@aether.dev")
+    alice = await register_user(client, "Alice Chen", "alice@aether.dev")
+    bob = await register_user(client, "Bob Verma", "bob@aether.dev")
+    charlie = await register_user(client, "Charlie Rao", "charlie@aether.dev")
 
-    alice_h = _auth_headers(alice["token"])
-    bob_h = _auth_headers(bob["token"])
-    charlie_h = _auth_headers(charlie["token"])
+    alice_h = auth_headers(alice["token"])
+    bob_h = auth_headers(bob["token"])
+    charlie_h = auth_headers(charlie["token"])
 
     # Self-request blocked with 400 (both aether_id and receiver_id).
     self_aether = await client.post(
@@ -329,7 +198,6 @@ async def test_friend_request_lifecycle_guards_and_rerequest_after_reject(
     assert rerequest.status_code == 201
     fid2 = rerequest.json()["friendship_id"]
 
-    # Alice cancels? No, Bob (requester of fid2) can cancel via DELETE, then re-send.
     cancel_res = await client.delete(f"/api/v1/friends/{fid2}", headers=bob_h)
     assert cancel_res.status_code == 200
 
@@ -358,7 +226,6 @@ async def test_friend_request_lifecycle_guards_and_rerequest_after_reject(
     winner = r1 if r1.status_code == 200 else r2
     assert winner.json()["status"] in ("accepted", "rejected")
 
-    # Re-create predictable accepted state if winner had been rejected (in case race chose rejected).
     if winner.json()["status"] != "accepted":
         res3 = await client.post(
             "/api/v1/friends/requests",
@@ -411,12 +278,12 @@ async def test_unfriend_rejects_pending_jobs_and_approvals_in_same_transaction(
     client: httpx.AsyncClient,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    alice = await _register_user(client, "Alice Chen", "alice@aether.dev")
-    bob = await _register_user(client, "Bob Verma", "bob@aether.dev")
-    charlie = await _register_user(client, "Charlie Rao", "charlie@aether.dev")
+    alice = await register_user(client, "Alice Chen", "alice@aether.dev")
+    bob = await register_user(client, "Bob Verma", "bob@aether.dev")
+    charlie = await register_user(client, "Charlie Rao", "charlie@aether.dev")
 
-    alice_h = _auth_headers(alice["token"])
-    bob_h = _auth_headers(bob["token"])
+    alice_h = auth_headers(alice["token"])
+    bob_h = auth_headers(bob["token"])
 
     req = await client.post(
         "/api/v1/friends/requests",
@@ -532,7 +399,6 @@ async def test_unfriend_rejects_pending_jobs_and_approvals_in_same_transaction(
         app_running_id = app_running.approval_id
         app_unrelated_id = app_unrelated.approval_id
 
-    # Receiver (Bob) or requester (Alice) can unfriend; Bob triggers unfriend here.
     unfriend_res = await client.delete(f"/api/v1/friends/{fid}", headers=bob_h)
     assert unfriend_res.status_code == 200
 
@@ -565,12 +431,11 @@ async def test_postgres_friendship_constraints_enforced(
     client: httpx.AsyncClient,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    alice = await _register_user(client, "Alice Chen", "alice@aether.dev")
-    bob = await _register_user(client, "Bob Verma", "bob@aether.dev")
+    alice = await register_user(client, "Alice Chen", "alice@aether.dev")
+    bob = await register_user(client, "Bob Verma", "bob@aether.dev")
     alice_uid = UUID(alice["user_id"])
     bob_uid = UUID(bob["user_id"])
 
-    # Symmetric unique index prevents reversed duplicate edge (bob -> alice when alice -> bob exists).
     async with db_session_factory() as db:
         db.add(Friendship(requester_id=alice_uid, receiver_id=bob_uid, status="pending"))
         await db.commit()
@@ -581,14 +446,12 @@ async def test_postgres_friendship_constraints_enforced(
             await db.commit()
         await db.rollback()
 
-    # Check constraint blocks invalid status.
     async with db_session_factory() as db:
         db.add(Friendship(requester_id=bob_uid, receiver_id=alice_uid, status="invalid_status"))
         with pytest.raises(IntegrityError):
             await db.commit()
         await db.rollback()
 
-    # Self-friendship constraint enforced.
     async with db_session_factory() as db:
         db.add(Friendship(requester_id=alice_uid, receiver_id=alice_uid, status="pending"))
         with pytest.raises(IntegrityError):

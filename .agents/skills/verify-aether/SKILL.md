@@ -82,8 +82,8 @@ node .agents/skills/verify-aether/scripts/aether-ctl.mjs db-query --run <id> --s
 Proof standards:
 - Exercise the real Electron user flow; never fabricate UI state via internal setters.
 - Capture before/action/after state (`snapshot` + `screenshot`), not only a terminal screenshot.
-- Verify persisted PostgreSQL side effects (`users`, `revoked_tokens`, `friendships`) via `db-query` (or a reload round-trip) for every mutating flow.
-- Current mock boundary: auth (`/api/v1/auth/*`) and friends (`/api/v1/friends/*`) hit real FastAPI + PostgreSQL; local GPU telemetry, GPU sharing kill-switch state, `Available Peer GPUs`, and `Recent Training Jobs` on `Home` still use client-side demonstration state in `desktop/src/services/api.ts` until Phase 2 worker telemetry ships. Do not claim Phase 2 hardware execution from `Home` toggle tests.
+- Verify persisted PostgreSQL side effects (`users`, `revoked_tokens`, `friendships`, `workers`, `gpu_devices`) via `db-query` (or a reload round-trip) for every mutating flow.
+- Current mock boundary: auth (`/api/v1/auth/*`), friends (`/api/v1/friends/*`), local worker NVML telemetry + GPU sharing kill-switch (`/api/v1/workers/*`), and live friend GPU availability (`/api/v1/gpus/available`) hit real FastAPI + PostgreSQL + `worker/agent.py`. Only `Recent Training Jobs` (`New Training Job` / job dispatch) remains an empty placeholder until Phase 2B/3 ships.
 
 ## Cleanup
 
@@ -93,7 +93,7 @@ Tear down only the instance started for `<id>` and keep all proof artifacts inta
 node .agents/skills/verify-aether/scripts/aether-ctl.mjs cleanup --run <id>
 ```
 
-`cleanup` stops only the exact recorded `electron`, `vite`, and `uvicorn` PIDs from `state.json` (never broad `pkill`), drops the disposable `aether_verify_<id>` PostgreSQL database, and deletes `/tmp/aether-verify-<id>/runtime/`. It never removes `/tmp/aether-verify-<id>/evidence/`. Run `cleanup` after failed attempts as well.
+`cleanup` stops only the exact recorded `worker`, `electron`, `vite`, and `uvicorn` PIDs from `state.json` (never broad `pkill`), drops the disposable `aether_verify_<id>` PostgreSQL database, and deletes `/tmp/aether-verify-<id>/runtime/`. It never removes `/tmp/aether-verify-<id>/evidence/`. Run `cleanup` after failed attempts as well.
 
 ## Helpers
 
@@ -108,5 +108,7 @@ node .agents/skills/verify-aether/scripts/aether-ctl.mjs cleanup --run <id>
   - `reload --run <id>`
   - `db-query --run <id> --sql "SELECT ..."`
   - `api --run <id> --method <METHOD> --path <PATH> [--token <JWT>] [--json '<JSON>']`
+  - `worker-start --run <id> (--token <JWT> | --email <email> --password <pw>) [--worker-name <name>] [--interval <sec>] [--once]`
+  - `worker-stop --run <id> [--worker-name <name>]`
   - `cleanup --run <id>`
 - [scripts/_pg.py](./scripts/_pg.py) — Python `asyncpg` + Alembic helper invoked internally by `aether-ctl.mjs` via `backend/.venv/bin/python`.

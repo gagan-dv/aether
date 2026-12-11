@@ -1,12 +1,14 @@
-# Home workspace & GPU sharing kill-switch
+# Home workspace, live worker telemetry & GPU sharing kill-switch
 
-Authenticated operators monitor local GPU sharing status, toggle the GPU Sharing kill-switch immediately without layout shift, inspect navigation stubs, and preview empty states on `Home`.
+Authenticated operators inspect real local NVML GPU telemetry from `worker/agent.py`, persist GPU sharing kill-switch state in PostgreSQL, monitor friend-only `Available Peer GPUs`, and view `Recent Training Jobs` placeholder status on `Home`.
 
 ## Sub-features
 
 - `home-shell` displays operator identity, derived node slug, copyable `aether_id` pill, active `Home` + `Peers & GPUs` nav items, and disabled `Soon` stubs for `Jobs` and `Settings`.
-- `home-kill-switch` flips `Disable GPU Sharing` (`SHARING ENABLED` / `Online · Ready`) <-> `Enable GPU Sharing` (`SHARING PAUSED` / `Paused · Local Only`).
-- `home-empty-previews` toggles empty states for `Available Peer GPUs` (`Empty state` / `Show peers`) and `Recent Training Jobs` (`Empty state` / `Show jobs`) while keeping `New Training Job` disabled.
+- `home-unregistered-state` renders `No Local GPU Worker Registered` with `Enable GPU Sharing` disabled when `/api/v1/workers/me` returns zero workers.
+- `home-live-worker-telemetry` reflects `worker/agent.py` NVML readings (`gpu_name`, total/available VRAM MB, utilization %, temperature °C, CUDA driver version, worker status, and Used/Free VRAM legend) within one 5-second poll cycle or reload.
+- `home-kill-switch` persists `PATCH /api/v1/workers/{worker_id}/sharing` across `SHARING ENABLED` (`Online · Ready` / `Disable GPU Sharing`) and `SHARING PAUSED` (`Paused · Local Only` / `Enable GPU Sharing`), surviving `reload`.
+- `home-friend-only-gpus` populates `Available Peer GPUs` exclusively from accepted friends with online workers and `sharing_enabled = true` (`GET /api/v1/gpus/available`), keeping `Recent Training Jobs` in its empty placeholder state until Phase 2B/3.
 
 ## How to get to it (user POV)
 
@@ -17,19 +19,24 @@ Authenticated operators monitor local GPU sharing status, toggle the GPU Sharing
 
 Preconditions:
 
-- Authenticated session is on `Local Hardware & Peer Mesh` (`Home` active).
+- Authenticated session is on `Local Hardware & Peer Mesh` (`Home` active), plus a remote peer user registered via `api` (`<PEER_B_TOKEN>` and `<PEER_B_ID>`) if testing friend-only peer GPU visibility.
 
-- **Confirm sidebar state & disabled stubs.** Capture initial state:
-  Run `node .agents/skills/verify-aether/scripts/aether-ctl.mjs snapshot --run <id> --path /tmp/aether-verify-<id>/evidence/home/initial.aria.txt`. Confirm `Home`, `Peers & GPUs` are enabled, `Jobs Soon` and `Settings Soon` appear `[disabled]`, and `SHARING ENABLED` + `Online · Ready` are rendered.
-- **Engage GPU Sharing kill-switch.** Click `Disable GPU Sharing`:
-  Run `node .agents/skills/verify-aether/scripts/aether-ctl.mjs click --run <id> --role button --name "Disable GPU Sharing" --exact`, `wait-for ... --text "SHARING PAUSED"`, `snapshot ... --path /tmp/aether-verify-<id>/evidence/home/paused.aria.txt`, and `screenshot ... --path /tmp/aether-verify-<id>/evidence/home/paused.png`. Verify button flips to `Enable GPU Sharing`, status reads `Paused · Local Only`, and header meta flips from `Interlock Active` to `Local Only`.
-- **Re-enable GPU Sharing.** Click `Enable GPU Sharing`:
-  Run `node .agents/skills/verify-aether/scripts/aether-ctl.mjs click --run <id> --role button --name "Enable GPU Sharing" --exact` and `wait-for ... --text "SHARING ENABLED"`. Confirm `Disable GPU Sharing` and `Online · Ready` return cleanly.
-- **Toggle empty state previews.** Toggle peer and job previews:
-  Run `node .agents/skills/verify-aether/scripts/aether-ctl.mjs click --run <id> --role button --name "Empty state"`, `wait-for ... --text "No peer GPUs online"`, then click `Show peers` and confirm the table returns. Confirm `New Training Job` stays `[disabled]` in `snapshot`.
+- **Confirm initial unregistered state & stubs.** Capture baseline `Home`:
+  Run `node .agents/skills/verify-aether/scripts/aether-ctl.mjs snapshot --run <id> --path /tmp/aether-verify-<id>/evidence/home/unregistered.aria.txt`. Confirm `No Local GPU Worker Registered`, `Enable GPU Sharing` `[disabled]`, `No peer GPUs online`, `No training jobs yet`, and `New Training Job` `[disabled]`.
+- **Start local NVML worker and verify live telemetry.** Launch worker for the Electron operator (`--email <USER_A_EMAIL> --password <USER_A_PW>` or `--token <USER_A_TOKEN>`):
+  Run `node .agents/skills/verify-aether/scripts/aether-ctl.mjs worker-start --run <id> --email <USER_A_EMAIL> --password <USER_A_PW> --worker-name <host>-node --interval 2`.
+  Newly registered workers default to `sharing_enabled = false`. Run `node .agents/skills/verify-aether/scripts/aether-ctl.mjs wait-for --run <id> --text "Paused · Local Only"` (and confirm the real NVIDIA GPU model name, non-zero VRAM MB, and `Enable GPU Sharing` enabled), then click `Enable GPU Sharing`:
+  Run `node .agents/skills/verify-aether/scripts/aether-ctl.mjs click --run <id> --role button --name "Enable GPU Sharing" --exact` and `wait-for ... --text "SHARING ENABLED"`, then capture `snapshot` + `screenshot` (`evidence/home/live-enabled.aria.txt`, `.png`), and inspect `workers` / `gpu_devices` rows via `db-query`.
+- **Verify reload persistence and engage kill-switch.**
+  Run `node .agents/skills/verify-aether/scripts/aether-ctl.mjs reload --run <id>` and `wait-for ... --text "SHARING ENABLED"` to prove DB persistence across reloads.
+  Click `Disable GPU Sharing` (`--exact`) and `wait-for ... --text "SHARING PAUSED"`, and verify `workers.sharing_enabled = false` in PostgreSQL via `db-query`. Confirm `GET /api/v1/gpus/available` with Peer B's token returns `gpus: []` even if Peer B is already a friend, then re-enable `Enable GPU Sharing` before checking friend GPU visibility.
+- **Verify friend-only visibility on `GET /api/v1/gpus/available` and in `Available Peer GPUs`.**
+  Before friendship: verify `api --path /api/v1/gpus/available --token <PEER_B_TOKEN>` returns `"gpus": []`.
+  Send/accept friendship between Peer B and User A via `Peers & GPUs` (or `api` for Peer B + Electron accept for User A), then verify `api --path /api/v1/gpus/available --token <PEER_B_TOKEN>` returns User A's live GPU (`owner_aether_id`, `worker_name`, `gpu_name`, `available_vram_mb`). Also start a second worker for Peer B (`worker-start --run <id> --token <PEER_B_TOKEN> --worker-name peer-b-gpu`) and run `wait-for --run <id> --text "peer-b-gpu"` on User A's Electron `Home` window to prove the `Available Peer GPUs` table updates on the 5s poll (`evidence/home/peer-gpus-live.aria.txt`, `.png`).
+- **Verify graceful worker stop.** Run `worker-stop --run <id> --worker-name <host>-node` and confirm PostgreSQL marks that worker `status = 'offline'`.
 
 ## Gotchas
 
-- **Current mock boundary:** GPU telemetry, `Disable GPU Sharing` / `Enable GPU Sharing`, `Available Peer GPUs`, and `Recent Training Jobs` on `Home` use in-memory mock state inside `desktop/src/services/api.ts` until Phase 2 worker telemetry ships. Reloading resets `Home` telemetry to its initial enabled snapshot; verify this by wording any proof report as UI + kill-switch verification, not real CUDA telemetry.
-- Both `Available Peer GPUs` and `Recent Training Jobs` expose an `Empty state` button; avoid `--exact` ambiguities or target the first/subsequent visible button cleanly and verify the expected empty title (`No peer GPUs online` vs `No training jobs yet`).
+- **Current mock boundary:** Local worker NVML telemetry (`workers`, `gpu_devices`), `Disable GPU Sharing` / `Enable GPU Sharing`, and `Available Peer GPUs` are all live PostgreSQL + FastAPI + NVML (`worker/agent.py`). Only `Recent Training Jobs` remains a placeholder (`No training jobs yet`, disabled `New Training Job`) until Phase 2B/3.
+- Two workers running on the same physical machine via `worker-start` both probe the same host NVIDIA GPU via NVML; assign distinct `--worker-name` values (`--worker-name node-a`, `--worker-name node-b`) so database rows stay distinct.
 - Sidebar's `CopyIdControl` sets `aria-label="Copy Aether ID AETH-..."`, not `Copy`, so match by `--name "Copy Aether ID"`.

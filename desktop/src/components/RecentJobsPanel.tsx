@@ -1,11 +1,8 @@
-import { Eye, EyeOff, Plus, TerminalSquare } from 'lucide-react';
+import { Plus, TerminalSquare } from 'lucide-react';
 import type { JobStatus, TrainingJob } from '../types/aether';
 
 interface RecentJobsPanelProps {
   jobs: TrainingJob[];
-  isEmptyPreview: boolean;
-  isUpdatingPreview: boolean;
-  onToggleEmptyPreview: () => void;
 }
 
 const JOB_STATUS_BADGE: Record<
@@ -18,12 +15,7 @@ const JOB_STATUS_BADGE: Record<
   failed: { label: 'Failed', tone: 'is-crimson' },
 };
 
-export function RecentJobsPanel({
-  jobs,
-  isEmptyPreview,
-  isUpdatingPreview,
-  onToggleEmptyPreview,
-}: RecentJobsPanelProps) {
+export function RecentJobsPanel({ jobs }: RecentJobsPanelProps) {
   return (
     <section className="panel-card" aria-label="Recent training jobs">
       <div className="panel-header">
@@ -33,26 +25,6 @@ export function RecentJobsPanel({
         </div>
 
         <div className="panel-actions">
-          <button
-            type="button"
-            className="panel-toggle-btn"
-            disabled={isUpdatingPreview}
-            onClick={onToggleEmptyPreview}
-            aria-pressed={isEmptyPreview}
-          >
-            {isEmptyPreview ? (
-              <>
-                <Eye size={13} strokeWidth={1.75} aria-hidden="true" />
-                <span>Show jobs</span>
-              </>
-            ) : (
-              <>
-                <EyeOff size={13} strokeWidth={1.75} aria-hidden="true" />
-                <span>Empty state</span>
-              </>
-            )}
-          </button>
-
           <button
             type="button"
             className="btn-secondary panel-action-stub"

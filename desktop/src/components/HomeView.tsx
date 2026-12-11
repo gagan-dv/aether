@@ -1,41 +1,60 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../services/api';
 import type { HomeDashboardSnapshot } from '../types/aether';
 import { PeerGpusPanel } from './PeerGpusPanel';
 import { ProviderInterlockCard } from './ProviderInterlockCard';
 import { RecentJobsPanel } from './RecentJobsPanel';
 
+const HOME_POLL_INTERVAL_MS = 5000;
+
 export function HomeView() {
   const [snapshot, setSnapshot] = useState<HomeDashboardSnapshot | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isTogglingSharing, setIsTogglingSharing] = useState(false);
-  const [isUpdatingPeersPreview, setIsUpdatingPeersPreview] = useState(false);
-  const [isUpdatingJobsPreview, setIsUpdatingJobsPreview] = useState(false);
+  const isTogglingRef = useRef(false);
+  const toggleEpochRef = useRef(0);
 
   useEffect(() => {
     let active = true;
-    async function loadDashboard() {
+
+    async function refreshDashboard(initial: boolean) {
+      if (!initial && isTogglingRef.current) {
+        return;
+      }
+      const startEpoch = toggleEpochRef.current;
       try {
         const data = await api.getHomeDashboard();
-        if (active) {
+        if (active && toggleEpochRef.current === startEpoch) {
           setSnapshot(data);
         }
+      } catch {
+        // Keep existing telemetry snapshot rendered during transient poll failures.
       } finally {
-        if (active) {
+        if (active && initial) {
           setIsLoading(false);
         }
       }
     }
-    void loadDashboard();
+
+    void refreshDashboard(true);
+    const intervalId = window.setInterval(() => {
+      void refreshDashboard(false);
+    }, HOME_POLL_INTERVAL_MS);
+
     return () => {
       active = false;
+      window.clearInterval(intervalId);
     };
   }, []);
 
   async function handleToggleSharing() {
-    if (!snapshot || isTogglingSharing) return;
+    if (!snapshot || isTogglingSharing || !snapshot.local_gpu.worker_id) {
+      return;
+    }
+    const workerId = snapshot.local_gpu.worker_id;
     const previousGpu = snapshot.local_gpu;
     const nextEnabled = !previousGpu.sharing_enabled;
+    toggleEpochRef.current += 1;
 
     setSnapshot((prev) =>
       prev
@@ -44,71 +63,51 @@ export function HomeView() {
             local_gpu: {
               ...prev.local_gpu,
               sharing_enabled: nextEnabled,
-              worker_status: nextEnabled ? 'online_ready' : 'sharing_paused',
+              worker_status:
+                prev.local_gpu.worker_status === 'offline'
+                  ? 'offline'
+                  : nextEnabled
+                    ? 'online_ready'
+                    : 'sharing_paused',
             },
           }
         : prev,
     );
 
+    isTogglingRef.current = true;
     setIsTogglingSharing(true);
     try {
-      const confirmedGpu = await api.toggleGpuSharing(nextEnabled);
+      const confirmedGpu = await api.toggleGpuSharing(workerId, nextEnabled);
+      toggleEpochRef.current += 1;
       setSnapshot((prev) =>
         prev ? { ...prev, local_gpu: confirmedGpu } : prev,
       );
     } catch {
+      toggleEpochRef.current += 1;
       setSnapshot((prev) =>
         prev ? { ...prev, local_gpu: previousGpu } : prev,
       );
     } finally {
+      isTogglingRef.current = false;
       setIsTogglingSharing(false);
     }
   }
 
-  async function handleTogglePeersEmpty() {
-    if (!snapshot || isUpdatingPeersPreview) return;
-    setIsUpdatingPeersPreview(true);
-    try {
-      const nextEmpty = !snapshot.peers_empty_preview;
-      const peers = await api.setPeerGpusEmptyPreview(nextEmpty);
-      setSnapshot((prev) =>
-        prev
-          ? {
-              ...prev,
-              peer_gpus: peers,
-              peers_empty_preview: nextEmpty,
-            }
-          : prev,
-      );
-    } finally {
-      setIsUpdatingPeersPreview(false);
-    }
-  }
-
-  async function handleToggleJobsEmpty() {
-    if (!snapshot || isUpdatingJobsPreview) return;
-    setIsUpdatingJobsPreview(true);
-    try {
-      const nextEmpty = !snapshot.jobs_empty_preview;
-      const jobs = await api.setRecentJobsEmptyPreview(nextEmpty);
-      setSnapshot((prev) =>
-        prev
-          ? {
-              ...prev,
-              recent_jobs: jobs,
-              jobs_empty_preview: nextEmpty,
-            }
-          : prev,
-      );
-    } finally {
-      setIsUpdatingJobsPreview(false);
-    }
-  }
-
   const isSharing = snapshot?.local_gpu.sharing_enabled ?? false;
+  const workerStatus = snapshot?.local_gpu.worker_status ?? 'offline';
   const readyPeerCount =
     snapshot?.peer_gpus.filter((p) => p.availability === 'available').length ??
     0;
+
+  const headerStatusText = !snapshot
+    ? 'Syncing telemetry...'
+    : !snapshot.local_gpu.worker_id
+      ? `No Local Worker · ${readyPeerCount} peers ready`
+      : workerStatus === 'offline'
+        ? `Worker Offline · ${readyPeerCount} peers ready`
+        : isSharing
+          ? `Interlock Active · ${readyPeerCount} peers ready`
+          : `Sharing Paused · ${readyPeerCount} peers ready`;
 
   return (
     <main className="main-workspace">
@@ -116,16 +115,12 @@ export function HomeView() {
         <h1 className="workspace-title">Local Hardware &amp; Peer Mesh</h1>
         <div className="workspace-meta">
           <span
-            className={`meta-dot${isSharing ? '' : ' is-paused'}`}
+            className={`meta-dot${
+              isSharing && workerStatus !== 'offline' ? '' : ' is-paused'
+            }`}
             aria-hidden="true"
           />
-          <span>
-            {snapshot
-              ? isSharing
-                ? `Interlock Active · ${readyPeerCount} peers ready`
-                : `Local Only · ${readyPeerCount} peers ready`
-              : 'Syncing telemetry...'}
-          </span>
+          <span>{headerStatusText}</span>
         </div>
       </header>
 
@@ -173,19 +168,9 @@ export function HomeView() {
           />
 
           <div className="dashboard-panels">
-            <PeerGpusPanel
-              peers={snapshot.peer_gpus}
-              isEmptyPreview={snapshot.peers_empty_preview}
-              isUpdatingPreview={isUpdatingPeersPreview}
-              onToggleEmptyPreview={() => void handleTogglePeersEmpty()}
-            />
+            <PeerGpusPanel peers={snapshot.peer_gpus} />
 
-            <RecentJobsPanel
-              jobs={snapshot.recent_jobs}
-              isEmptyPreview={snapshot.jobs_empty_preview}
-              isUpdatingPreview={isUpdatingJobsPreview}
-              onToggleEmptyPreview={() => void handleToggleJobsEmpty()}
-            />
+            <RecentJobsPanel jobs={snapshot.recent_jobs} />
           </div>
         </>
       )}

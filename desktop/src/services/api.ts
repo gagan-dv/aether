@@ -12,14 +12,15 @@ import type {
   HomeDashboardSnapshot,
   LocalGpuTelemetry,
   LoginPayload,
+  PeerAvailability,
   PeerGpu,
   PeerLookupResult,
   PeerRelationshipStatus,
   RegisterPayload,
   SendFriendRequestPayload,
-  TrainingJob,
   TrustedFriend,
   User,
+  WorkerStatus,
 } from '../types/aether';
 
 type FormField = NonNullable<ApiFieldValidation['field']>;
@@ -190,111 +191,135 @@ async function authorizedRequestJson<T>(
   });
 }
 
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    window.setTimeout(resolve, ms);
-  });
+interface BackendGpuDevice {
+  gpu_id: string;
+  worker_id: string;
+  gpu_name: string;
+  total_vram_mb: number;
+  available_vram_mb: number;
+  utilization_percent: number;
+  temperature_c: number | null;
+  status: 'available' | 'busy' | 'offline';
 }
 
-let localGpuState: LocalGpuTelemetry = {
-  gpu_name: 'NVIDIA GeForce RTX 4090',
-  architecture: '24 GB GDDR6X · PCIe 4.0',
-  worker_name: 'worker-aarav-01',
-  cuda_version: 'CUDA 12.4',
-  available_vram_mb: 19456,
-  total_vram_mb: 24576,
-  utilization_percent: 12,
-  temperature_c: 41,
-  sharing_enabled: true,
-  worker_status: 'online_ready',
-  listen_port: 8443,
-};
+interface BackendWorker {
+  worker_id: string;
+  owner_user_id: string;
+  worker_name: string;
+  hostname: string;
+  status: 'online' | 'offline';
+  sharing_enabled: boolean;
+  last_seen: string | null;
+  cuda_version: string | null;
+  listen_port: number | null;
+  gpus: BackendGpuDevice[];
+}
 
-const SEEDED_PEER_GPUS: PeerGpu[] = [
-  {
-    id: 'peer_rohan_3090ti',
-    worker_name: 'rohan-rig',
-    owner_name: 'Rohan Kulkarni',
-    owner_aether_id: 'AETH-4V8N-2C6Q',
-    gpu_name: 'RTX 3090 Ti',
-    free_vram_mb: 21120,
-    total_vram_mb: 24576,
-    utilization_percent: 4,
-    availability: 'available',
-    latency_ms: 14,
-  },
-  {
-    id: 'peer_maya_4080s',
-    worker_name: 'maya-lab',
-    owner_name: 'Maya Lin',
-    owner_aether_id: 'AETH-9H3M-5X8W',
-    gpu_name: 'RTX 4080 Super',
-    free_vram_mb: 14980,
-    total_vram_mb: 16384,
-    utilization_percent: 18,
-    availability: 'available',
-    latency_ms: 21,
-  },
-  {
-    id: 'peer_dev_a100',
-    worker_name: 'dev-tower',
-    owner_name: 'Dev Patel',
-    owner_aether_id: 'AETH-6P5D-8R2T',
-    gpu_name: 'A100 PCIe 40GB',
-    free_vram_mb: 11200,
-    total_vram_mb: 40960,
-    utilization_percent: 74,
-    availability: 'in_use',
-    latency_ms: 29,
-  },
-  {
-    id: 'peer_kiran_4070ti',
-    worker_name: 'kiran-box',
-    owner_name: 'Kiran Rao',
-    owner_aether_id: 'AETH-3J7K-4B9L',
-    gpu_name: 'RTX 4070 Ti Super',
-    free_vram_mb: 15104,
-    total_vram_mb: 16384,
-    utilization_percent: 7,
-    availability: 'available',
-    latency_ms: 18,
-  },
-];
+interface BackendMyWorkersResponse {
+  workers: BackendWorker[];
+  heartbeat_timeout_seconds: number;
+}
 
-const SEEDED_RECENT_JOBS: TrainingJob[] = [
-  {
-    id: 'job_llama3_lora_v2',
-    job_name: 'llama3-8b-lora-v2',
-    training_mode: 'ddp',
-    status: 'running',
-    timestamp: '2m ago',
-    gpu_summary: '2 nodes · rohan-rig + maya-lab',
-  },
-  {
-    id: 'job_vit_tiny_abl',
-    job_name: 'vit-tiny-ablation-09',
-    training_mode: 'single',
-    status: 'completed',
-    timestamp: '1h ago',
-    gpu_summary: '1 node · rohan-rig',
-  },
-  {
-    id: 'job_clip_embed_04',
-    job_name: 'clip-embed-finetune',
-    training_mode: 'ddp',
-    status: 'stopped',
-    timestamp: '4h ago',
-    gpu_summary: '2 nodes · dev-tower + kiran-box',
-  },
-  {
-    id: 'job_whisper_eval',
-    job_name: 'whisper-small-ctc',
-    training_mode: 'single',
-    status: 'failed',
-    timestamp: 'Yesterday',
-    gpu_summary: '1 node · maya-lab',
-  },
-];
+interface BackendAvailablePeerGpu {
+  owner_name: string;
+  owner_aether_id: string;
+  worker_id: string;
+  worker_name: string;
+  gpu_id: string;
+  gpu_name: string;
+  total_vram_mb: number;
+  available_vram_mb: number;
+  utilization_percent: number;
+  status: 'available' | 'busy' | 'offline';
+  last_seen: string;
+}
+
+interface BackendAvailablePeerGpusResponse {
+  gpus: BackendAvailablePeerGpu[];
+}
+
+function formatTotalVramGb(totalVramMb: number): string {
+  const gb = totalVramMb / 1024;
+  return Number.isInteger(gb) ? `${gb} GB VRAM` : `${gb.toFixed(1)} GB VRAM`;
+}
+
+function mapWorkerStatus(
+  workerStatus: BackendWorker['status'],
+  sharingEnabled: boolean,
+  gpuStatus?: BackendGpuDevice['status'],
+): WorkerStatus {
+  if (workerStatus === 'offline') {
+    return 'offline';
+  }
+  if (gpuStatus === 'busy') {
+    return 'busy';
+  }
+  return sharingEnabled ? 'online_ready' : 'sharing_paused';
+}
+
+function toLocalGpuTelemetry(worker: BackendWorker | null): LocalGpuTelemetry {
+  if (!worker) {
+    return {
+      worker_id: null,
+      gpu_name: 'No Local GPU Worker Registered',
+      architecture: 'Start local worker agent for live NVML telemetry',
+      worker_name: 'unregistered',
+      cuda_version: 'NVML offline',
+      available_vram_mb: 0,
+      total_vram_mb: 0,
+      utilization_percent: 0,
+      temperature_c: null,
+      sharing_enabled: false,
+      worker_status: 'offline',
+      listen_port: null,
+    };
+  }
+
+  const primaryGpu = worker.gpus[0];
+  return {
+    worker_id: worker.worker_id,
+    gpu_name: primaryGpu?.gpu_name ?? 'No NVIDIA GPU Reported',
+    architecture: primaryGpu
+      ? `${formatTotalVramGb(primaryGpu.total_vram_mb)} · ${worker.hostname}`
+      : worker.hostname,
+    worker_name: worker.worker_name,
+    cuda_version: worker.cuda_version ?? 'CUDA --',
+    available_vram_mb: primaryGpu?.available_vram_mb ?? 0,
+    total_vram_mb: primaryGpu?.total_vram_mb ?? 0,
+    utilization_percent: primaryGpu?.utilization_percent ?? 0,
+    temperature_c: primaryGpu?.temperature_c ?? null,
+    sharing_enabled: worker.sharing_enabled,
+    worker_status: mapWorkerStatus(
+      worker.status,
+      worker.sharing_enabled,
+      primaryGpu?.status,
+    ),
+    listen_port: worker.listen_port,
+  };
+}
+
+function mapPeerAvailability(
+  status: BackendAvailablePeerGpu['status'],
+): PeerAvailability {
+  if (status === 'available') return 'available';
+  if (status === 'busy') return 'in_use';
+  return 'offline';
+}
+
+function toPeerGpu(item: BackendAvailablePeerGpu): PeerGpu {
+  return {
+    id: item.gpu_id,
+    worker_name: item.worker_name,
+    owner_name: item.owner_name,
+    owner_aether_id: item.owner_aether_id,
+    gpu_name: item.gpu_name,
+    free_vram_mb: item.available_vram_mb,
+    total_vram_mb: item.total_vram_mb,
+    utilization_percent: item.utilization_percent,
+    availability: mapPeerAvailability(item.status),
+    last_seen: item.last_seen,
+  };
+}
 
 function deriveNodeLabel(name: string): string {
   const slug = name
@@ -349,9 +374,6 @@ function normalizeFriendRequestBody(
   }
   return { receiver_id: target.receiver_id };
 }
-
-let peersEmptyPreview = false;
-let jobsEmptyPreview = false;
 
 export const api = {
   /**
@@ -561,54 +583,45 @@ export const api = {
   },
 
   /**
-   * Fetches the authenticated Home dashboard state (mocked until Phase 2 worker & job routes).
+   * Fetches local worker telemetry and online friend GPUs for HomeView.
    */
   async getHomeDashboard(): Promise<HomeDashboardSnapshot> {
-    await delay(180);
+    const [myWorkers, availablePeers] = await Promise.all([
+      authorizedRequestJson<BackendMyWorkersResponse>('/api/v1/workers/me', {
+        method: 'GET',
+      }),
+      authorizedRequestJson<BackendAvailablePeerGpusResponse>(
+        '/api/v1/gpus/available',
+        { method: 'GET' },
+      ),
+    ]);
+
+    const activeWorker =
+      myWorkers.workers.find((worker) => worker.status === 'online') ??
+      myWorkers.workers[0] ??
+      null;
+
     return {
-      local_gpu: { ...localGpuState },
-      peer_gpus: peersEmptyPreview ? [] : SEEDED_PEER_GPUS.map((peer) => ({ ...peer })),
-      recent_jobs: jobsEmptyPreview ? [] : SEEDED_RECENT_JOBS.map((job) => ({ ...job })),
-      peers_empty_preview: peersEmptyPreview,
-      jobs_empty_preview: jobsEmptyPreview,
+      local_gpu: toLocalGpuTelemetry(activeWorker),
+      peer_gpus: availablePeers.gpus.map(toPeerGpu),
+      recent_jobs: [],
     };
   },
 
   /**
-   * Toggles local GPU sharing state (mocked until worker daemon integration).
+   * Toggles the provider GPU sharing kill-switch via PATCH /api/v1/workers/{worker_id}/sharing.
    */
-  async toggleGpuSharing(nextEnabled?: boolean): Promise<LocalGpuTelemetry> {
-    await delay(35);
-
-    const enabled =
-      typeof nextEnabled === 'boolean' ? nextEnabled : !localGpuState.sharing_enabled;
-    localGpuState = {
-      ...localGpuState,
-      sharing_enabled: enabled,
-      worker_status: enabled ? 'online_ready' : 'sharing_paused',
-      utilization_percent: enabled ? 12 : 3,
-      temperature_c: enabled ? 41 : 35,
-      available_vram_mb: enabled ? 19456 : 22528,
-    };
-
-    return { ...localGpuState };
-  },
-
-  /**
-   * Toggles the empty state preview for trusted peer GPUs.
-   */
-  async setPeerGpusEmptyPreview(empty: boolean): Promise<PeerGpu[]> {
-    await delay(120);
-    peersEmptyPreview = empty;
-    return peersEmptyPreview ? [] : SEEDED_PEER_GPUS.map((peer) => ({ ...peer }));
-  },
-
-  /**
-   * Toggles the empty state preview for recent training jobs.
-   */
-  async setRecentJobsEmptyPreview(empty: boolean): Promise<TrainingJob[]> {
-    await delay(120);
-    jobsEmptyPreview = empty;
-    return jobsEmptyPreview ? [] : SEEDED_RECENT_JOBS.map((job) => ({ ...job }));
+  async toggleGpuSharing(
+    workerId: string,
+    nextEnabled: boolean,
+  ): Promise<LocalGpuTelemetry> {
+    const updatedWorker = await authorizedRequestJson<BackendWorker>(
+      `/api/v1/workers/${encodeURIComponent(workerId)}/sharing`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ sharing_enabled: nextEnabled }),
+      },
+    );
+    return toLocalGpuTelemetry(updatedWorker);
   },
 };

@@ -1,6 +1,6 @@
 from uuid import UUID, uuid4
 
-from sqlalchemy import Enum as SAEnum, ForeignKey, Integer, String
+from sqlalchemy import CheckConstraint, Enum as SAEnum, ForeignKey, Integer, String
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -27,6 +27,7 @@ class GpuDevice(Base):
     total_vram_mb: Mapped[int] = mapped_column(Integer, nullable=False)
     available_vram_mb: Mapped[int] = mapped_column(Integer, nullable=False)
     utilization_percent: Mapped[int] = mapped_column(Integer, nullable=False)
+    temperature_c: Mapped[int | None] = mapped_column(Integer, nullable=True)
     status: Mapped[str] = mapped_column(
         SAEnum(
             "available",
@@ -38,4 +39,16 @@ class GpuDevice(Base):
         ),
         nullable=False,
         server_default="offline",
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "total_vram_mb >= 0 AND available_vram_mb >= 0 "
+            "AND utilization_percent >= 0 AND utilization_percent <= 100",
+            name="valid_gpu_metrics",
+        ),
+        CheckConstraint(
+            "status IN ('available', 'busy', 'offline')",
+            name="valid_gpu_status",
+        ),
     )

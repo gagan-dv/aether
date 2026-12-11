@@ -124,6 +124,7 @@ export interface FriendsSnapshot {
 export type WorkerStatus = 'online_ready' | 'sharing_paused' | 'busy' | 'offline';
 
 export interface LocalGpuTelemetry {
+  worker_id: string | null;
   gpu_name: string;
   architecture: string;
   worker_name: string;
@@ -131,10 +132,10 @@ export interface LocalGpuTelemetry {
   available_vram_mb: number;
   total_vram_mb: number;
   utilization_percent: number;
-  temperature_c: number;
+  temperature_c: number | null;
   sharing_enabled: boolean;
   worker_status: WorkerStatus;
-  listen_port: number;
+  listen_port: number | null;
 }
 
 export type PeerAvailability = 'available' | 'in_use' | 'offline';
@@ -149,7 +150,7 @@ export interface PeerGpu {
   total_vram_mb: number;
   utilization_percent: number;
   availability: PeerAvailability;
-  latency_ms: number;
+  last_seen: string;
 }
 
 export type TrainingMode = 'single' | 'ddp';
@@ -169,8 +170,6 @@ export interface HomeDashboardSnapshot {
   local_gpu: LocalGpuTelemetry;
   peer_gpus: PeerGpu[];
   recent_jobs: TrainingJob[];
-  peers_empty_preview: boolean;
-  jobs_empty_preview: boolean;
 }
 
 export interface ApiFieldValidation {

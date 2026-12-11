@@ -21,7 +21,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 
 - Capture both user actions and the resulting UI state, not just a closing screenshot.
 - UI proof includes both an accessible tree `snapshot` (`.aria.txt`) and a PNG `screenshot` (`.png`) from Electron.
-- Database-backed flows include a `db-query` output proving persisted rows (`users`, `revoked_tokens`, `friendships`) and, where applicable, a `reload` round-trip confirming persistence.
+- Database-backed flows include a `db-query` output proving persisted rows (`users`, `revoked_tokens`, `friendships`, `workers`, `gpu_devices`) and, where applicable, a `reload` round-trip confirming persistence.
 - Record `<feature-id>` and entry point alongside saved evidence files.
 - Report any blocked or skipped entry point with the exact attempted command and unmet precondition; never report an untested path as verified via another path.
 

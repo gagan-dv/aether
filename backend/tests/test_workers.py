@@ -1,0 +1,332 @@
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime, timedelta
+from uuid import UUID
+
+import httpx
+import pytest
+from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.models import Worker
+from tests.conftest import auth_headers, register_user
+
+
+def _sample_register_payload(
+    worker_name: str = "ryzen-workstation",
+    hostname: str = "ryzen-shine.local",
+    gpu_name: str = "NVIDIA GeForce RTX 3050 Laptop GPU",
+    total_vram_mb: int = 4096,
+    available_vram_mb: int = 3759,
+    utilization_percent: int = 6,
+    temperature_c: int = 40,
+) -> dict[str, object]:
+    return {
+        "worker_name": worker_name,
+        "hostname": hostname,
+        "cuda_version": "CUDA 12.4",
+        "listen_port": 8443,
+        "gpu_devices": [
+            {
+                "gpu_name": gpu_name,
+                "total_vram_mb": total_vram_mb,
+                "available_vram_mb": available_vram_mb,
+                "utilization_percent": utilization_percent,
+                "temperature_c": temperature_c,
+                "status": "available",
+            }
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_worker_routes_require_valid_non_revoked_jwt(
+    client: httpx.AsyncClient,
+) -> None:
+    fake_wid = "00000000-0000-0000-0000-000000000001"
+    assert (await client.post("/api/v1/workers/register", json=_sample_register_payload())).status_code == 401
+    assert (await client.post(f"/api/v1/workers/{fake_wid}/heartbeat", json={"gpu_devices": []})).status_code == 401
+    assert (await client.patch(f"/api/v1/workers/{fake_wid}/sharing", json={"sharing_enabled": True})).status_code == 401
+    assert (await client.get("/api/v1/workers/me")).status_code == 401
+    assert (await client.get("/api/v1/gpus/available")).status_code == 401
+
+    alice = await register_user(client, "Alice Chen", "alice@aether.dev")
+    headers = auth_headers(alice["token"])
+    assert (await client.post("/api/v1/auth/logout", headers=headers)).status_code == 200
+
+    revoked = await client.get("/api/v1/workers/me", headers=headers)
+    assert revoked.status_code == 401
+    assert revoked.json()["code"] == "TOKEN_REVOKED"
+
+
+@pytest.mark.asyncio
+async def test_worker_register_idempotent_heartbeat_and_sharing_toggle(
+    client: httpx.AsyncClient,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    alice = await register_user(client, "Alice Chen", "alice@aether.dev")
+    bob = await register_user(client, "Bob Verma", "bob@aether.dev")
+    alice_h = auth_headers(alice["token"])
+    bob_h = auth_headers(bob["token"])
+
+    # Initial registration creates worker with sharing_enabled=False and online status.
+    reg1 = await client.post(
+        "/api/v1/workers/register",
+        json=_sample_register_payload(),
+        headers=alice_h,
+    )
+    assert reg1.status_code == 200, reg1.text
+    worker_data = reg1.json()
+    worker_id = worker_data["worker_id"]
+    assert worker_data["sharing_enabled"] is False
+    assert worker_data["status"] == "online"
+    assert len(worker_data["gpus"]) == 1
+    gpu_id = worker_data["gpus"][0]["gpu_id"]
+    assert worker_data["gpus"][0]["gpu_name"] == "NVIDIA GeForce RTX 3050 Laptop GPU"
+    assert worker_data["gpus"][0]["temperature_c"] == 40
+
+    # Other user cannot toggle sharing or heartbeat Alice's worker (403).
+    bob_toggle = await client.patch(
+        f"/api/v1/workers/{worker_id}/sharing",
+        json={"sharing_enabled": True},
+        headers=bob_h,
+    )
+    bob_hb = await client.post(
+        f"/api/v1/workers/{worker_id}/heartbeat",
+        json={"gpu_devices": []},
+        headers=bob_h,
+    )
+    assert bob_toggle.status_code == 403
+    assert bob_hb.status_code == 403
+
+    # Alice enables sharing via PATCH /sharing.
+    toggle_on = await client.patch(
+        f"/api/v1/workers/{worker_id}/sharing",
+        json={"sharing_enabled": True},
+        headers=alice_h,
+    )
+    assert toggle_on.status_code == 200
+    assert toggle_on.json()["sharing_enabled"] is True
+
+    # Idempotent re-register (and concurrent register) preserves worker_id, gpu_id, and sharing_enabled=True.
+    r_a, r_b = await asyncio.gather(
+        client.post(
+            "/api/v1/workers/register",
+            json=_sample_register_payload(available_vram_mb=3500, utilization_percent=18, temperature_c=45),
+            headers=alice_h,
+        ),
+        client.post(
+            "/api/v1/workers/register",
+            json=_sample_register_payload(available_vram_mb=3500, utilization_percent=18, temperature_c=45),
+            headers=alice_h,
+        ),
+    )
+    assert r_a.status_code == 200
+    assert r_b.status_code == 200
+    assert r_a.json()["worker_id"] == worker_id
+    assert r_b.json()["worker_id"] == worker_id
+    assert r_a.json()["sharing_enabled"] is True
+    assert r_a.json()["gpus"][0]["gpu_id"] == gpu_id
+
+    # Heartbeat updates VRAM, utilization, status, temperature, and returns authoritative sharing_enabled.
+    hb_res = await client.post(
+        f"/api/v1/workers/{worker_id}/heartbeat",
+        json={
+            "gpu_devices": [
+                {
+                    "gpu_id": gpu_id,
+                    "available_vram_mb": 2048,
+                    "utilization_percent": 72,
+                    "temperature_c": 61,
+                    "status": "busy",
+                }
+            ]
+        },
+        headers=alice_h,
+    )
+    assert hb_res.status_code == 200
+    hb_body = hb_res.json()
+    assert hb_body["sharing_enabled"] is True
+    assert hb_body["status"] == "online"
+    assert hb_body["gpus"][0]["available_vram_mb"] == 2048
+    assert hb_body["gpus"][0]["utilization_percent"] == 72
+    assert hb_body["gpus"][0]["temperature_c"] == 61
+    assert hb_body["gpus"][0]["status"] == "busy"
+
+    # Toggle sharing off -> next heartbeat reflects sharing_enabled=False cleanly.
+    toggle_off = await client.patch(
+        f"/api/v1/workers/{worker_id}/sharing",
+        json={"sharing_enabled": False},
+        headers=alice_h,
+    )
+    assert toggle_off.status_code == 200
+    assert toggle_off.json()["sharing_enabled"] is False
+
+    hb2 = await client.post(
+        f"/api/v1/workers/{worker_id}/heartbeat",
+        json={
+            "gpu_devices": [
+                {
+                    "available_vram_mb": 3800,
+                    "utilization_percent": 4,
+                    "status": "available",
+                }
+            ]
+        },
+        headers=alice_h,
+    )
+    assert hb2.status_code == 200
+    assert hb2.json()["sharing_enabled"] is False
+
+    # Stale last_seen (> 30s) causes GET /workers/me to compute offline status for worker and GPUs.
+    async with db_session_factory() as db:
+        await db.execute(
+            update(Worker)
+            .where(Worker.worker_id == UUID(worker_id))
+            .values(last_seen=datetime.now(UTC) - timedelta(seconds=45))
+        )
+        await db.commit()
+
+    me_res = await client.get("/api/v1/workers/me", headers=alice_h)
+    assert me_res.status_code == 200
+    assert me_res.json()["workers"][0]["status"] == "offline"
+    assert me_res.json()["workers"][0]["gpus"][0]["status"] == "offline"
+
+
+@pytest.mark.asyncio
+async def test_available_gpus_enforces_friends_sharing_liveness_and_self_exclusion(
+    client: httpx.AsyncClient,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    alice = await register_user(client, "Alice Chen", "alice@aether.dev")
+    bob = await register_user(client, "Bob Verma", "bob@aether.dev")
+    charlie = await register_user(client, "Charlie Rao", "charlie@aether.dev")
+    dana = await register_user(client, "Dana Patel", "dana@aether.dev")
+
+    alice_h = auth_headers(alice["token"])
+    bob_h = auth_headers(bob["token"])
+    charlie_h = auth_headers(charlie["token"])
+    dana_h = auth_headers(dana["token"])
+
+    # Register workers for Alice, Bob, Charlie, and Dana.
+    alice_w = (
+        await client.post(
+            "/api/v1/workers/register",
+            json=_sample_register_payload("alice-node", "alice.local", "RTX 4090", 24576, 22000, 5),
+            headers=alice_h,
+        )
+    ).json()["worker_id"]
+    bob_w = (
+        await client.post(
+            "/api/v1/workers/register",
+            json=_sample_register_payload("bob-node", "bob.local", "A100 80GB", 81920, 79000, 8),
+            headers=bob_h,
+        )
+    ).json()["worker_id"]
+    charlie_w = (
+        await client.post(
+            "/api/v1/workers/register",
+            json=_sample_register_payload("charlie-node", "charlie.local", "RTX 4080", 16384, 15000, 12),
+            headers=charlie_h,
+        )
+    ).json()["worker_id"]
+    dana_w = (
+        await client.post(
+            "/api/v1/workers/register",
+            json=_sample_register_payload("dana-node", "dana.local", "RTX 3090", 24576, 21000, 3),
+            headers=dana_h,
+        )
+    ).json()["worker_id"]
+
+    # Enable sharing on Alice, Bob, Charlie, Dana.
+    for w_id, hdrs in [
+        (alice_w, alice_h),
+        (bob_w, bob_h),
+        (charlie_w, charlie_h),
+        (dana_w, dana_h),
+    ]:
+        res = await client.patch(
+            f"/api/v1/workers/{w_id}/sharing",
+            json={"sharing_enabled": True},
+            headers=hdrs,
+        )
+        assert res.status_code == 200
+
+    # Alice & Bob: accepted friendship.
+    req_ab = (
+        await client.post(
+            "/api/v1/friends/requests",
+            json={"aether_id": bob["aether_id"]},
+            headers=alice_h,
+        )
+    ).json()
+    fid_ab = req_ab["friendship_id"]
+    assert (
+        await client.post(
+            f"/api/v1/friends/requests/{fid_ab}/respond",
+            json={"decision": "accepted"},
+            headers=bob_h,
+        )
+    ).status_code == 200
+
+    # Alice & Charlie: only pending (NOT accepted yet).
+    await client.post(
+        "/api/v1/friends/requests",
+        json={"aether_id": charlie["aether_id"]},
+        headers=alice_h,
+    )
+    # Dana is NOT a friend at all.
+
+    # Alice sees ONLY Bob's GPU (not Alice's own, not pending Charlie, not stranger Dana).
+    avail_1 = (await client.get("/api/v1/gpus/available", headers=alice_h)).json()
+    assert len(avail_1["gpus"]) == 1
+    bob_gpu = avail_1["gpus"][0]
+    assert bob_gpu["owner_name"] == "Bob Verma"
+    assert bob_gpu["owner_aether_id"] == bob["aether_id"]
+    assert bob_gpu["worker_id"] == bob_w
+    assert bob_gpu["worker_name"] == "bob-node"
+    assert bob_gpu["gpu_name"] == "A100 80GB"
+    assert bob_gpu["total_vram_mb"] == 81920
+    assert bob_gpu["available_vram_mb"] == 79000
+    assert bob_gpu["utilization_percent"] == 8
+    assert bob_gpu["status"] == "available"
+    assert "last_seen" in bob_gpu
+
+    # If Bob disables sharing, Bob's GPU vanishes immediately.
+    await client.patch(
+        f"/api/v1/workers/{bob_w}/sharing",
+        json={"sharing_enabled": False},
+        headers=bob_h,
+    )
+    avail_2 = (await client.get("/api/v1/gpus/available", headers=alice_h)).json()
+    assert avail_2["gpus"] == []
+
+    # Re-enable Bob's sharing, then simulate stale heartbeat (> 30s) -> excluded.
+    await client.patch(
+        f"/api/v1/workers/{bob_w}/sharing",
+        json={"sharing_enabled": True},
+        headers=bob_h,
+    )
+    async with db_session_factory() as db:
+        await db.execute(
+            update(Worker)
+            .where(Worker.worker_id == UUID(bob_w))
+            .values(last_seen=datetime.now(UTC) - timedelta(seconds=60))
+        )
+        await db.commit()
+
+    avail_stale = (await client.get("/api/v1/gpus/available", headers=alice_h)).json()
+    assert avail_stale["gpus"] == []
+
+    # Fresh heartbeat brings Bob back, then unfriending excludes Bob immediately.
+    await client.post(
+        f"/api/v1/workers/{bob_w}/heartbeat",
+        json={"gpu_devices": []},
+        headers=bob_h,
+    )
+    assert len((await client.get("/api/v1/gpus/available", headers=alice_h)).json()["gpus"]) == 1
+
+    await client.delete(f"/api/v1/friends/{fid_ab}", headers=alice_h)
+    avail_unfriended = (await client.get("/api/v1/gpus/available", headers=alice_h)).json()
+    assert avail_unfriended["gpus"] == []
