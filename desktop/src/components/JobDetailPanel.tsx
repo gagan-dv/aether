@@ -226,11 +226,7 @@ export function JobDetailPanel({
           <div className="empty-icon-frame">
             <TerminalSquare size={17} strokeWidth={1.75} aria-hidden="true" />
           </div>
-          <p className="empty-title">Select a job to inspect</p>
-          <p className="empty-desc">
-            Pick a job from the ledger or submit a new training run to stream live
-            logs, phase timings, and downloaded checkpoints.
-          </p>
+          <p className="empty-title">Select a job</p>
         </div>
       </section>
     );
@@ -508,8 +504,8 @@ export function JobDetailPanel({
         {outputArtifacts.length === 0 ? (
           <p className="job-artifacts-empty">
             {job.status === 'completed'
-              ? 'No output files were written to /workspace/output.'
-              : 'Uploaded checkpoints and output files will appear here once training completes.'}
+              ? 'No output files.'
+              : 'No artifacts yet.'}
           </p>
         ) : (
           <div className="artifacts-list">

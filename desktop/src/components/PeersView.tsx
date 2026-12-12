@@ -396,7 +396,7 @@ export function PeersView({ user }: PeersViewProps) {
           aria-label="Exact Aether ID lookup"
         >
           <div className="lookup-header">
-            <h2 className="panel-title">Add Trusted Peer</h2>
+            <h2 className="panel-title">Add Peer</h2>
           </div>
 
           <form
@@ -419,7 +419,7 @@ export function PeersView({ user }: PeersViewProps) {
                 type="text"
                 value={lookupInput}
                 onChange={(e) => handleLookupChange(e.target.value)}
-                placeholder="Enter friend's exact Aether ID (AETH-XXXX-XXXX)"
+                placeholder="Aether ID (AETH-XXXX-XXXX)"
                 aria-label="Lookup peer by Aether ID"
                 aria-invalid={Boolean(lookupError)}
                 aria-describedby={lookupErrorMessage ? lookupErrorId : undefined}
@@ -532,7 +532,7 @@ export function PeersView({ user }: PeersViewProps) {
           >
             <div className="panel-header">
               <div className="panel-title-group">
-                <h2 className="panel-title">Trusted Friends</h2>
+                <h2 className="panel-title">Friends</h2>
                 <span className="panel-count mono-data">{friends.length}</span>
               </div>
             </div>
@@ -544,10 +544,6 @@ export function PeersView({ user }: PeersViewProps) {
                     <Users size={17} strokeWidth={1.75} aria-hidden="true" />
                   </div>
                   <p className="empty-title">No trusted friends yet</p>
-                  <p className="empty-desc">
-                    Look up a friend&apos;s Aether ID above or accept an incoming
-                    request to authorize shared GPUs.
-                  </p>
                 </div>
               ) : (
                 <div className="peer-list">
@@ -584,7 +580,7 @@ export function PeersView({ user }: PeersViewProps) {
                             </div>
                           ) : (
                             <span className="status-badge is-neutral telemetry-placeholder-badge">
-                              Worker offline
+                              Offline
                             </span>
                           )}
                         </div>
@@ -642,7 +638,7 @@ export function PeersView({ user }: PeersViewProps) {
             >
               <div className="panel-header">
                 <div className="panel-title-group">
-                  <h2 className="panel-title">Incoming Requests</h2>
+                  <h2 className="panel-title">Requests</h2>
                   <span className="panel-count mono-data">{incoming.length}</span>
                 </div>
               </div>
@@ -653,11 +649,7 @@ export function PeersView({ user }: PeersViewProps) {
                     <div className="empty-icon-frame">
                       <Inbox size={17} strokeWidth={1.75} aria-hidden="true" />
                     </div>
-                    <p className="empty-title">No incoming requests</p>
-                    <p className="empty-desc">
-                      Share your Aether ID from the sidebar so friends can send
-                      a connection request.
-                    </p>
+                    <p className="empty-title">No requests</p>
                   </div>
                 ) : (
                   <div className="peer-list">
@@ -722,7 +714,7 @@ export function PeersView({ user }: PeersViewProps) {
                   onClick={() => setOutgoingExpanded((prev) => !prev)}
                 >
                   <span className="panel-title-group">
-                    <span className="panel-title">Outgoing Pending</span>
+                    <span className="panel-title">Outgoing</span>
                     <span className="panel-count mono-data">{outgoing.length}</span>
                   </span>
                   <span className="outgoing-chevron">
@@ -739,7 +731,7 @@ export function PeersView({ user }: PeersViewProps) {
               {outgoingExpanded ? (
                 <div id="outgoing-pending-list" className="outgoing-body">
                   {outgoing.length === 0 ? (
-                    <p className="outgoing-empty">No outgoing pending requests.</p>
+                    <p className="outgoing-empty">No outgoing requests.</p>
                   ) : (
                     <div className="peer-list">
                       {outgoing.map((req) => {

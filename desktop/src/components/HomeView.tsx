@@ -175,19 +175,17 @@ export function HomeView({
   } ready`;
 
   const headerStatusText = !snapshot
-    ? 'Syncing telemetry...'
+    ? 'Syncing...'
     : !snapshot.local_gpu.worker_id
-      ? `No Local Worker · ${readyPeerLabel}`
+      ? `No worker · ${readyPeerLabel}`
       : workerStatus === 'offline'
-        ? `Worker Offline · ${readyPeerLabel}`
-        : isSharing
-          ? `Interlock Active · ${readyPeerLabel}`
-          : `Sharing Paused · ${readyPeerLabel}`;
+        ? `Offline · ${readyPeerLabel}`
+        : readyPeerLabel;
 
   return (
     <main className="main-workspace view-enter">
       <header className="workspace-header">
-        <h1 className="workspace-title">Local Hardware &amp; Peer Mesh</h1>
+        <h1 className="workspace-title">Home</h1>
         <div className="workspace-meta">
           <span
             className={`meta-dot${

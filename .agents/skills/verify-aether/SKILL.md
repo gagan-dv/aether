@@ -54,7 +54,7 @@ node .agents/skills/verify-aether/scripts/aether-ctl.mjs fill --run <id> --role 
 node .agents/skills/verify-aether/scripts/aether-ctl.mjs click --run <id> --role button --name "Sign in" --exact
 
 # Wait for async UI state without fixed sleeps
-node .agents/skills/verify-aether/scripts/aether-ctl.mjs wait-for --run <id> --text "Local Hardware & Peer Mesh"
+node .agents/skills/verify-aether/scripts/aether-ctl.mjs wait-for --run <id> --text "SHARING"
 
 # Reload Electron page to test JWT session persistence across restarts
 node .agents/skills/verify-aether/scripts/aether-ctl.mjs reload --run <id>

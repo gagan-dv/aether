@@ -146,7 +146,6 @@ export function RegisterView({
             <BrandMark />
             <span className="brand-name">Aether</span>
           </div>
-          <span className="node-env-tag">Desktop Client</span>
         </div>
 
         {issuedAuth ? (
@@ -189,9 +188,6 @@ export function RegisterView({
           <>
             <div className="auth-heading-group">
               <h1 className="auth-heading">Register node</h1>
-              <p className="auth-subtitle">
-                Create an account to receive your shareable Aether ID.
-              </p>
             </div>
 
             <form className="auth-form" onSubmit={(e) => void handleSubmit(e)} noValidate>

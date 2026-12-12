@@ -42,7 +42,7 @@ export function RecentJobsPanel({
     >
       <div className="panel-header">
         <div className="panel-title-group">
-          <h2 className="panel-title">Recent Training Jobs</h2>
+          <h2 className="panel-title">Recent Jobs</h2>
           <span className="panel-count mono-data">{jobs.length}</span>
         </div>
 
@@ -50,12 +50,13 @@ export function RecentJobsPanel({
           <button
             type="button"
             className="btn-primary panel-action-stub"
+            aria-label="New Training Job"
             disabled={!onNewJob}
             onClick={() => onNewJob?.()}
             title="Submit a training job to a shared peer GPU"
           >
             <Plus size={14} strokeWidth={2.2} aria-hidden="true" />
-            <span>New Training Job</span>
+            <span>New Job</span>
           </button>
         </div>
       </div>
@@ -78,11 +79,7 @@ export function RecentJobsPanel({
             <div className="empty-icon-frame">
               <TerminalSquare size={17} strokeWidth={1.75} aria-hidden="true" />
             </div>
-            <p className="empty-title">No training jobs yet</p>
-            <p className="empty-desc">
-              Single-GPU training runs dispatched to trusted peers will appear
-              here with live status updates.
-            </p>
+            <p className="empty-title">No jobs yet</p>
           </div>
         ) : (
           <div className="recent-jobs-list" role="list">

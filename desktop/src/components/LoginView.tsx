@@ -110,14 +110,10 @@ export function LoginView({
             <BrandMark />
             <span className="brand-name">Aether</span>
           </div>
-          <span className="node-env-tag">Desktop Client</span>
         </div>
 
         <div className="auth-heading-group">
           <h1 className="auth-heading">Sign in to Aether</h1>
-          <p className="auth-subtitle">
-            Access your local GPU kill-switch, peer pool, and training runs.
-          </p>
         </div>
 
         <form className="auth-form" onSubmit={(e) => void handleSubmit(e)} noValidate>

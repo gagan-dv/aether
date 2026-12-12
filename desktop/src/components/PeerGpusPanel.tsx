@@ -1,6 +1,6 @@
 import { ServerOff } from 'lucide-react';
 import type { PeerAvailability, PeerGpu } from '../types/aether';
-import { formatRelativeTime, formatVramMb } from '../utils/format';
+import { formatVramMb } from '../utils/format';
 
 import { trackCardSpotlight } from '../utils/spotlight';
 
@@ -29,7 +29,7 @@ export function PeerGpusPanel({ peers, onSubmitJobToWorker }: PeerGpusPanelProps
     >
       <div className="panel-header">
         <div className="panel-title-group">
-          <h2 className="panel-title">Available Peer GPUs</h2>
+          <h2 className="panel-title">Peer GPUs</h2>
           <span className="panel-count mono-data">{readyCount} ready</span>
         </div>
       </div>
@@ -41,10 +41,6 @@ export function PeerGpusPanel({ peers, onSubmitJobToWorker }: PeerGpusPanelProps
               <ServerOff size={17} strokeWidth={1.75} aria-hidden="true" />
             </div>
             <p className="empty-title">No peer GPUs online</p>
-            <p className="empty-desc">
-              Trusted friends who enable GPU sharing using your Aether ID will
-              appear here with live VRAM headroom.
-            </p>
           </div>
         ) : (
           <div className="peer-spotlight-list" role="list">
@@ -97,9 +93,6 @@ export function PeerGpusPanel({ peers, onSubmitJobToWorker }: PeerGpusPanelProps
                   <div className="peer-spotlight-bottom">
                     <div className="peer-spotlight-gpu">
                       <span className="peer-spotlight-model">{peer.gpu_name}</span>
-                      <span className="cell-secondary mono-data">
-                        Seen {formatRelativeTime(peer.last_seen)}
-                      </span>
                     </div>
 
                     <div className="peer-spotlight-vram">

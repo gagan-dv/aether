@@ -112,7 +112,7 @@ export function ClusterTopologyCard({
       name: friend.name,
       gpuLabel: liveGpu
         ? formatCompactGpuName(liveGpu.gpu_name)
-        : 'Worker offline',
+        : 'Offline',
       statusTone,
     });
   }
@@ -167,10 +167,10 @@ export function ClusterTopologyCard({
     >
       <div className="panel-header">
         <div className="panel-title-group">
-          <h2 className="panel-title">Cluster Topology</h2>
+          <h2 className="panel-title">Topology</h2>
           <span className="panel-count mono-data">
             {sortedNodes.length === 0
-              ? '0 peers'
+              ? '0'
               : `${onlineCount}/${sortedNodes.length} online`}
           </span>
         </div>
@@ -180,7 +180,7 @@ export function ClusterTopologyCard({
           className="btn-secondary panel-action-stub"
           onClick={onOpenPeers}
         >
-          Manage Peers
+          Peers
         </button>
       </div>
 
@@ -190,11 +190,7 @@ export function ClusterTopologyCard({
             <div className="empty-icon-frame">
               <Network size={18} strokeWidth={1.75} aria-hidden="true" />
             </div>
-            <p className="empty-title">No trusted peers in mesh</p>
-            <p className="empty-desc">
-              Pair with a friend&apos;s Aether ID to map their workstation GPUs
-              around your local hub.
-            </p>
+            <p className="empty-title">No peers in mesh</p>
           </div>
         ) : (
           <>
@@ -270,10 +266,10 @@ export function ClusterTopologyCard({
                 </span>
                 <span className="topology-hub-sub">
                   {localGpu.sharing_enabled && localOnline
-                    ? 'Sharing Armed'
+                    ? 'Armed'
                     : localOnline
                       ? 'Local Hub'
-                      : 'Hub Offline'}
+                      : 'Offline'}
                 </span>
               </div>
             </div>

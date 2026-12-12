@@ -5,7 +5,7 @@ Registered operators sign in with email and password, receive clear error messag
 ## Sub-features
 
 - `auth-invalid` displays `Invalid email or password.` for mismatched credentials.
-- `auth-login` signs in a registered user and opens `Local Hardware & Peer Mesh`.
+- `auth-login` signs in a registered user and opens `Home`.
 - `auth-session-restore` restores the active session across `Page.reload` via `GET /api/v1/auth/me`.
 - `auth-logout` revokes the JWT `jti` in `revoked_tokens`, clears local storage, and returns to `Sign in to Aether`.
 

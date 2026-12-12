@@ -367,7 +367,7 @@ export function JobsView({
   return (
     <main className="main-workspace view-enter">
       <header className="workspace-header">
-        <h1 className="workspace-title">Training Jobs &amp; Execution</h1>
+        <h1 className="workspace-title">Jobs</h1>
 
         <div className="jobs-header-actions">
           <div className="workspace-meta">
@@ -379,8 +379,8 @@ export function JobsView({
             />
             <span>
               {snapshot
-                ? `${runningCount} running · ${pendingApprovals.length} needs approval`
-                : 'Loading job queue...'}
+                ? `${runningCount} running · ${pendingApprovals.length} pending`
+                : 'Loading...'}
             </span>
           </div>
 
@@ -397,13 +397,14 @@ export function JobsView({
           <button
             type="button"
             className="btn-primary jobs-new-btn"
+            aria-label="New Training Job"
             onClick={() => {
               setModalWorkerId(null);
               setIsSubmitModalOpen(true);
             }}
           >
             <Plus size={14} strokeWidth={2.2} aria-hidden="true" />
-            <span>New Training Job</span>
+            <span>New Job</span>
           </button>
         </div>
       </header>
@@ -435,10 +436,6 @@ export function JobsView({
                 {pendingApprovals.length}
               </span>
             </div>
-            <span className="cell-secondary">
-              Review sender identity and archive verification before running code
-              on your GPU.
-            </span>
           </div>
 
           <div className="approval-inbox-list">
@@ -576,11 +573,7 @@ export function JobsView({
                     aria-hidden="true"
                   />
                 </div>
-                <p className="empty-title">No training jobs in this view</p>
-                <p className="empty-desc">
-                  Submit a PyTorch project bundle to a trusted friend&apos;s
-                  shared GPU to start streaming logs and checkpoints.
-                </p>
+                <p className="empty-title">No jobs</p>
                 <button
                   type="button"
                   className="btn-secondary"
@@ -589,7 +582,7 @@ export function JobsView({
                     setIsSubmitModalOpen(true);
                   }}
                 >
-                  Submit Training Job
+                  New Job
                 </button>
               </div>
             ) : (

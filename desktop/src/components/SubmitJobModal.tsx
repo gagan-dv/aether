@@ -280,12 +280,8 @@ export function SubmitJobModal({
         <div className="modal-header">
           <div>
             <h2 id="submit-job-modal-title" className="modal-title">
-              New Single-GPU Training Job
+              New Job
             </h2>
-            <p className="modal-subtitle">
-              Upload a project bundle to RustFS and request execution on a
-              friend&apos;s shared GPU.
-            </p>
           </div>
           <button
             type="button"
@@ -301,7 +297,7 @@ export function SubmitJobModal({
         <form className="modal-form" onSubmit={(e) => void handleSubmit(e)}>
           <div className="field-group">
             <label className="field-label" htmlFor="submit-target-worker">
-              Target Peer GPU
+              Target GPU
             </label>
             {isLoadingPeers ? (
               <div className="skeleton-block" style={{ height: '36px' }} />
@@ -309,9 +305,7 @@ export function SubmitJobModal({
               <div className="modal-empty-peers">
                 <div className="modal-empty-peers-text">
                   <ServerOff size={15} strokeWidth={1.75} aria-hidden="true" />
-                  <span>
-                    No online friend GPUs currently have sharing enabled.
-                  </span>
+                  <span>No online friend GPUs.</span>
                 </div>
                 {onGoToPeers ? (
                   <button
@@ -322,7 +316,7 @@ export function SubmitJobModal({
                       onGoToPeers();
                     }}
                   >
-                    Open Peers &amp; GPUs
+                    Peers &amp; GPUs
                   </button>
                 ) : null}
               </div>
@@ -379,7 +373,7 @@ export function SubmitJobModal({
 
             <div className="field-group">
               <label className="field-label" htmlFor="submit-reqs-file">
-                Requirements File (Optional)
+                Requirements
               </label>
               <input
                 id="submit-reqs-file"
@@ -396,7 +390,7 @@ export function SubmitJobModal({
           <div className="modal-grid-2">
             <div className="field-group">
               <label className="field-label" htmlFor="submit-min-vram">
-                Min VRAM (MB)
+                Min VRAM
               </label>
               <input
                 id="submit-min-vram"
@@ -413,7 +407,7 @@ export function SubmitJobModal({
 
             <div className="field-group">
               <label className="field-label" htmlFor="submit-timeout">
-                Timeout (s)
+                Timeout
               </label>
               <input
                 id="submit-timeout"
@@ -431,7 +425,7 @@ export function SubmitJobModal({
 
           <div className="field-group">
             <label className="field-label" htmlFor="submit-archive-file">
-              Project Archive (.zip, .tar.gz, .tgz)
+              Archive
             </label>
             <div className="archive-picker-box">
               <input
@@ -460,7 +454,7 @@ export function SubmitJobModal({
               ) : (
                 <div className="archive-picker-empty">
                   <Upload size={14} strokeWidth={1.75} aria-hidden="true" />
-                  <span>Select a .zip or .tar.gz project bundle</span>
+                  <span>Select .zip or .tar.gz</span>
                 </div>
               )}
             </div>

@@ -8,7 +8,7 @@ New operators register a workstation account to receive a unique human-readable 
 - `reg-validation` surfaces inline field errors for short names, invalid email, short passwords, and mismatched confirmation.
 - `reg-submit` creates the account in PostgreSQL and transitions to `Aether ID Issued`.
 - `reg-copy` copies the issued `aether_id` with crisp `Copied` feedback.
-- `reg-continue` transitions into the authenticated `Home` shell (`Local Hardware & Peer Mesh`).
+- `reg-continue` transitions into the authenticated `Home` shell.
 
 ## How to get to it (user POV)
 

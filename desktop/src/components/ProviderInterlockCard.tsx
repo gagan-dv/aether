@@ -10,9 +10,9 @@ interface ProviderInterlockCardProps {
 }
 
 const WORKER_STATUS_LABEL: Record<WorkerStatus, string> = {
-  online_ready: 'Online · Ready',
+  online_ready: 'Online',
   sharing_paused: 'Paused · Local Only',
-  busy: 'Active · Running Job',
+  busy: 'Busy',
   offline: 'Offline',
 };
 
@@ -159,8 +159,6 @@ export function ProviderInterlockCard({
   );
 
   const availVramShort = `${telemetry.available_vram_mb.toLocaleString('en-US')} MB`;
-  const availGb = (telemetry.available_vram_mb / 1024).toFixed(1);
-  const totalGb = (telemetry.total_vram_mb / 1024).toFixed(1);
 
   const isWorkerOffline =
     hasRegisteredWorker && telemetry.worker_status === 'offline';
@@ -366,9 +364,9 @@ export function ProviderInterlockCard({
         <div className="vram-spark-column">
           <div className="vram-meter">
             <div className="vram-meter-top">
-              <span className="metric-label">VRAM Allocation</span>
+              <span className="metric-label">VRAM</span>
               <span className="mono-data vram-readout-inline">
-                {mbLabel} · {vramUsedPercent}% used
+                {mbLabel}
               </span>
             </div>
 
@@ -411,11 +409,7 @@ export function ProviderInterlockCard({
 
           <div className="sparkline-well">
             <div className="sparkline-header">
-              <span className="metric-label">5s Utilization Trend</span>
-              <span className="mono-data sparkline-meta">
-                {utilizationHistory.length} poll
-                {utilizationHistory.length === 1 ? '' : 's'}
-              </span>
+              <span className="metric-label">GPU Trend</span>
             </div>
             <svg
               className="sparkline-svg"
@@ -468,9 +462,6 @@ export function ProviderInterlockCard({
         <div className="metric-cell">
           <span className="metric-label">Available VRAM</span>
           <span className="metric-value is-hero mono-data">{availVramShort}</span>
-          <span className="metric-sub mono-data">
-            {availGb} / {totalGb} GB free
-          </span>
         </div>
 
         <div className="metric-cell">
@@ -480,28 +471,16 @@ export function ProviderInterlockCard({
               ? `${telemetry.temperature_c}°C`
               : '--'}
           </span>
-          <span className="metric-sub">
-            {telemetry.temperature_c !== null
-              ? 'NVML sensor'
-              : 'Sensor offline'}
-          </span>
         </div>
 
         <div className="metric-cell">
-          <span className="metric-label">Worker Status</span>
+          <span className="metric-label">Status</span>
           <span
             className={`worker-badge ${
               workerBadgeReady ? 'is-ready' : 'is-paused'
             }`}
           >
             {WORKER_STATUS_LABEL[telemetry.worker_status]}
-          </span>
-          <span className="metric-sub">
-            {!hasRegisteredWorker
-              ? 'No daemon registered'
-              : isEnabled
-                ? 'Accepting trusted peers'
-                : 'Kill-switch disengaged'}
           </span>
         </div>
 
@@ -510,15 +489,11 @@ export function ProviderInterlockCard({
           <span className="metric-value mono-data">
             {telemetry.worker_name}
           </span>
-          <span className="metric-sub mono-data">
-            {!hasRegisteredWorker
-              ? 'Run worker/agent.py'
-              : isEnabled
-                ? telemetry.listen_port
-                  ? `Peer listen :${telemetry.listen_port}`
-                  : 'Sharing enabled'
-                : 'Mesh port closed'}
-          </span>
+          {hasRegisteredWorker && isEnabled && telemetry.listen_port ? (
+            <span className="metric-sub mono-data">
+              :{telemetry.listen_port}
+            </span>
+          ) : null}
         </div>
       </div>
     </section>
