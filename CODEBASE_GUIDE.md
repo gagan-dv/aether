@@ -1,26 +1,26 @@
 # Aether Codebase Guide
 
-A concise, plain-English map of the Aether codebase as implemented through Phase 2B (Auth, Friends & Exact Aether ID Discovery, Live NVML GPU Telemetry, Sharing Kill-Switch, Hardened Docker GPU Sandbox, and RustFS S3 Object Storage).
+A concise, plain-English map of the Aether codebase as implemented through Phase 3A (Auth, Friends & Exact Aether ID Discovery, Live NVML GPU Telemetry, Sharing Kill-Switch, Hardened Docker GPU Sandbox, RustFS S3 Object Storage, and Single-GPU Job Orchestration + Live Worker Execution).
 
 ---
 
 ## 1. System Map
 
-Aether is split into four top-level directories: an **Electron + React UI** (`desktop/`) that talks over HTTP with Bearer JWTs to a **FastAPI control plane** (`backend/`), which persists state in **PostgreSQL** (`infra/`) and signs S3 presigned artifact URLs for **RustFS** (`infra/`). A standalone **Python worker daemon & runner** (`worker/`) reads live GPU telemetry via `pynvml`, streams heartbeats to `backend/`, filters job inputs, and launches single-GPU training jobs inside locked-down **Docker** containers (`aether-trainer:latest`). The Desktop UI polls local telemetry and friend-only online GPUs every 5 seconds and flips `workers.sharing_enabled` via the kill-switch. (`backend/app/routers/` job dispatch endpoints and `desktop/` Jobs UI land in Phase 3.)
+Aether is split into four top-level directories: an **Electron + React UI** (`desktop/`) that talks over HTTP with Bearer JWTs to a **FastAPI control plane** (`backend/`), which persists state in **PostgreSQL** (`infra/`) and signs S3 presigned artifact URLs for **RustFS** (`infra/`). A standalone **Python worker daemon & runner** (`worker/`) reads live GPU telemetry via `pynvml`, streams heartbeats to `backend/`, claims approved single-GPU jobs, downloads and validates input bundles, executes training inside locked-down **Docker** containers (`aether-trainer:latest`), streams logs over HTTP to `/events` (`WS /api/v1/jobs/{id}/ws`), and uploads checkpoint artifacts back to RustFS. The Desktop UI currently exposes Auth, Friends, and Home telemetry/kill-switch (Phase 3B adds the Electron `Jobs` UI).
 
 ```text
 +--------------------------+        HTTP + Bearer JWT         +-----------------------------+
 |  desktop/ (Electron UI)  |  <---------------------------->  |   backend/ (FastAPI API)    |
 |  React + TypeScript      |    /api/v1/auth, friends,        |   port 8000 (uvicorn)       |
-|  Vite + Electron Shell   |    workers, gpus                 |   + boto3 presigned S3 URLs |
+|  Vite + Electron Shell   |    workers, gpus (jobs in 3B)   |   jobs API + WS + S3v4 URLs |
 +--------------------------+                                  +--------------+--------------+
                                                                      ^       |
                                     HTTP + Bearer JWT                |       | asyncpg / S3v4
-                                    register + 5s heartbeat          |       v
-+--------------------------+        (/api/v1/workers/*)       +-----------------------------+
+                                    heartbeat, claim, events,        |       v
++--------------------------+        presign, complete         +-----------------------------+
 |  worker/ (Daemon +       | -------------------------------->+      infra/ (Docker)        |
 |  pynvml + Docker Runner) |                                  |  Postgres 18 (:5432)        |
-|  -> aether-trainer GPU   |                                  |  RustFS (:9000 / :9001)     |
+|  -> aether-trainer GPU   | <---- RustFS Presigned S3 -----> |  RustFS (:9000 / :9001)     |
 +--------------------------+                                  +-----------------------------+
 ```
 
@@ -66,29 +66,32 @@ backend/app/
 │   ├── friendship.py                    # ORM table `friendships` storing requester/receiver directed edges with pending/accepted/rejected state.
 │   ├── worker.py                        # ORM table `workers` storing registered host machines, sharing_enabled flag, online status, and last_seen.
 │   ├── gpu_device.py                    # ORM table `gpu_devices` storing per-GPU VRAM, utilization, temperature, and status telemetry.
-│   ├── job.py                           # ORM table `jobs` defining training job metadata (queried on unfriend cleanup; execution in Phase 2B/3).
-│   ├── job_approval.py                  # ORM table `job_approvals` tracking provider approval decisions (rejected on unfriend; workflow in Phase 2B+).
-│   ├── job_worker.py                    # ORM table `job_workers` staged for Phase 2B+ per-worker rank assignment during training runs.
-│   ├── job_event.py                     # ORM table `job_events` staged for Phase 2B+ job audit logs and runtime lifecycle events.
-│   └── artifact.py                      # ORM table `artifacts` staged for Phase 2B/5 RustFS bundles, checkpoints, and outputs.
+│   ├── job.py                           # ORM table `jobs` storing submitted training jobs, entrypoints, configs, runtime_metadata, and statuses.
+│   ├── job_approval.py                  # ORM table `job_approvals` tracking provider approval decisions per (job_id, worker_id).
+│   ├── job_worker.py                    # ORM table `job_workers` tracking per-worker rank assignment, start/finish timestamps, and execution status.
+│   ├── job_event.py                     # ORM table `job_events` storing strictly ordered (`seq`) audit events and streamed training log lines.
+│   └── artifact.py                      # ORM table `artifacts` storing RustFS storage keys, SHA-256 hashes, and byte sizes for input/output files.
 ├── schemas/
 │   ├── auth.py                          # Pydantic request/response models for registration, login, user profile, JWTs, and /health.
 │   ├── friends.py                       # Pydantic contracts for Aether ID search, friend requests, accept/reject decisions, and rosters.
+│   ├── jobs.py                          # Pydantic contracts for job submission, approval, claiming, batched events, completion, and cursor feeds.
 │   └── workers.py                       # Pydantic contracts for worker registration, heartbeats, sharing toggles, and available peer GPUs.
 ├── routers/
 │   ├── auth.py                          # /api/v1/auth routes (/register, /login, /logout, /me) and the require_auth Bearer JWT guard.
 │   ├── friends.py                       # /api/v1/friends routes (/search, /requests, /{id}/respond, DELETE /{id}) behind require_auth.
-│   └── workers.py                       # /api/v1/workers and /api/v1/gpus routes (/register, /heartbeat, /sharing, /me, /gpus/available).
+│   ├── jobs.py                          # /api/v1/jobs routes (submit, upload-complete, list/detail, respond, stop, events, presign, complete, and WS).
+│   └── workers.py                       # /api/v1/workers and /api/v1/gpus routes (/register, /heartbeat, /sharing, /me, /{id}/jobs/claim, /gpus/available).
 └── services/
     ├── auth_service.py                  # Implements registration with unique Aether ID allocation, login verification, token validation, and logout.
     ├── friend_service.py                # Enforces exact Aether ID search, duplicate/self guards, atomic accept/reject, and transactional unfriend.
+    ├── job_service.py                   # Orchestrates friend-scoped job submission, SHA-256 verification, approval, SKIP LOCKED claim, events, and completion.
     ├── storage_service.py               # Manages RustFS S3 buckets, path-style presigned PUT/GET URLs, object metadata/delete, and SHA-256 verification.
-    └── worker_service.py                # Upserts workers/GPUs, tracks heartbeat liveness, toggles sharing, and filters GPUs to sharing friends only.
+    └── worker_service.py                # Upserts workers/GPUs, tracks heartbeat liveness, toggles sharing (aborting active jobs), and lists friend GPUs.
 
 worker/
 ├── Dockerfile.trainer                   # Defines the non-root (UID 10001) CUDA 13.2 PyTorch trainer image (`aether-trainer:latest`).
 ├── gpu_probe.py                         # Uses nvidia-ml-py (pynvml) to read GPU name, total/free VRAM, utilization %, temperature, and CUDA version.
-├── agent.py                             # CLI daemon that logs in or uses a token, registers local GPUs, loops 5s heartbeats, and marks offline on exit.
+├── agent.py                             # CLI daemon registering GPUs, sending heartbeats, claiming jobs, running Docker sandboxes, streaming logs, and uploading outputs.
 ├── safety.py                            # Static AST and requirements.txt pre-flight UX filter flagging blocked imports, calls, and non-PyPI URLs.
 ├── runner.py                            # Hardened Docker GPU runner (`ContainerJobRunner`) enforcing offline network, read-only rootfs, cgroup limits, cancel(), and SHA-256 outputs.
 ├── pyproject.toml                       # Declares worker dependencies (`nvidia-ml-py`, `httpx`, `pydantic-settings`, `docker`) cleanly without host PyTorch.
@@ -124,7 +127,7 @@ Read these **12 files in order** to understand the application backbone and trac
 11. [`desktop/src/components/HomeView.tsx`](file:///home/gagan/Documents/Projects/Aether/desktop/src/components/HomeView.tsx) — **Flow 3 polling loop.** Fetches `/api/v1/workers/me` and `/api/v1/gpus/available` every 5 seconds (ignoring stale polls during active toggle requests) and passes state down to `ProviderInterlockCard`, `PeerGpusPanel`, and `RecentJobsPanel`.
 12. [`desktop/src/components/ProviderInterlockCard.tsx`](file:///home/gagan/Documents/Projects/Aether/desktop/src/components/ProviderInterlockCard.tsx) — **Flow 3 UI & kill-switch.** Renders live GPU specs, utilization/temp, worker liveness, the 24-segment Used/Free VRAM bar, and the immediate `Enable GPU Sharing` / `Disable GPU Sharing` kill-switch button.
 
-> **Phase 2B Building Blocks (staged for Phase 3 Job Dispatch):** Once comfortable with Flows 1–3 above, inspect [`worker/safety.py`](file:///home/gagan/Documents/Projects/Aether/worker/safety.py) -> [`worker/Dockerfile.trainer`](file:///home/gagan/Documents/Projects/Aether/worker/Dockerfile.trainer) -> [`worker/runner.py`](file:///home/gagan/Documents/Projects/Aether/worker/runner.py) -> [`backend/app/services/storage_service.py`](file:///home/gagan/Documents/Projects/Aether/backend/app/services/storage_service.py) to see how archive extraction, GPU container sandboxing, kill-switch cancellation, and RustFS presigned uploads work before API routes connect them.
+> **Phase 3A Job Orchestration & Live Execution Path:** To trace end-to-end single-GPU job execution across RustFS and Docker, read [`backend/app/routers/jobs.py`](file:///home/gagan/Documents/Projects/Aether/backend/app/routers/jobs.py) -> [`backend/app/services/job_service.py`](file:///home/gagan/Documents/Projects/Aether/backend/app/services/job_service.py) -> [`backend/app/services/storage_service.py`](file:///home/gagan/Documents/Projects/Aether/backend/app/services/storage_service.py) -> [`worker/agent.py`](file:///home/gagan/Documents/Projects/Aether/worker/agent.py) -> [`worker/safety.py`](file:///home/gagan/Documents/Projects/Aether/worker/safety.py) -> [`worker/runner.py`](file:///home/gagan/Documents/Projects/Aether/worker/runner.py) -> [`worker/Dockerfile.trainer`](file:///home/gagan/Documents/Projects/Aether/worker/Dockerfile.trainer). (Phase 3B wires the Desktop `Jobs` UI onto `/api/v1/jobs`.)
 
 ---
 
@@ -137,7 +140,7 @@ You rarely (or never) need to open these generated, dependency, migration, or to
 | `backend/.venv/`, `worker/.venv/` | Python `uv` virtual environments | Auto-managed installed packages (`uv sync`); never edited directly. |
 | `desktop/node_modules/` | Installed Node/Electron/React packages | Auto-managed by `npm install`; source imports come from here. |
 | `desktop/dist/`, `desktop/dist-electron/` | Vite + Electron compiled JS/CSS/HTML output | Regenerated automatically by `npm run build` / `npm run dev`. |
-| `backend/alembic/` | Database migration history (`0001`–`0003`) & runner | Only touched when adding or altering PostgreSQL columns/tables. |
+| `backend/alembic/` | Database migration history (`0001`–`0004`) & runner | Only touched when adding or altering PostgreSQL columns/tables. |
 | `.agents/` | Installed coding-agent skills and `verify-aether` automation scripts | Tooling/E2E harness used by AI agents, not shipped inside Aether runtime code. |
 | `.impeccable/` | UI design tokens, reference screenshots, and audit/review caches | Design tooling artifacts generated during frontend visual design work. |
 | `backend/uv.lock`, `worker/uv.lock`, `desktop/package-lock.json`, `skills-lock.json` | Machine-generated dependency resolution lockfiles | Ensure reproducible package installs; auto-updated by `uv` / `npm` / `npx skills`. |

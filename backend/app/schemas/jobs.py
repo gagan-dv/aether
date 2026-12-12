@@ -1,0 +1,218 @@
+from datetime import datetime
+from typing import Any, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, Field
+
+JobStatus = Literal[
+    "pending",
+    "approved",
+    "running",
+    "completed",
+    "failed",
+    "rejected",
+    "stopped",
+]
+TrainingMode = Literal["single", "distributed"]
+ApprovalDecision = Literal["pending", "approved", "rejected"]
+RespondDecision = Literal["approved", "rejected"]
+CompleteJobStatus = Literal["completed", "failed", "stopped"]
+
+
+class JobCreateRequest(BaseModel):
+    """Requester payload to create a single-GPU training job and obtain an upload URL."""
+
+    job_name: str = Field(min_length=1, max_length=160)
+    target_worker_id: UUID
+    entry_file: str = Field(min_length=1, max_length=255)
+    requirements_file: str | None = Field(default=None, max_length=255)
+    configuration: dict[str, Any] = Field(default_factory=dict)
+    archive_filename: str = Field(min_length=1, max_length=255)
+    archive_sha256: str = Field(min_length=64, max_length=64)
+    archive_size_bytes: int = Field(gt=0)
+
+
+class JobRespondRequest(BaseModel):
+    """Provider decision on a pending training job."""
+
+    decision: RespondDecision
+
+
+class PhaseTimingsPayload(BaseModel):
+    """Seconds spent in each execution phase on the worker."""
+
+    t_download: float = Field(ge=0.0)
+    t_setup: float = Field(ge=0.0)
+    t_train: float = Field(ge=0.0)
+    t_upload: float = Field(ge=0.0)
+
+
+class ArtifactResponse(BaseModel):
+    """Serialized job input archive or output artifact with optional presigned download URL."""
+
+    artifact_id: str
+    artifact_name: str
+    artifact_type: str
+    storage_key: str
+    file_hash: str
+    size_bytes: int
+    uploaded_at: datetime
+    download_url: str | None = None
+
+
+class JobApprovalResponse(BaseModel):
+    """Serialized approval state attached to a job."""
+
+    approval_id: str
+    worker_id: str
+    approver_user_id: str
+    decision: ApprovalDecision
+    decided_at: datetime | None = None
+
+
+class JobWorkerResponse(BaseModel):
+    """Serialized worker assignment state for a job."""
+
+    job_worker_id: str
+    worker_id: str
+    worker_rank: int
+    status: str
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+
+
+class JobListItemResponse(BaseModel):
+    """Summary job item displayed in sent/received job lists."""
+
+    job_id: str
+    job_name: str
+    entry_file: str
+    training_mode: TrainingMode
+    world_size: int
+    status: JobStatus
+    sender_user_id: str
+    sender_name: str
+    sender_aether_id: str
+    approver_user_id: str | None = None
+    approver_name: str | None = None
+    approver_aether_id: str | None = None
+    target_worker_id: str | None = None
+    target_worker_name: str | None = None
+    target_gpu_name: str | None = None
+    approval_decision: ApprovalDecision | None = None
+    upload_verified: bool = False
+    created_at: datetime
+    completed_at: datetime | None = None
+
+
+class JobDetailResponse(JobListItemResponse):
+    """Full job detail including configuration, timings, artifacts, and assignment."""
+
+    requirements_file: str | None = None
+    configuration: dict[str, Any] = Field(default_factory=dict)
+    runtime_metadata: dict[str, Any] = Field(default_factory=dict)
+    phase_timings: PhaseTimingsPayload | None = None
+    cuda_oom_detected: bool = False
+    error_message: str | None = None
+    approval: JobApprovalResponse | None = None
+    worker_assignment: JobWorkerResponse | None = None
+    artifacts: list[ArtifactResponse] = Field(default_factory=list)
+
+
+class JobCreateResponse(BaseModel):
+    """Response after queuing a pending job and presigning its input bundle upload URL."""
+
+    job: JobDetailResponse
+    upload_url: str
+    storage_key: str
+
+
+class JobsListResponse(BaseModel):
+    """Sent and received job rosters for the authenticated operator."""
+
+    sent_jobs: list[JobListItemResponse]
+    received_jobs: list[JobListItemResponse]
+
+
+class WorkerJobClaimResponse(BaseModel):
+    """Claimed job descriptor plus presigned RustFS input download URL."""
+
+    job: JobDetailResponse | None = None
+    input_download_url: str | None = None
+    input_sha256: str | None = None
+    archive_filename: str | None = None
+
+
+class JobEventInput(BaseModel):
+    """Single log/lifecycle event submitted by an executing worker."""
+
+    event_type: str = Field(min_length=1, max_length=64)
+    message: str = Field(max_length=8000)
+
+
+class JobEventsBatchRequest(BaseModel):
+    """Batch of events pushed by a worker during execution."""
+
+    events: list[JobEventInput] = Field(min_length=1, max_length=500)
+
+
+class JobEventsBatchResponse(BaseModel):
+    """Event ingestion confirmation carrying immediate remote stop signal."""
+
+    accepted_count: int
+    should_stop: bool
+
+
+class ArtifactPresignRequest(BaseModel):
+    """Request to presign an output artifact upload path in RustFS."""
+
+    artifact_name: str = Field(min_length=1, max_length=255)
+    content_type: str | None = Field(default=None, max_length=128)
+
+
+class ArtifactPresignResponse(BaseModel):
+    """Presigned PUT target returned to an executing worker."""
+
+    upload_url: str
+    storage_key: str
+
+
+class CompletedArtifactInput(BaseModel):
+    """Uploaded output artifact metadata recorded upon job completion."""
+
+    artifact_name: str = Field(min_length=1, max_length=255)
+    artifact_type: str = Field(default="output_artifact", min_length=1, max_length=64)
+    storage_key: str = Field(min_length=1, max_length=512)
+    file_hash: str = Field(min_length=64, max_length=64)
+    size_bytes: int = Field(ge=0)
+
+
+class JobCompleteRequest(BaseModel):
+    """Final execution summary reported by an assigned worker."""
+
+    status: CompleteJobStatus
+    phase_timings: PhaseTimingsPayload
+    cuda_oom_detected: bool = False
+    error_message: str | None = Field(default=None, max_length=2000)
+    artifacts: list[CompletedArtifactInput] = Field(default_factory=list)
+
+
+class JobEventItemResponse(BaseModel):
+    """Serialized chronological job event."""
+
+    event_id: str
+    seq: int
+    worker_id: str | None = None
+    event_type: str
+    message: str
+    created_at: datetime
+
+
+class JobEventsFeedResponse(BaseModel):
+    """Cursor-paginated log/event feed for UI polling or WS catch-up."""
+
+    job_id: str
+    job_status: JobStatus
+    events: list[JobEventItemResponse]
+    has_more: bool
+    next_after_event_id: str | None = None

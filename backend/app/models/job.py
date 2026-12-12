@@ -34,6 +34,11 @@ class Job(Base):
         nullable=False,
         server_default=text("'{}'::jsonb"),
     )
+    runtime_metadata: Mapped[dict[str, Any]] = mapped_column(
+        JSONB,
+        nullable=False,
+        server_default=text("'{}'::jsonb"),
+    )
     training_mode: Mapped[str] = mapped_column(
         SAEnum(
             "single",

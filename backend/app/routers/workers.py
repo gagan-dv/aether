@@ -8,6 +8,7 @@ from app.core.database import get_db
 from app.core.security import TokenClaims
 from app.models.user import User
 from app.routers.auth import require_auth
+from app.schemas.jobs import WorkerJobClaimResponse
 from app.schemas.workers import (
     AvailablePeerGpusResponse,
     MyWorkersResponse,
@@ -17,6 +18,8 @@ from app.schemas.workers import (
     WorkerResponse,
     WorkerSharingUpdate,
 )
+from app.services.job_service import claim_next_worker_job
+from app.services.storage_service import StorageService, get_storage_service
 from app.services.worker_service import (
     list_available_peer_gpus,
     list_my_workers,
@@ -76,6 +79,18 @@ async def get_my_workers(
     user, _claims = auth
     timeout = get_settings().worker_heartbeat_timeout_seconds
     return await list_my_workers(db, user, timeout)
+
+
+@workers_router.post("/{worker_id}/jobs/claim", response_model=WorkerJobClaimResponse)
+async def claim_worker_job(
+    worker_id: UUID,
+    auth: tuple[User, TokenClaims] = Depends(require_auth),
+    db: AsyncSession = Depends(get_db),
+    storage: StorageService = Depends(get_storage_service),
+) -> WorkerJobClaimResponse:
+    """Atomically claim the next approved single-GPU job queued for this worker."""
+    user, _claims = auth
+    return await claim_next_worker_job(db, user, worker_id, storage=storage)
 
 
 @gpus_router.get("/available", response_model=AvailablePeerGpusResponse)

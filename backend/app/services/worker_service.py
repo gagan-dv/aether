@@ -8,6 +8,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.exceptions import AppServiceError
 from app.models.friendship import Friendship
 from app.models.gpu_device import GpuDevice
+from app.models.job import Job
+from app.models.job_event import JobEvent
+from app.models.job_worker import JobWorker
 from app.models.user import User
 from app.models.worker import Worker
 from app.schemas.workers import (
@@ -291,6 +294,40 @@ async def record_worker_heartbeat(
     )
 
 
+async def _stop_active_jobs_for_worker(
+    db: AsyncSession,
+    worker: Worker,
+    now: datetime,
+) -> None:
+    rows = (
+        await db.execute(
+            select(Job, JobWorker)
+            .join(JobWorker, JobWorker.job_id == Job.job_id)
+            .where(
+                JobWorker.worker_id == worker.worker_id,
+                Job.status.in_(("approved", "running")),
+            )
+            .with_for_update(of=Job)
+        )
+    ).all()
+
+    for job, job_worker in rows:
+        job.status = "stopped"
+        if job.completed_at is None:
+            job.completed_at = now
+        job_worker.status = "stopped"
+        if job_worker.finished_at is None:
+            job_worker.finished_at = now
+        db.add(
+            JobEvent(
+                job_id=job.job_id,
+                worker_id=worker.worker_id,
+                event_type="kill_switch_stopped",
+                message=f"Provider disabled sharing on worker '{worker.worker_name}'; job stopped.",
+            )
+        )
+
+
 async def set_worker_sharing(
     db: AsyncSession,
     current_user: User,
@@ -298,9 +335,12 @@ async def set_worker_sharing(
     sharing_enabled: bool,
     timeout_seconds: int,
 ) -> WorkerResponse:
-    """Persist sharing_enabled toggle for an owned worker."""
+    """Persist sharing_enabled toggle and stop active/approved jobs if disabled."""
     worker = await _get_owned_worker(db, worker_id, current_user.user_id)
+    now = datetime.now(UTC)
     worker.sharing_enabled = sharing_enabled
+    if not sharing_enabled:
+        await _stop_active_jobs_for_worker(db, worker, now)
     await db.commit()
     await db.refresh(worker)
     gpus = await _load_worker_gpus(db, worker.worker_id)
