@@ -24,6 +24,11 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 60 * 24 * 7
     worker_heartbeat_timeout_seconds: int = 30
+    s3_endpoint_url: str = "http://127.0.0.1:9000"
+    s3_access_key: str = "aether_rustfs_access"
+    s3_secret_key: str = "aether_rustfs_secret"
+    s3_bucket_name: str = "aether-artifacts"
+    s3_region: str = "us-east-1"
     cors_origins: Annotated[list[str], NoDecode] = [
         "http://localhost:5173",
         "http://127.0.0.1:5173",

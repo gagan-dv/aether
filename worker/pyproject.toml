@@ -4,7 +4,17 @@ version = "0.1.0"
 description = "Aether local GPU telemetry probe and heartbeat worker agent"
 requires-python = ">=3.12"
 dependencies = [
+    "docker>=7.1.0",
     "httpx>=0.28.1",
     "nvidia-ml-py>=12.570.86",
     "pydantic-settings>=2.8.1",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

@@ -1,27 +1,27 @@
 # Aether Codebase Guide
 
-A concise, plain-English map of the Aether codebase as implemented through Phase 2A (Auth, Friends & Exact Aether ID Discovery, Live NVML GPU Telemetry, and GPU Sharing Kill-Switch).
+A concise, plain-English map of the Aether codebase as implemented through Phase 2B (Auth, Friends & Exact Aether ID Discovery, Live NVML GPU Telemetry, Sharing Kill-Switch, Hardened Docker GPU Sandbox, and RustFS S3 Object Storage).
 
 ---
 
 ## 1. System Map
 
-Aether is split into four top-level directories: an **Electron + React UI** (`desktop/`) that talks over HTTP with Bearer JWTs to a **FastAPI control plane** (`backend/`), which persists state in **PostgreSQL** (`infra/`). A standalone **Python worker daemon** (`worker/`) runs on any machine with an NVIDIA GPU, reads live hardware metrics through `pynvml`, and pushes registrations and 5-second heartbeats to `backend/`. The Desktop UI reads local worker metrics and friend-only online GPUs back from `backend/` every 5 seconds and flips `workers.sharing_enabled` via an immediate kill-switch button. `infra/` also hosts RustFS (`S3`-compatible object storage) provisioned for upcoming training job bundles and checkpoints in Phase 2B+.
+Aether is split into four top-level directories: an **Electron + React UI** (`desktop/`) that talks over HTTP with Bearer JWTs to a **FastAPI control plane** (`backend/`), which persists state in **PostgreSQL** (`infra/`) and signs S3 presigned artifact URLs for **RustFS** (`infra/`). A standalone **Python worker daemon & runner** (`worker/`) reads live GPU telemetry via `pynvml`, streams heartbeats to `backend/`, filters job inputs, and launches single-GPU training jobs inside locked-down **Docker** containers (`aether-trainer:latest`). The Desktop UI polls local telemetry and friend-only online GPUs every 5 seconds and flips `workers.sharing_enabled` via the kill-switch. (`backend/app/routers/` job dispatch endpoints and `desktop/` Jobs UI land in Phase 3.)
 
 ```text
 +--------------------------+        HTTP + Bearer JWT         +-----------------------------+
 |  desktop/ (Electron UI)  |  <---------------------------->  |   backend/ (FastAPI API)    |
 |  React + TypeScript      |    /api/v1/auth, friends,        |   port 8000 (uvicorn)       |
-|  Vite + Electron Shell   |    workers, gpus                 |                             |
+|  Vite + Electron Shell   |    workers, gpus                 |   + boto3 presigned S3 URLs |
 +--------------------------+                                  +--------------+--------------+
                                                                      ^       |
-                                    HTTP + Bearer JWT                |       | asyncpg
+                                    HTTP + Bearer JWT                |       | asyncpg / S3v4
                                     register + 5s heartbeat          |       v
 +--------------------------+        (/api/v1/workers/*)       +-----------------------------+
-|  worker/ (Local Daemon)  | -------------------------------->+      infra/ (Docker)        |
-|  pynvml -> NVIDIA GPU    |                                  |  Postgres 18 (:5432)        |
-+--------------------------+                                  |  RustFS (:9000 / :9001)     |
-                                                              +-----------------------------+
+|  worker/ (Daemon +       | -------------------------------->+      infra/ (Docker)        |
+|  pynvml + Docker Runner) |                                  |  Postgres 18 (:5432)        |
+|  -> aether-trainer GPU   |                                  |  RustFS (:9000 / :9001)     |
++--------------------------+                                  +-----------------------------+
 ```
 
 ---
@@ -56,7 +56,7 @@ desktop/src/
 backend/app/
 ├── main.py                              # Creates the FastAPI app, configures CORS and AppServiceError JSON responses, and mounts routers.
 ├── core/
-│   ├── config.py                        # Loads runtime settings (DB URL, JWT keys/expiry, 30s heartbeat timeout, CORS) from backend/.env.
+│   ├── config.py                        # Loads runtime settings (DB URL, JWT keys/expiry, 30s heartbeat timeout, S3/RustFS credentials, CORS) from backend/.env.
 │   ├── database.py                      # Lazily builds the async SQLAlchemy engine/session factory and exposes the get_db dependency.
 │   ├── exceptions.py                    # Defines AppServiceError for mapping service errors to structured JSON HTTP status codes.
 │   └── security.py                      # Hashes/verifies passwords with Argon2 and signs/validates HS256 JWT access tokens.
@@ -82,12 +82,16 @@ backend/app/
 └── services/
     ├── auth_service.py                  # Implements registration with unique Aether ID allocation, login verification, token validation, and logout.
     ├── friend_service.py                # Enforces exact Aether ID search, duplicate/self guards, atomic accept/reject, and transactional unfriend.
+    ├── storage_service.py               # Manages RustFS S3 buckets, path-style presigned PUT/GET URLs, object metadata/delete, and SHA-256 verification.
     └── worker_service.py                # Upserts workers/GPUs, tracks heartbeat liveness, toggles sharing, and filters GPUs to sharing friends only.
 
 worker/
+├── Dockerfile.trainer                   # Defines the non-root (UID 10001) CUDA 13.2 PyTorch trainer image (`aether-trainer:latest`).
 ├── gpu_probe.py                         # Uses nvidia-ml-py (pynvml) to read GPU name, total/free VRAM, utilization %, temperature, and CUDA version.
 ├── agent.py                             # CLI daemon that logs in or uses a token, registers local GPUs, loops 5s heartbeats, and marks offline on exit.
-├── pyproject.toml                       # Declares worker dependencies (`nvidia-ml-py`, `httpx`, `pydantic-settings`) cleanly without PyTorch.
+├── safety.py                            # Static AST and requirements.txt pre-flight UX filter flagging blocked imports, calls, and non-PyPI URLs.
+├── runner.py                            # Hardened Docker GPU runner (`ContainerJobRunner`) enforcing offline network, read-only rootfs, cgroup limits, cancel(), and SHA-256 outputs.
+├── pyproject.toml                       # Declares worker dependencies (`nvidia-ml-py`, `httpx`, `pydantic-settings`, `docker`) cleanly without host PyTorch.
 └── .env.example                         # Documents optional AETHER_* environment variables for configuring worker/agent.py.
 
 infra/
@@ -119,6 +123,8 @@ Read these **12 files in order** to understand the application backbone and trac
 10. [`backend/app/services/worker_service.py`](file:///home/gagan/Documents/Projects/Aether/backend/app/services/worker_service.py) — **Flow 3 control-plane state.** Idempotently upserts `Worker` + `GpuDevice` rows (defaulting `sharing_enabled=False`), refreshes `last_seen`, flips `sharing_enabled` via `PATCH /sharing`, marks stale heartbeats `offline` after 30s, and filters `/api/v1/gpus/available` strictly to online sharing friends (mounted by `routers/workers.py`).
 11. [`desktop/src/components/HomeView.tsx`](file:///home/gagan/Documents/Projects/Aether/desktop/src/components/HomeView.tsx) — **Flow 3 polling loop.** Fetches `/api/v1/workers/me` and `/api/v1/gpus/available` every 5 seconds (ignoring stale polls during active toggle requests) and passes state down to `ProviderInterlockCard`, `PeerGpusPanel`, and `RecentJobsPanel`.
 12. [`desktop/src/components/ProviderInterlockCard.tsx`](file:///home/gagan/Documents/Projects/Aether/desktop/src/components/ProviderInterlockCard.tsx) — **Flow 3 UI & kill-switch.** Renders live GPU specs, utilization/temp, worker liveness, the 24-segment Used/Free VRAM bar, and the immediate `Enable GPU Sharing` / `Disable GPU Sharing` kill-switch button.
+
+> **Phase 2B Building Blocks (staged for Phase 3 Job Dispatch):** Once comfortable with Flows 1–3 above, inspect [`worker/safety.py`](file:///home/gagan/Documents/Projects/Aether/worker/safety.py) -> [`worker/Dockerfile.trainer`](file:///home/gagan/Documents/Projects/Aether/worker/Dockerfile.trainer) -> [`worker/runner.py`](file:///home/gagan/Documents/Projects/Aether/worker/runner.py) -> [`backend/app/services/storage_service.py`](file:///home/gagan/Documents/Projects/Aether/backend/app/services/storage_service.py) to see how archive extraction, GPU container sandboxing, kill-switch cancellation, and RustFS presigned uploads work before API routes connect them.
 
 ---
 
