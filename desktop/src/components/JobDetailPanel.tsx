@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -10,7 +10,10 @@ import {
   TerminalSquare,
   X,
 } from 'lucide-react';
+import { isTerminalJobStatus } from '../services/api';
 import type {
+  DdpBackend,
+  JobApproval,
   JobArtifact,
   JobDetail,
   JobEvent,
@@ -43,13 +46,24 @@ const STREAM_BADGE: Record<
   JobStreamConnectionState,
   { label: string; tone: 'is-indigo' | 'is-amber' | 'is-neutral' }
 > = {
-  live: { label: 'LIVE WS', tone: 'is-indigo' },
-  connecting: { label: 'CONNECTING', tone: 'is-amber' },
-  reconnecting: { label: 'RECONNECTING', tone: 'is-amber' },
+  connected: { label: 'LIVE WS', tone: 'is-indigo' },
+  reconnecting: { label: 'CONNECTING', tone: 'is-amber' },
+  stale: { label: 'Stream Stale · Reconnecting', tone: 'is-amber' },
   closed: { label: 'SYNCED', tone: 'is-neutral' },
 };
 
-const STOPPABLE_STATUSES = new Set(['pending', 'approved', 'running']);
+const STOPPABLE_STATUSES = new Set([
+  'pending',
+  'pending_approval',
+  'approved',
+  'running',
+]);
+
+const DDP_BACKEND_LABEL: Record<DdpBackend, string> = {
+  auto: 'Auto',
+  nccl: 'NCCL',
+  gloo: 'Gloo',
+};
 
 function formatEventTime(iso: string): string {
   const parsed = new Date(iso);
@@ -66,10 +80,12 @@ const EVENT_TAG_LABELS: Record<string, string> = {
   log: 'OUT',
   job_created: 'CREATED',
   upload_verified: 'VERIFIED',
+  peer_approved: 'PEER_OK',
   job_approved: 'APPROVED',
   job_rejected: 'REJECTED',
   job_claimed: 'CLAIMED',
   job_running: 'RUNNING',
+  rank_completed: 'RANK_OK',
   job_completed: 'DONE',
   job_failed: 'FAILED',
   preflight_failed: 'PREFLIGHT',
@@ -113,6 +129,36 @@ function getEventTag(eventType: string): {
   return { label, tone: 'is-lifecycle' };
 }
 
+function getRankStatusMeta(
+  workerStatus: string,
+  approval?: JobApproval,
+): {
+  label: string;
+  tone: 'is-sage' | 'is-indigo' | 'is-amber' | 'is-crimson' | 'is-neutral';
+} {
+  if (workerStatus === 'pending' && approval?.decision === 'approved') {
+    return { label: 'Approved', tone: 'is-sage' };
+  }
+  switch (workerStatus) {
+    case 'running':
+      return { label: 'Running', tone: 'is-indigo' };
+    case 'assigned':
+      return { label: 'Assigned', tone: 'is-sage' };
+    case 'completed':
+      return { label: 'Completed', tone: 'is-sage' };
+    case 'failed':
+      return { label: 'Failed', tone: 'is-crimson' };
+    case 'rejected':
+      return { label: 'Rejected', tone: 'is-crimson' };
+    case 'stopped':
+      return { label: 'Stopped', tone: 'is-amber' };
+    case 'cancelling':
+      return { label: 'Stopping', tone: 'is-amber' };
+    default:
+      return { label: 'Pending', tone: 'is-amber' };
+  }
+}
+
 export function JobDetailPanel({
   currentUserId,
   job,
@@ -132,10 +178,16 @@ export function JobDetailPanel({
   const [autoScroll, setAutoScroll] = useState(true);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [selectedRank, setSelectedRank] = useState<number | null>(null);
+  const [streamHasDropped, setStreamHasDropped] = useState(false);
+
+  const isTerminal = job ? isTerminalJobStatus(job.status) : true;
 
   useEffect(() => {
     setAutoScroll(true);
     setDownloadError(null);
+    setSelectedRank(null);
+    setStreamHasDropped(false);
     return () => {
       downloadAbortRef.current?.abort();
       downloadAbortRef.current = null;
@@ -144,10 +196,40 @@ export function JobDetailPanel({
   }, [job?.job_id]);
 
   useEffect(() => {
+    if (isTerminal || streamState === 'connected' || streamState === 'closed') {
+      setStreamHasDropped(false);
+    } else if (streamState === 'stale') {
+      setStreamHasDropped(true);
+    }
+  }, [streamState, isTerminal]);
+
+  const isDistributed = job?.training_mode === 'distributed';
+
+  const sortedWorkers = useMemo(() => {
+    if (!job?.workers) return [];
+    return [...job.workers].sort((a, b) => a.worker_rank - b.worker_rank);
+  }, [job?.workers]);
+
+  const rankNumbers = useMemo(() => {
+    if (!isDistributed || !job) return [];
+    if (sortedWorkers.length > 0) {
+      return sortedWorkers.map((w) => w.worker_rank);
+    }
+    return Array.from({ length: Math.max(1, job.world_size) }, (_, i) => i);
+  }, [isDistributed, job, sortedWorkers]);
+
+  const visibleEvents = useMemo(() => {
+    if (!isDistributed || selectedRank === null) {
+      return events;
+    }
+    return events.filter((ev) => ev.worker_rank === selectedRank);
+  }, [events, isDistributed, selectedRank]);
+
+  useEffect(() => {
     const el = consoleRef.current;
     if (!el || !autoScroll) return;
     el.scrollTop = el.scrollHeight;
-  }, [events, autoScroll]);
+  }, [visibleEvents, autoScroll]);
 
   function handleConsoleScroll() {
     const el = consoleRef.current;
@@ -233,10 +315,26 @@ export function JobDetailPanel({
   }
 
   const statusBadge = JOB_STATUS_META[job.status];
-  const streamMeta = STREAM_BADGE[streamState];
-  const isIncomingApprover = job.approver_user_id === currentUserId;
-  const canRespond = isIncomingApprover && job.status === 'pending';
+  const isStaleStream =
+    !isTerminal &&
+    (streamState === 'stale' ||
+      (streamHasDropped && streamState === 'reconnecting'));
+  const streamMeta = isStaleStream
+    ? STREAM_BADGE.stale
+    : STREAM_BADGE[streamState];
+
+  const myApproval =
+    job.approvals?.find((a) => a.approver_user_id === currentUserId) ??
+    (job.approver_user_id === currentUserId ? job.approval : null);
+  const canRespond =
+    (job.status === 'pending' || job.status === 'pending_approval') &&
+    myApproval?.decision === 'pending';
   const canStop = STOPPABLE_STATUSES.has(job.status);
+
+  const approvalByWorkerId = new Map<string, JobApproval>();
+  for (const appr of job.approvals ?? []) {
+    approvalByWorkerId.set(appr.worker_id, appr);
+  }
 
   const preflightFailures = events.filter(
     (ev) => ev.event_type === 'preflight_failed',
@@ -268,13 +366,17 @@ export function JobDetailPanel({
   const detailWashClass =
     job.status === 'running'
       ? ' is-wash-indigo'
-      : job.status === 'pending'
+      : job.status === 'pending' || job.status === 'pending_approval'
         ? ' is-wash-amber'
         : '';
 
+  const ddpBackendLabel = DDP_BACKEND_LABEL[job.ddp_backend] ?? 'Auto';
+
   return (
     <section
-      className={`panel-card bento-card job-detail-card${detailWashClass}`}
+      className={`panel-card bento-card job-detail-card${detailWashClass}${
+        isDistributed && sortedWorkers.length > 0 ? ' has-ranks' : ''
+      }`}
       onMouseMove={trackCardSpotlight}
       aria-label={`Job details for ${job.job_name}`}
     >
@@ -285,11 +387,21 @@ export function JobDetailPanel({
             <span className={`status-badge ${statusBadge.tone}`}>
               {statusBadge.label}
             </span>
+            {isDistributed ? (
+              <span className="status-badge is-indigo mono-data">
+                DDP · World Size {job.world_size} · {ddpBackendLabel}
+              </span>
+            ) : null}
           </div>
           <p className="job-detail-meta mono-data">
             {job.sender_name} ({job.sender_aether_id}) →{' '}
-            {job.target_worker_name ?? 'worker'} ·{' '}
-            {job.target_gpu_name ?? 'GPU'} · {job.entry_file}
+            {isDistributed
+              ? `${job.world_size} workers`
+              : `${job.target_worker_name ?? 'worker'} · ${job.target_gpu_name ?? 'GPU'}`}{' '}
+            · {job.entry_file}
+            {isDistributed && job.master_addr && job.master_port
+              ? ` · Master ${job.master_addr}:${job.master_port}`
+              : ''}
             {inputArtifact ? ` · ${formatBytes(inputArtifact.size_bytes)}` : ''}
           </p>
         </div>
@@ -363,6 +475,44 @@ export function JobDetailPanel({
         </div>
       ) : null}
 
+      {isDistributed && sortedWorkers.length > 0 ? (
+        <div className="ranks-strip-block" aria-label="Ranks">
+          <div className="ranks-strip-header">
+            <span className="metric-label">Ranks</span>
+            {job.master_addr && job.master_port ? (
+              <span className="ranks-rendezvous mono-data">
+                {job.master_addr}:{job.master_port}
+              </span>
+            ) : null}
+          </div>
+          <div className="ranks-strip">
+            {sortedWorkers.map((worker) => {
+              const rankStatus = getRankStatusMeta(
+                worker.status,
+                approvalByWorkerId.get(worker.worker_id),
+              );
+              const isMaster = worker.worker_rank === 0;
+              return (
+                <div key={worker.job_worker_id} className="rank-chip-card">
+                  <div className="rank-chip-top">
+                    <span className="rank-chip-title mono-data">
+                      {isMaster ? 'Rank 0 · Master' : `Rank ${worker.worker_rank}`}
+                    </span>
+                    <span className={`status-badge ${rankStatus.tone}`}>
+                      {rankStatus.label}
+                    </span>
+                  </div>
+                  <div className="rank-chip-worker mono-data">
+                    {worker.worker_name ?? 'worker'}
+                    {worker.owner_name ? ` · ${worker.owner_name}` : ''}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+
       <div className="phase-timings-block" aria-label="Execution phase timings">
         <div
           className={`phase-progress-track${
@@ -429,28 +579,65 @@ export function JobDetailPanel({
         <div className="job-section-bar">
           <div className="panel-title-group">
             <h3 className="panel-title">Execution Console</h3>
-            <span className={`status-badge ${streamMeta.tone}`}>
-              {streamState === 'live' ? (
+            <span
+              className={`status-badge ${streamMeta.tone}`}
+              role={isStaleStream ? 'status' : undefined}
+            >
+              {streamState === 'connected' ? (
                 <span className="pulse-dot is-indigo" aria-hidden="true" />
               ) : null}
               <span>{streamMeta.label}</span>
             </span>
           </div>
 
-          {!autoScroll ? (
-            <button
-              type="button"
-              className="btn-ghost-sm"
-              onClick={jumpToLatest}
-            >
-              <ArrowDown size={12} strokeWidth={2} aria-hidden="true" />
-              <span>Follow latest</span>
-            </button>
-          ) : (
-            <span className="cell-secondary mono-data">
-              {events.length} lines
-            </span>
-          )}
+          <div className="job-console-controls">
+            {isDistributed && rankNumbers.length > 0 ? (
+              <div
+                className="rank-filter-bar"
+                role="group"
+                aria-label="Filter console logs by rank"
+              >
+                <button
+                  type="button"
+                  className={`rank-filter-pill mono-data${
+                    selectedRank === null ? ' is-active' : ''
+                  }`}
+                  aria-pressed={selectedRank === null}
+                  onClick={() => setSelectedRank(null)}
+                >
+                  All
+                </button>
+                {rankNumbers.map((rank) => (
+                  <button
+                    key={rank}
+                    type="button"
+                    className={`rank-filter-pill mono-data${
+                      selectedRank === rank ? ' is-active' : ''
+                    }`}
+                    aria-pressed={selectedRank === rank}
+                    onClick={() => setSelectedRank(rank)}
+                  >
+                    Rank {rank}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+
+            {!autoScroll ? (
+              <button
+                type="button"
+                className="btn-ghost-sm"
+                onClick={jumpToLatest}
+              >
+                <ArrowDown size={12} strokeWidth={2} aria-hidden="true" />
+                <span>Follow latest</span>
+              </button>
+            ) : (
+              <span className="cell-secondary mono-data">
+                {visibleEvents.length} lines
+              </span>
+            )}
+          </div>
         </div>
 
         <div
@@ -461,21 +648,32 @@ export function JobDetailPanel({
           aria-live="polite"
           aria-label="Job execution console output"
         >
-          {events.length === 0 ? (
+          {visibleEvents.length === 0 ? (
             <div className="job-console-empty">
-              Waiting for worker events and container stdout/stderr...
+              {selectedRank !== null
+                ? `No log events recorded for Rank ${selectedRank} yet.`
+                : 'Waiting for worker events and container stdout/stderr...'}
             </div>
           ) : (
-            events.map((ev) => {
+            visibleEvents.map((ev) => {
               const tag = getEventTag(ev.event_type);
+              const rankLabel =
+                ev.worker_rank !== null && ev.worker_rank !== undefined
+                  ? `R${ev.worker_rank}`
+                  : 'SYS';
               return (
                 <div
                   key={`${ev.event_id}-${ev.seq}`}
-                  className={`console-line ${tag.tone}`}
+                  className={`console-line ${tag.tone}${
+                    isDistributed ? ' is-distributed' : ''
+                  }`}
                 >
                   <span className="console-ts">
                     {formatEventTime(ev.created_at)}
                   </span>
+                  {isDistributed ? (
+                    <span className="console-rank-tag">{rankLabel}</span>
+                  ) : null}
                   <span className={`console-tag ${tag.tone}`}>{tag.label}</span>
                   <span className="console-msg">{ev.message}</span>
                 </div>

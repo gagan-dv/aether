@@ -1,4 +1,4 @@
-"""Single-GPU job orchestration: submission, upload verification, approvals, and cancellation."""
+"""Job orchestration: submission, upload verification, DDP quorum approvals, and cancellation."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.models.artifact import Artifact
-from app.models.friendship import Friendship
 from app.models.job import Job
 from app.models.job_approval import JobApproval
 from app.models.job_event import JobEvent
@@ -24,17 +23,24 @@ from app.schemas.jobs import (
     JobDetailResponse,
     RespondDecision,
 )
+from app.services.job_ddp import (
+    PENDING_APPROVAL_JOB_STATUSES,
+    allocate_ddp_rendezvous,
+    extract_min_vram_mb,
+    lock_and_validate_job_targets,
+    lock_friendships_sorted,
+    resolve_target_worker_ids,
+)
 from app.services.job_execution import (
     append_worker_events,
     claim_next_worker_job,
     complete_worker_job,
     presign_job_output_artifact,
 )
-from app.services.job_lifecycle import cleanup_job_prefixes
+from app.services.job_lifecycle import cancel_sibling_workers, cleanup_job_prefixes
 from app.services.job_queries import (
     TERMINAL_JOB_STATUSES,
     JobServiceError,
-    find_accepted_friendship,
     get_job_detail,
     get_job_for_participant,
     list_job_events_feed,
@@ -73,7 +79,10 @@ async def create_job(
     storage: StorageService,
     max_archive_size_bytes: int | None = None,
 ) -> JobCreateResponse:
-    """Validate friend trust + worker liveness, create pending job, and return upload URL."""
+    """Validate peer trust + worker liveness/VRAM, queue pending job, and return upload URL."""
+    sender_user_id = current_user.user_id
+    sender_name = current_user.name
+
     job_name = payload.job_name.strip()
     if not job_name:
         raise JobServiceError(
@@ -99,65 +108,11 @@ async def create_job(
     )
     archive_filename = validate_archive_filename(payload.archive_filename)
     archive_sha256 = validate_sha256(payload.archive_sha256, "archive_sha256")
-
-    worker_owner_id = await db.scalar(
-        select(Worker.owner_user_id).where(Worker.worker_id == payload.target_worker_id)
-    )
-    if worker_owner_id is None:
-        raise JobServiceError(
-            status_code=404,
-            message="Target worker not found.",
-            code="WORKER_NOT_FOUND",
-            field="target_worker_id",
-        )
-    if worker_owner_id == current_user.user_id:
-        raise JobServiceError(
-            status_code=403,
-            message="Cannot submit a peer training job to your own worker.",
-            code="SELF_TARGET_FORBIDDEN",
-            field="target_worker_id",
-        )
-
-    # Canonical lock order: Friendship -> Worker -> Job
-    friendship = await find_accepted_friendship(
-        db,
-        current_user.user_id,
-        worker_owner_id,
-        for_update=True,
-    )
-    if friendship is None:
-        raise JobServiceError(
-            status_code=403,
-            message="Target worker must belong to an accepted friend.",
-            code="TARGET_NOT_FRIEND",
-            field="target_worker_id",
-        )
-
-    worker = await db.scalar(
-        select(Worker)
-        .where(Worker.worker_id == payload.target_worker_id)
-        .with_for_update()
-    )
-    if worker is None:
-        raise JobServiceError(
-            status_code=404,
-            message="Target worker not found.",
-            code="WORKER_NOT_FOUND",
-            field="target_worker_id",
-        )
-
-    now = datetime.now(UTC)
-    if not is_worker_online(worker, now, timeout_seconds) or not worker.sharing_enabled:
-        raise JobServiceError(
-            status_code=409,
-            message="Target worker is currently offline or has GPU sharing disabled.",
-            code="WORKER_UNAVAILABLE",
-            field="target_worker_id",
-        )
+    target_worker_ids, target_field = resolve_target_worker_ids(payload)
+    min_vram_mb = extract_min_vram_mb(payload.configuration)
 
     job_id = uuid4()
     storage_key = f"jobs/{job_id}/input/{archive_filename}"
-
     await asyncio.to_thread(storage.ensure_bucket_exists)
     upload_url = await asyncio.to_thread(
         storage.generate_presigned_put_url,
@@ -165,35 +120,52 @@ async def create_job(
         expires_in=900,
     )
 
+    now = datetime.now(UTC)
+    worker_by_id = await lock_and_validate_job_targets(
+        db,
+        sender_user_id,
+        target_worker_ids,
+        field_name=target_field,
+        min_vram_mb=min_vram_mb,
+        now=now,
+        timeout_seconds=timeout_seconds,
+    )
+
+    config = dict(payload.configuration or {})
+    config["ddp_backend"] = payload.ddp_backend
+    initial_status = "pending" if payload.training_mode == "single" else "pending_approval"
+
     job = Job(
         job_id=job_id,
-        sender_user_id=current_user.user_id,
+        sender_user_id=sender_user_id,
         job_name=job_name,
         entry_file=entry_file,
         requirements_file=requirements_file,
-        configuration=dict(payload.configuration or {}),
+        configuration=config,
         runtime_metadata={
             "archive_filename": archive_filename,
             "archive_sha256": archive_sha256,
             "archive_size_bytes": payload.archive_size_bytes,
             "upload_verified": False,
         },
-        training_mode="single",
-        world_size=1,
-        status="pending",
+        training_mode=payload.training_mode,
+        world_size=len(target_worker_ids),
+        status=initial_status,
     )
-    approval = JobApproval(
-        job_id=job_id,
-        worker_id=worker.worker_id,
-        approver_user_id=worker.owner_user_id,
-        decision="pending",
-    )
-    job_worker = JobWorker(
-        job_id=job_id,
-        worker_id=worker.worker_id,
-        worker_rank=0,
-        status="pending",
-    )
+
+    approvals = [
+        JobApproval(
+            job_id=job_id,
+            worker_id=wid,
+            approver_user_id=worker_by_id[wid].owner_user_id,
+            decision="pending",
+        )
+        for wid in target_worker_ids
+    ]
+    job_workers = [
+        JobWorker(job_id=job_id, worker_id=wid, worker_rank=idx, status="pending")
+        for idx, wid in enumerate(target_worker_ids)
+    ]
     input_artifact = Artifact(
         job_id=job_id,
         worker_id=None,
@@ -205,23 +177,22 @@ async def create_job(
     )
     created_event = JobEvent(
         job_id=job_id,
-        worker_id=worker.worker_id,
+        worker_id=target_worker_ids[0],
         event_type="job_created",
-        message=f"Job '{job_name}' created by {current_user.name}; awaiting archive upload.",
+        message=(
+            f"Job '{job_name}' ({payload.training_mode}, world_size={len(target_worker_ids)}) "
+            f"created by {sender_name}; awaiting archive upload."
+        ),
     )
 
     db.add(job)
     await db.flush()
-    db.add_all([approval, job_worker, input_artifact, created_event])
+    db.add_all([*approvals, *job_workers, input_artifact, created_event])
     await db.commit()
     await db.refresh(job)
 
-    detail = await load_job_detail(db, job)
-    return JobCreateResponse(
-        job=detail,
-        upload_url=upload_url,
-        storage_key=storage_key,
-    )
+    detail = await load_job_detail(db, job, viewer_user_id=sender_user_id)
+    return JobCreateResponse(job=detail, upload_url=upload_url, storage_key=storage_key)
 
 
 async def verify_job_input_upload(
@@ -233,20 +204,18 @@ async def verify_job_input_upload(
     max_archive_size_bytes: int | None = None,
 ) -> JobDetailResponse:
     """Verify input archive presence and SHA-256 checksum inside RustFS off the event loop."""
+    caller_user_id = current_user.user_id
+
     peek_job = await db.scalar(select(Job).where(Job.job_id == job_id))
     if peek_job is None:
-        raise JobServiceError(
-            status_code=404,
-            message="Training job not found.",
-            code="JOB_NOT_FOUND",
-        )
-    if peek_job.sender_user_id != current_user.user_id:
+        raise JobServiceError(status_code=404, message="Training job not found.", code="JOB_NOT_FOUND")
+    if peek_job.sender_user_id != caller_user_id:
         raise JobServiceError(
             status_code=403,
             message="Only the job sender can confirm upload completion.",
             code="FORBIDDEN",
         )
-    if peek_job.status != "pending":
+    if peek_job.status not in PENDING_APPROVAL_JOB_STATUSES:
         raise JobServiceError(
             status_code=409,
             message="Upload confirmation is only allowed while the job is pending.",
@@ -313,12 +282,8 @@ async def verify_job_input_upload(
 
     job = await db.scalar(select(Job).where(Job.job_id == job_id).with_for_update())
     if job is None:
-        raise JobServiceError(
-            status_code=404,
-            message="Training job not found.",
-            code="JOB_NOT_FOUND",
-        )
-    if job.status != "pending":
+        raise JobServiceError(status_code=404, message="Training job not found.", code="JOB_NOT_FOUND")
+    if job.status not in PENDING_APPROVAL_JOB_STATUSES:
         raise JobServiceError(
             status_code=409,
             message="Upload confirmation is only allowed while the job is pending.",
@@ -336,12 +301,15 @@ async def verify_job_input_upload(
             job_id=job.job_id,
             worker_id=None,
             event_type="upload_verified",
-            message=f"Input archive verified ({verification.size_bytes} bytes, sha256={verification.actual_sha256[:12]}...).",
+            message=(
+                f"Input archive verified ({verification.size_bytes} bytes, "
+                f"sha256={verification.actual_sha256[:12]}...)."
+            ),
         )
     )
     await db.commit()
     await db.refresh(job)
-    return await load_job_detail(db, job)
+    return await load_job_detail(db, job, viewer_user_id=caller_user_id)
 
 
 async def respond_to_job_approval(
@@ -353,67 +321,88 @@ async def respond_to_job_approval(
     timeout_seconds: int | None = None,
     storage: StorageService | None = None,
 ) -> JobDetailResponse:
-    """Atomically approve or reject a pending job on behalf of the target worker owner."""
+    """Approve or reject a pending job, enforcing all-peer DDP quorum and rendezvous allocation."""
+    caller_user_id = current_user.user_id
+    caller_name = current_user.name
+
     peek_job = await db.scalar(select(Job).where(Job.job_id == job_id))
     if peek_job is None:
-        raise JobServiceError(
-            status_code=404,
-            message="Training job not found.",
-            code="JOB_NOT_FOUND",
-        )
-    peek_approval = await db.scalar(
-        select(JobApproval).where(JobApproval.job_id == peek_job.job_id)
+        raise JobServiceError(status_code=404, message="Training job not found.", code="JOB_NOT_FOUND")
+    peek_approvals = list(
+        (
+            await db.scalars(
+                select(JobApproval)
+                .where(JobApproval.job_id == peek_job.job_id)
+                .order_by(JobApproval.approval_id.asc())
+            )
+        ).all()
     )
-    if peek_approval is None:
+    if not peek_approvals:
         raise JobServiceError(
             status_code=404,
             message="Approval record not found for this job.",
             code="APPROVAL_NOT_FOUND",
         )
 
-    # Canonical lock order: Friendship -> Worker -> Job -> JobApproval -> JobWorker
-    friendship: Friendship | None = None
+    # Canonical lock order: Friendship (sorted) -> Worker (sorted) -> Job -> JobApproval -> JobWorker
     if decision == "approved":
-        friendship = await find_accepted_friendship(
+        await lock_friendships_sorted(
             db,
             peek_job.sender_user_id,
-            peek_approval.approver_user_id,
-            for_update=True,
+            [item.approver_user_id for item in peek_approvals],
         )
 
-    worker = await db.scalar(
-        select(Worker)
-        .where(Worker.worker_id == peek_approval.worker_id)
-        .with_for_update()
+    worker_ids = sorted({item.worker_id for item in peek_approvals})
+    locked_workers = list(
+        (
+            await db.scalars(
+                select(Worker)
+                .where(Worker.worker_id.in_(worker_ids))
+                .order_by(Worker.worker_id.asc())
+                .with_for_update()
+            )
+        ).all()
     )
+    worker_by_id = {w.worker_id: w for w in locked_workers}
+
     job = await db.scalar(select(Job).where(Job.job_id == job_id).with_for_update())
-    approval = await db.scalar(
-        select(JobApproval)
-        .where(JobApproval.job_id == job_id)
-        .with_for_update()
+    approvals = list(
+        (
+            await db.scalars(
+                select(JobApproval)
+                .where(JobApproval.job_id == job_id)
+                .order_by(JobApproval.approval_id.asc())
+                .with_for_update()
+            )
+        ).all()
     )
-    job_worker = await db.scalar(
-        select(JobWorker)
-        .where(
-            JobWorker.job_id == job_id,
-            JobWorker.worker_id == peek_approval.worker_id,
-        )
-        .with_for_update()
+    job_workers = list(
+        (
+            await db.scalars(
+                select(JobWorker)
+                .where(JobWorker.job_id == job_id)
+                .order_by(JobWorker.worker_rank.asc())
+                .with_for_update()
+            )
+        ).all()
     )
 
-    if job is None or approval is None:
+    if job is None or not approvals:
         raise JobServiceError(
             status_code=404,
             message="Training job or approval record not found.",
             code="JOB_NOT_FOUND",
         )
-    if approval.approver_user_id != current_user.user_id:
+
+    caller_approvals = [a for a in approvals if a.approver_user_id == caller_user_id]
+    if not caller_approvals:
         raise JobServiceError(
             status_code=403,
             message="Only the target worker owner may approve or reject this job.",
             code="FORBIDDEN",
         )
-    if job.status != "pending" or approval.decision != "pending":
+    caller_approval = next((a for a in caller_approvals if a.decision == "pending"), None)
+    if job.status not in PENDING_APPROVAL_JOB_STATUSES or caller_approval is None:
         raise JobServiceError(
             status_code=409,
             message="This job has already been decided or cancelled.",
@@ -423,13 +412,34 @@ async def respond_to_job_approval(
     now = datetime.now(UTC)
     prefixes_to_clean: list[str] = []
 
-    if decision == "approved":
-        if friendship is None:
-            raise JobServiceError(
-                status_code=403,
-                message="Requester is no longer an accepted friend.",
-                code="TARGET_NOT_FRIEND",
+    if decision == "rejected":
+        reason = f"Rejected by {caller_name}."
+        job.status = "rejected"
+        job.completed_at = now
+        meta = dict(job.runtime_metadata or {})
+        meta["execution_finalized"] = True
+        meta["error_message"] = reason
+        job.runtime_metadata = meta
+
+        for item in approvals:
+            if item.decision == "pending":
+                item.decision = "rejected"
+                item.decided_at = now
+        for jw in job_workers:
+            if jw.finished_at is None:
+                jw.status = "rejected"
+                jw.finished_at = now
+
+        prefixes_to_clean.append(f"jobs/{job.job_id}/")
+        db.add(
+            JobEvent(
+                job_id=job.job_id,
+                worker_id=caller_approval.worker_id,
+                event_type="job_rejected",
+                message=reason,
             )
+        )
+    else:
         if not bool((job.runtime_metadata or {}).get("upload_verified", False)):
             raise JobServiceError(
                 status_code=409,
@@ -441,57 +451,85 @@ async def respond_to_job_approval(
             if timeout_seconds is not None
             else get_settings().worker_heartbeat_timeout_seconds
         )
-        if worker is None or not worker.sharing_enabled:
+        caller_worker = worker_by_id.get(caller_approval.worker_id)
+        if caller_worker is None or not caller_worker.sharing_enabled:
             raise JobServiceError(
                 status_code=409,
                 message="Worker must have GPU sharing enabled before approving a job.",
                 code="SHARING_DISABLED",
             )
-        if not is_worker_online(worker, now, effective_timeout):
+        if not is_worker_online(caller_worker, now, effective_timeout):
             raise JobServiceError(
                 status_code=409,
                 message="Target worker is currently offline.",
                 code="WORKER_UNAVAILABLE",
             )
 
-        job.status = "approved"
-        approval.decision = "approved"
-        approval.decided_at = now
-        if job_worker is not None:
-            job_worker.status = "assigned"
-        db.add(
-            JobEvent(
-                job_id=job.job_id,
-                worker_id=approval.worker_id,
-                event_type="job_approved",
-                message=f"Approved by {current_user.name}; queued for worker execution.",
+        caller_approval.decision = "approved"
+        caller_approval.decided_at = now
+        approved_count = sum(1 for item in approvals if item.decision == "approved")
+        total_count = len(approvals)
+
+        if approved_count < total_count:
+            job.status = "pending_approval"
+            db.add(
+                JobEvent(
+                    job_id=job.job_id,
+                    worker_id=caller_approval.worker_id,
+                    event_type="peer_approved",
+                    message=(
+                        f"Peer approved ({approved_count}/{total_count}) — "
+                        "waiting for remaining peers."
+                    ),
+                )
             )
-        )
-    else:
-        job.status = "rejected"
-        job.completed_at = now
-        meta = dict(job.runtime_metadata or {})
-        meta["execution_finalized"] = True
-        job.runtime_metadata = meta
-        approval.decision = "rejected"
-        approval.decided_at = now
-        if job_worker is not None:
-            job_worker.status = "rejected"
-            job_worker.finished_at = now
-        prefixes_to_clean.append(f"jobs/{job.job_id}/")
-        db.add(
-            JobEvent(
-                job_id=job.job_id,
-                worker_id=approval.worker_id,
-                event_type="job_rejected",
-                message=f"Rejected by {current_user.name}.",
+        else:
+            for jw in job_workers:
+                peer_worker = worker_by_id.get(jw.worker_id)
+                if peer_worker is None or not peer_worker.sharing_enabled:
+                    raise JobServiceError(
+                        status_code=409,
+                        message="All assigned workers must keep GPU sharing enabled to launch.",
+                        code="SHARING_DISABLED",
+                    )
+                if not is_worker_online(peer_worker, now, effective_timeout):
+                    raise JobServiceError(
+                        status_code=409,
+                        message=(
+                            f"Assigned worker '{peer_worker.worker_name}' went offline "
+                            "before quorum was reached."
+                        ),
+                        code="WORKER_UNAVAILABLE",
+                    )
+
+            for jw in job_workers:
+                jw.status = "assigned"
+
+            if job.training_mode == "distributed":
+                rank0_jw = min(job_workers, key=lambda item: item.worker_rank)
+                rank0_worker = worker_by_id[rank0_jw.worker_id]
+                master_addr, master_port = await allocate_ddp_rendezvous(db, job, rank0_worker)
+                event_msg = (
+                    f"All {total_count} peers approved; DDP rendezvous assigned at "
+                    f"{master_addr}:{master_port}."
+                )
+            else:
+                event_msg = f"Approved by {caller_name}; queued for worker execution."
+
+            job.status = "approved"
+            db.add(
+                JobEvent(
+                    job_id=job.job_id,
+                    worker_id=caller_approval.worker_id,
+                    event_type="job_approved",
+                    message=event_msg,
+                )
             )
-        )
 
     await db.commit()
     await cleanup_job_prefixes(storage, prefixes_to_clean)
     await db.refresh(job)
-    return await load_job_detail(db, job)
+    return await load_job_detail(db, job, viewer_user_id=caller_user_id)
 
 
 async def stop_job(
@@ -501,65 +539,45 @@ async def stop_job(
     *,
     storage: StorageService | None = None,
 ) -> JobDetailResponse:
-    """Stop a pending, approved, or running job cleanly by either requester or provider."""
-    assigned_worker_id = await db.scalar(
-        select(JobWorker.worker_id).where(JobWorker.job_id == job_id)
-    )
-    if assigned_worker_id is not None:
-        await db.scalar(
-            select(Worker.worker_id)
-            .where(Worker.worker_id == assigned_worker_id)
-            .with_for_update()
-        )
+    """Stop a pending, approved, or running job cleanly by requester or any approver."""
+    caller_user_id = current_user.user_id
+    caller_name = current_user.name
 
-    job, approval = await get_job_for_participant(
-        db,
-        job_id,
-        current_user.user_id,
-        for_update=True,
+    assigned_worker_ids = sorted(
+        set((await db.scalars(select(JobWorker.worker_id).where(JobWorker.job_id == job_id))).all())
     )
-    if job.status not in {"pending", "approved", "running"}:
+    if assigned_worker_ids:
+        (
+            await db.scalars(
+                select(Worker.worker_id)
+                .where(Worker.worker_id.in_(assigned_worker_ids))
+                .order_by(Worker.worker_id.asc())
+                .with_for_update()
+            )
+        ).all()
+
+    job, _approval = await get_job_for_participant(db, job_id, caller_user_id, for_update=True)
+    if job.status not in (*PENDING_APPROVAL_JOB_STATUSES, "approved", "running"):
         raise JobServiceError(
             status_code=409,
             message=f"Job in status '{job.status}' cannot be stopped.",
             code="JOB_ALREADY_TERMINAL",
         )
 
-    was_status = job.status
+    was_running = job.status == "running"
     now = datetime.now(UTC)
-    job.status = "stopped"
-    if job.completed_at is None:
-        job.completed_at = now
-
-    if was_status == "pending" and approval is not None and approval.decision == "pending":
-        approval.decision = "rejected"
-        approval.decided_at = now
-
-    job_worker = await db.scalar(
-        select(JobWorker).where(JobWorker.job_id == job.job_id).with_for_update()
+    prefixes_to_clean = await cancel_sibling_workers(
+        db,
+        job,
+        trigger_worker_id=None,
+        terminal_job_status="stopped",
+        reason=f"Stop requested by {caller_name}.",
+        now=now,
+        event_type="stop_requested",
+        set_error_message=not was_running,
     )
-    prefixes_to_clean: list[str] = []
-    if was_status == "running":
-        if job_worker is not None:
-            job_worker.status = "cancelling"
-    else:
-        meta = dict(job.runtime_metadata or {})
-        meta["execution_finalized"] = True
-        job.runtime_metadata = meta
-        if job_worker is not None:
-            job_worker.status = "stopped"
-            job_worker.finished_at = now
-        prefixes_to_clean.append(f"jobs/{job.job_id}/")
 
-    db.add(
-        JobEvent(
-            job_id=job.job_id,
-            worker_id=job_worker.worker_id if job_worker is not None else None,
-            event_type="stop_requested",
-            message=f"Stop requested by {current_user.name}.",
-        )
-    )
     await db.commit()
     await cleanup_job_prefixes(storage, prefixes_to_clean)
     await db.refresh(job)
-    return await load_job_detail(db, job)
+    return await load_job_detail(db, job, viewer_user_id=caller_user_id)

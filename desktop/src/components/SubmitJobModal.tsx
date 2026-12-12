@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
+  Check,
   FileArchive,
   Loader2,
   ServerOff,
@@ -8,7 +9,13 @@ import {
   X,
 } from 'lucide-react';
 import { ApiError, api } from '../services/api';
-import type { CreateJobResponse, JobDetail, PeerGpu } from '../types/aether';
+import type {
+  CreateJobResponse,
+  DdpBackend,
+  JobDetail,
+  PeerGpu,
+  TrainingMode,
+} from '../types/aether';
 import {
   computeBlobSha256,
   formatBytes,
@@ -40,6 +47,8 @@ const STAGE_LABEL: Record<Exclude<SubmitStage, 'idle'>, string> = {
   verifying: 'Verifying SHA-256 checksum...',
 };
 
+const MAX_DDP_WORKERS = 8;
+
 export function SubmitJobModal({
   isOpen,
   preselectedWorkerId,
@@ -50,7 +59,11 @@ export function SubmitJobModal({
   const [peerGpus, setPeerGpus] = useState<PeerGpu[]>([]);
   const [isLoadingPeers, setIsLoadingPeers] = useState(false);
 
+  const [trainingMode, setTrainingMode] = useState<TrainingMode>('single');
+  const [ddpBackend, setDdpBackend] = useState<DdpBackend>('auto');
   const [targetWorkerId, setTargetWorkerId] = useState('');
+  const [selectedWorkerIds, setSelectedWorkerIds] = useState<string[]>([]);
+
   const [jobName, setJobName] = useState('');
   const [entryFile, setEntryFile] = useState('train.py');
   const [requirementsFile, setRequirementsFile] = useState('');
@@ -67,7 +80,20 @@ export function SubmitJobModal({
 
   const isBusy = stage !== 'idle';
 
+  const uniqueWorkerPeers = useMemo(() => {
+    const byWorkerId = new Map<string, PeerGpu>();
+    for (const gpu of peerGpus) {
+      if (!byWorkerId.has(gpu.worker_id)) {
+        byWorkerId.set(gpu.worker_id, gpu);
+      }
+    }
+    return Array.from(byWorkerId.values());
+  }, [peerGpus]);
+
   const resetModalForm = useCallback(() => {
+    setTrainingMode('single');
+    setDdpBackend('auto');
+    setSelectedWorkerIds([]);
     setJobName('');
     setEntryFile('train.py');
     setRequirementsFile('');
@@ -103,14 +129,19 @@ export function SubmitJobModal({
           available.some((g) => g.worker_id === preselectedWorkerId)
         ) {
           setTargetWorkerId(preselectedWorkerId);
+          setSelectedWorkerIds([preselectedWorkerId]);
         } else if (available.length > 0) {
           setTargetWorkerId((prev) =>
             available.some((g) => g.worker_id === prev)
               ? prev
               : available[0].worker_id,
           );
+          setSelectedWorkerIds((prev) =>
+            prev.filter((id) => available.some((g) => g.worker_id === id)),
+          );
         } else {
           setTargetWorkerId('');
+          setSelectedWorkerIds([]);
         }
       })
       .catch((error) => {
@@ -151,6 +182,21 @@ export function SubmitJobModal({
     return null;
   }
 
+  function handleToggleDdpWorker(workerId: string) {
+    if (isBusy) return;
+    setFormError(null);
+    setSelectedWorkerIds((prev) => {
+      if (prev.includes(workerId)) {
+        return prev.filter((id) => id !== workerId);
+      }
+      if (prev.length >= MAX_DDP_WORKERS) {
+        setFormError(`Distributed training supports at most ${MAX_DDP_WORKERS} workers.`);
+        return prev;
+      }
+      return [...prev, workerId];
+    });
+  }
+
   async function handleFileChange(fileList: FileList | null) {
     const picked = fileList?.[0] ?? null;
     draftJobRef.current = null;
@@ -175,10 +221,16 @@ export function SubmitJobModal({
     if (isBusy || isSubmittingRef.current) return;
     setFormError(null);
 
-    if (!targetWorkerId) {
-      setFormError('Select an online friend GPU before submitting.');
+    if (trainingMode === 'single') {
+      if (!targetWorkerId) {
+        setFormError('Select an online friend GPU before submitting.');
+        return;
+      }
+    } else if (selectedWorkerIds.length < 2) {
+      setFormError('Select at least 2 online friend workers for Distributed (DDP).');
       return;
     }
+
     const cleanName = jobName.trim();
     if (!cleanName) {
       setFormError('Enter a descriptive job name.');
@@ -215,7 +267,11 @@ export function SubmitJobModal({
       }
 
       const cleanReqs = requirementsFile.trim();
-      const draftSignature = `${targetWorkerId}|${cleanName}|${cleanEntry}|${cleanReqs}|${parsedVram}|${parsedTimeout}|${archiveFile.name}|${sha256}|${archiveFile.size}`;
+      const targetKey =
+        trainingMode === 'single'
+          ? targetWorkerId
+          : selectedWorkerIds.join(',');
+      const draftSignature = `${trainingMode}|${ddpBackend}|${targetKey}|${cleanName}|${cleanEntry}|${cleanReqs}|${parsedVram}|${parsedTimeout}|${archiveFile.name}|${sha256}|${archiveFile.size}`;
 
       let created =
         draftJobRef.current?.signature === draftSignature
@@ -224,19 +280,39 @@ export function SubmitJobModal({
 
       if (!created) {
         setStage('creating');
-        created = await api.createJob({
-          job_name: cleanName,
-          target_worker_id: targetWorkerId,
-          entry_file: cleanEntry,
-          requirements_file: cleanReqs || null,
-          configuration: {
-            min_vram_mb: parsedVram,
-            timeout_seconds: parsedTimeout,
-          },
-          archive_filename: archiveFile.name,
-          archive_sha256: sha256,
-          archive_size_bytes: archiveFile.size,
-        });
+        created = await api.createJob(
+          trainingMode === 'single'
+            ? {
+                job_name: cleanName,
+                training_mode: 'single',
+                target_worker_id: targetWorkerId,
+                ddp_backend: 'auto',
+                entry_file: cleanEntry,
+                requirements_file: cleanReqs || null,
+                configuration: {
+                  min_vram_mb: parsedVram,
+                  timeout_seconds: parsedTimeout,
+                },
+                archive_filename: archiveFile.name,
+                archive_sha256: sha256,
+                archive_size_bytes: archiveFile.size,
+              }
+            : {
+                job_name: cleanName,
+                training_mode: 'distributed',
+                target_worker_ids: selectedWorkerIds,
+                ddp_backend: ddpBackend,
+                entry_file: cleanEntry,
+                requirements_file: cleanReqs || null,
+                configuration: {
+                  min_vram_mb: parsedVram,
+                  timeout_seconds: parsedTimeout,
+                },
+                archive_filename: archiveFile.name,
+                archive_sha256: sha256,
+                archive_size_bytes: archiveFile.size,
+              },
+        );
         draftJobRef.current = { signature: draftSignature, created };
       }
 
@@ -259,6 +335,11 @@ export function SubmitJobModal({
       isSubmittingRef.current = false;
     }
   }
+
+  const hasValidTarget =
+    trainingMode === 'single'
+      ? peerGpus.length > 0 && Boolean(targetWorkerId)
+      : selectedWorkerIds.length >= 2;
 
   return (
     <div
@@ -296,47 +377,204 @@ export function SubmitJobModal({
 
         <form className="modal-form" onSubmit={(e) => void handleSubmit(e)}>
           <div className="field-group">
-            <label className="field-label" htmlFor="submit-target-worker">
-              Target GPU
-            </label>
-            {isLoadingPeers ? (
-              <div className="skeleton-block" style={{ height: '36px' }} />
-            ) : peerGpus.length === 0 ? (
-              <div className="modal-empty-peers">
-                <div className="modal-empty-peers-text">
-                  <ServerOff size={15} strokeWidth={1.75} aria-hidden="true" />
-                  <span>No online friend GPUs.</span>
-                </div>
-                {onGoToPeers ? (
-                  <button
-                    type="button"
-                    className="btn-secondary panel-action-stub"
-                    onClick={() => {
-                      onClose();
-                      onGoToPeers();
-                    }}
-                  >
-                    Peers &amp; GPUs
-                  </button>
-                ) : null}
-              </div>
-            ) : (
-              <select
-                id="submit-target-worker"
-                className="field-input"
-                value={targetWorkerId}
-                disabled={isBusy}
-                onChange={(e) => setTargetWorkerId(e.target.value)}
+            <div className="modal-mode-row">
+              <span className="field-label">Mode</span>
+              <div
+                className="mode-segmented-toggle"
+                role="tablist"
+                aria-label="Training mode"
               >
-                {peerGpus.map((gpu) => (
-                  <option key={gpu.id} value={gpu.worker_id}>
-                    {gpu.worker_name} · {formatCompactGpuName(gpu.gpu_name)} (
-                    {formatVramMb(gpu.free_vram_mb)} free · {gpu.owner_name})
-                  </option>
-                ))}
-              </select>
-            )}
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={trainingMode === 'single'}
+                  className={`mode-segment-btn${
+                    trainingMode === 'single' ? ' is-active' : ''
+                  }`}
+                  disabled={isBusy}
+                  onClick={() => {
+                    setTrainingMode('single');
+                    setFormError(null);
+                  }}
+                >
+                  Single GPU
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={trainingMode === 'distributed'}
+                  className={`mode-segment-btn${
+                    trainingMode === 'distributed' ? ' is-active' : ''
+                  }`}
+                  disabled={isBusy}
+                  onClick={() => {
+                    setTrainingMode('distributed');
+                    setFormError(null);
+                  }}
+                >
+                  Distributed (DDP)
+                </button>
+              </div>
+            </div>
           </div>
+
+          {trainingMode === 'single' ? (
+            <div className="field-group">
+              <label className="field-label" htmlFor="submit-target-worker">
+                Target GPU
+              </label>
+              {isLoadingPeers ? (
+                <div className="skeleton-block" style={{ height: '36px' }} />
+              ) : peerGpus.length === 0 ? (
+                <div className="modal-empty-peers">
+                  <div className="modal-empty-peers-text">
+                    <ServerOff size={15} strokeWidth={1.75} aria-hidden="true" />
+                    <span>No online friend GPUs.</span>
+                  </div>
+                  {onGoToPeers ? (
+                    <button
+                      type="button"
+                      className="btn-secondary panel-action-stub"
+                      onClick={() => {
+                        onClose();
+                        onGoToPeers();
+                      }}
+                    >
+                      Peers &amp; GPUs
+                    </button>
+                  ) : null}
+                </div>
+              ) : (
+                <select
+                  id="submit-target-worker"
+                  className="field-input"
+                  value={targetWorkerId}
+                  disabled={isBusy}
+                  onChange={(e) => setTargetWorkerId(e.target.value)}
+                >
+                  {peerGpus.map((gpu) => (
+                    <option key={gpu.id} value={gpu.worker_id}>
+                      {gpu.worker_name} · {formatCompactGpuName(gpu.gpu_name)} (
+                      {formatVramMb(gpu.free_vram_mb)} free · {gpu.owner_name})
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+          ) : (
+            <div className="ddp-target-section">
+              <div className="ddp-target-header">
+                <div className="ddp-target-title-wrap">
+                  <span className="field-label">Target Workers</span>
+                  <span
+                    className={`status-badge mono-data ${
+                      selectedWorkerIds.length >= 2 ? 'is-indigo' : 'is-amber'
+                    }`}
+                  >
+                    world_size {selectedWorkerIds.length}
+                  </span>
+                </div>
+
+                <div className="ddp-backend-field">
+                  <label className="field-label" htmlFor="submit-ddp-backend">
+                    Backend
+                  </label>
+                  <select
+                    id="submit-ddp-backend"
+                    className="field-input ddp-backend-select"
+                    value={ddpBackend}
+                    disabled={isBusy}
+                    onChange={(e) => setDdpBackend(e.target.value as DdpBackend)}
+                  >
+                    <option value="auto">Auto</option>
+                    <option value="nccl">NCCL</option>
+                    <option value="gloo">Gloo</option>
+                  </select>
+                </div>
+              </div>
+
+              {isLoadingPeers ? (
+                <div className="skeleton-block" style={{ height: '72px' }} />
+              ) : uniqueWorkerPeers.length === 0 ? (
+                <div className="modal-empty-peers">
+                  <div className="modal-empty-peers-text">
+                    <ServerOff size={15} strokeWidth={1.75} aria-hidden="true" />
+                    <span>No online friend GPUs.</span>
+                  </div>
+                  {onGoToPeers ? (
+                    <button
+                      type="button"
+                      className="btn-secondary panel-action-stub"
+                      onClick={() => {
+                        onClose();
+                        onGoToPeers();
+                      }}
+                    >
+                      Peers &amp; GPUs
+                    </button>
+                  ) : null}
+                </div>
+              ) : (
+                <div
+                  className="ddp-worker-checklist"
+                  role="group"
+                  aria-label="Select distributed peer workers"
+                >
+                  {uniqueWorkerPeers.map((gpu) => {
+                    const rankIndex = selectedWorkerIds.indexOf(gpu.worker_id);
+                    const isChecked = rankIndex !== -1;
+                    return (
+                      <label
+                        key={gpu.worker_id}
+                        className={`ddp-worker-item${
+                          isChecked ? ' is-selected' : ''
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          className="ddp-worker-checkbox"
+                          checked={isChecked}
+                          disabled={isBusy}
+                          onChange={() => handleToggleDdpWorker(gpu.worker_id)}
+                        />
+                        <span
+                          className={`ddp-check-box${
+                            isChecked ? ' is-checked' : ''
+                          }`}
+                          aria-hidden="true"
+                        >
+                          {isChecked ? (
+                            <Check size={12} strokeWidth={2.5} />
+                          ) : null}
+                        </span>
+                        <span className="ddp-worker-info">
+                          <span className="ddp-worker-primary mono-data">
+                            {gpu.worker_name}
+                          </span>
+                          <span className="ddp-worker-sub">
+                            {formatCompactGpuName(gpu.gpu_name)} ·{' '}
+                            {formatVramMb(gpu.free_vram_mb)} free ·{' '}
+                            {gpu.owner_name}
+                          </span>
+                        </span>
+                        {isChecked ? (
+                          <span className="status-badge is-indigo mono-data">
+                            {rankIndex === 0 ? 'Rank 0 · Master' : `Rank ${rankIndex}`}
+                          </span>
+                        ) : null}
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+
+              {uniqueWorkerPeers.length > 0 && selectedWorkerIds.length < 2 ? (
+                <div className="ddp-min-hint">
+                  Select at least 2 peer workers.
+                </div>
+              ) : null}
+            </div>
+          )}
 
           <div className="field-group">
             <label className="field-label" htmlFor="submit-job-name">
@@ -346,7 +584,11 @@ export function SubmitJobModal({
               id="submit-job-name"
               type="text"
               className="field-input"
-              placeholder="tiny-mlp-ablation-01"
+              placeholder={
+                trainingMode === 'distributed'
+                  ? 'ddp-mlp-2node-01'
+                  : 'tiny-mlp-ablation-01'
+              }
               value={jobName}
               disabled={isBusy}
               onChange={(e) => setJobName(e.target.value)}
@@ -481,8 +723,7 @@ export function SubmitJobModal({
               className="btn-primary modal-submit-btn"
               disabled={
                 isBusy ||
-                peerGpus.length === 0 ||
-                !targetWorkerId ||
+                !hasValidTarget ||
                 !archiveFile ||
                 !archiveSha256
               }

@@ -3,6 +3,7 @@ import type {
   JobStatus,
   JobStreamHandlers,
 } from '../types/aether';
+import { getApiBaseUrl } from './config';
 
 interface JobEventsPageResult {
   events: JobEvent[];
@@ -11,7 +12,8 @@ interface JobEventsPageResult {
 }
 
 export interface JobLogStreamDeps {
-  apiBaseUrl: string;
+  getApiBaseUrl?: () => string;
+  apiBaseUrl?: string;
   readToken: () => string | null;
   notifyUnauthorized: () => void;
   isTerminalStatus: (status: JobStatus) => boolean;
@@ -23,17 +25,22 @@ export interface JobLogStreamDeps {
   isHttpAuthOrAccessError: (error: unknown) => { status?: number; message: string } | null;
 }
 
+function buildJobWsUrl(baseUrl: string, jobId: string, token: string): string {
+  const wsBase = baseUrl.replace(/\/+$/, '').replace(/^http(?=:\/\/)/i, 'ws');
+  return `${wsBase}/api/v1/jobs/${encodeURIComponent(jobId)}/ws?token=${encodeURIComponent(token)}`;
+}
+
 /**
  * Opens an authenticated WebSocket stream for live job events and status updates
- * with paginated cursor backfill, non-retryable auth/access closes, and bounded backoff.
+ * with dynamic base URL lookup, cursor backfill, stale tracking, and bounded backoff.
  */
 export function createJobLogStream(
   deps: JobLogStreamDeps,
   jobId: string,
   handlers: JobStreamHandlers,
 ): () => void {
-  const token = deps.readToken();
-  if (!token) {
+  const initialToken = deps.readToken();
+  if (!initialToken) {
     deps.notifyUnauthorized();
     handlers.onError?.('Session expired. Sign in again to stream logs.');
     handlers.onConnectionChange?.('closed');
@@ -49,8 +56,8 @@ export function createJobLogStream(
   const seenSeqs = new Set<number>();
   let lastEventId: string | undefined;
 
-  const wsBase = deps.apiBaseUrl.replace(/^http/i, 'ws');
-  const wsUrl = `${wsBase}/api/v1/jobs/${encodeURIComponent(jobId)}/ws?token=${encodeURIComponent(token)}`;
+  const resolveBaseUrl = (): string =>
+    deps.getApiBaseUrl?.() ?? deps.apiBaseUrl ?? getApiBaseUrl();
 
   const clearReconnectTimer = () => {
     if (reconnectTimer !== null) {
@@ -127,7 +134,17 @@ export function createJobLogStream(
     if (closedByCaller || reachedTerminal) {
       return;
     }
-    handlers.onConnectionChange?.('connecting');
+    const token = deps.readToken();
+    if (!token) {
+      reachedTerminal = true;
+      deps.notifyUnauthorized();
+      handlers.onError?.('Session expired. Sign in again to stream logs.');
+      handlers.onConnectionChange?.('closed');
+      return;
+    }
+
+    handlers.onConnectionChange?.('reconnecting');
+    const wsUrl = buildJobWsUrl(resolveBaseUrl(), jobId, token);
     const socket = new WebSocket(wsUrl);
     activeSocket = socket;
 
@@ -138,7 +155,7 @@ export function createJobLogStream(
         return;
       }
       reconnectAttempts = 0;
-      handlers.onConnectionChange?.('live');
+      handlers.onConnectionChange?.('connected');
     };
 
     socket.onmessage = (messageEvent) => {
@@ -169,7 +186,7 @@ export function createJobLogStream(
 
     socket.onerror = () => {
       if (!closedByCaller && !reachedTerminal) {
-        handlers.onError?.('Log stream interrupted; reconnecting...');
+        handlers.onConnectionChange?.('stale');
       }
     };
 
@@ -202,7 +219,7 @@ export function createJobLogStream(
         return;
       }
 
-      handlers.onConnectionChange?.('reconnecting');
+      handlers.onConnectionChange?.('stale');
       void syncMissedEvents().then((done) => {
         if (closedByCaller || reachedTerminal || done) return;
         clearReconnectTimer();

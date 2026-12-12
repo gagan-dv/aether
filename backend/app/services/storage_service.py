@@ -54,34 +54,76 @@ def _error_code(exc: ClientError) -> str:
     return str(exc.response.get("Error", {}).get("Code", ""))
 
 
+def _build_s3_client(
+    *,
+    endpoint_url: str,
+    access_key: str,
+    secret_key: str,
+    region_name: str,
+) -> BaseClient:
+    return boto3.client(
+        "s3",
+        endpoint_url=endpoint_url,
+        aws_access_key_id=access_key,
+        aws_secret_access_key=secret_key,
+        region_name=region_name,
+        config=BotoConfig(
+            signature_version="s3v4",
+            s3={"addressing_style": "path"},
+        ),
+    )
+
+
 class StorageService:
-    """Typed wrapper over a path-style S3v4 boto3 client targeting RustFS."""
+    """Typed wrapper over split internal/public path-style S3v4 boto3 clients for RustFS."""
 
     def __init__(
         self,
         *,
         endpoint_url: str,
+        public_endpoint_url: str | None = None,
         access_key: str,
         secret_key: str,
         bucket_name: str,
         region_name: str = "us-east-1",
         client: BaseClient | None = None,
+        presign_client: BaseClient | None = None,
     ) -> None:
-        self.endpoint_url = endpoint_url
+        cleaned_internal = endpoint_url.strip().rstrip("/")
+        if not cleaned_internal:
+            raise StorageServiceError(
+                status_code=500,
+                message="S3 internal endpoint URL cannot be empty.",
+                code="STORAGE_CONFIG_ERROR",
+            )
+        cleaned_public = (public_endpoint_url or "").strip().rstrip("/") or cleaned_internal
+        self.endpoint_url = cleaned_internal
+        self.public_endpoint_url = cleaned_public
         self.bucket_name = bucket_name
         self.region_name = region_name
         self._ensured_buckets: set[str] = set()
-        self.client: BaseClient = client or boto3.client(
-            "s3",
-            endpoint_url=endpoint_url,
-            aws_access_key_id=access_key,
-            aws_secret_access_key=secret_key,
+        self._internal_client: BaseClient = client or _build_s3_client(
+            endpoint_url=cleaned_internal,
+            access_key=access_key,
+            secret_key=secret_key,
             region_name=region_name,
-            config=BotoConfig(
-                signature_version="s3v4",
-                s3={"addressing_style": "path"},
-            ),
         )
+        if presign_client is not None:
+            self._presign_client: BaseClient = presign_client
+        elif client is not None and cleaned_public == cleaned_internal:
+            self._presign_client = client
+        else:
+            self._presign_client = _build_s3_client(
+                endpoint_url=cleaned_public,
+                access_key=access_key,
+                secret_key=secret_key,
+                region_name=region_name,
+            )
+
+    @property
+    def client(self) -> BaseClient:
+        """Backward-compatible alias exposing the internal S3 client."""
+        return self._internal_client
 
     @classmethod
     def from_settings(cls, settings: Settings | None = None) -> StorageService:
@@ -89,6 +131,7 @@ class StorageService:
         cfg = settings or get_settings()
         return cls(
             endpoint_url=cfg.s3_endpoint_url,
+            public_endpoint_url=cfg.effective_s3_public_endpoint_url,
             access_key=cfg.s3_access_key,
             secret_key=cfg.s3_secret_key,
             bucket_name=cfg.s3_bucket_name,
@@ -108,22 +151,28 @@ class StorageService:
             )
         return cleaned
 
-    def ensure_bucket_cors(self, bucket: str | None = None) -> None:
-        """Configure bucket CORS so Vite/Electron can PUT/GET/HEAD presigned URLs directly."""
+    def ensure_bucket_cors(
+        self,
+        bucket: str | None = None,
+        *,
+        allowed_origins: list[str] | None = None,
+    ) -> None:
+        """Configure bucket CORS so remote/local Electron clients can PUT/GET/HEAD presigned URLs."""
         target = self._target_bucket(bucket)
+        origins = [item.strip() for item in (allowed_origins or ["*"]) if item.strip()] or ["*"]
         cors_configuration = {
             "CORSRules": [
                 {
                     "AllowedHeaders": ["*"],
                     "AllowedMethods": ["GET", "PUT", "HEAD"],
-                    "AllowedOrigins": ["*"],
-                    "ExposeHeaders": ["ETag"],
+                    "AllowedOrigins": origins,
+                    "ExposeHeaders": ["ETag", "Content-Length"],
                     "MaxAgeSeconds": 3600,
                 }
             ]
         }
         try:
-            self.client.put_bucket_cors(Bucket=target, CORSConfiguration=cors_configuration)
+            self._internal_client.put_bucket_cors(Bucket=target, CORSConfiguration=cors_configuration)
         except (ClientError, BotoCoreError) as exc:
             raise StorageServiceError(
                 status_code=502,
@@ -143,7 +192,7 @@ class StorageService:
             return target
         bucket_missing = False
         try:
-            self.client.head_bucket(Bucket=target)
+            self._internal_client.head_bucket(Bucket=target)
         except ClientError as exc:
             code = _error_code(exc)
             http_status = int(exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0))
@@ -169,7 +218,7 @@ class StorageService:
                 }
 
             try:
-                self.client.create_bucket(**create_kwargs)
+                self._internal_client.create_bucket(**create_kwargs)
             except ClientError as exc:
                 code = _error_code(exc)
                 if code not in {"BucketAlreadyOwnedByYou", "BucketAlreadyExists"}:
@@ -197,7 +246,7 @@ class StorageService:
         content_type: str | None = None,
         bucket: str | None = None,
     ) -> str:
-        """Generate a short-lived S3v4 presigned PUT URL for artifact upload."""
+        """Generate a short-lived S3v4 presigned PUT URL signed against the public endpoint."""
         target = self._target_bucket(bucket)
         cleaned_key = self._clean_key(key)
         params: dict[str, Any] = {"Bucket": target, "Key": cleaned_key}
@@ -206,7 +255,7 @@ class StorageService:
 
         try:
             return str(
-                self.client.generate_presigned_url(
+                self._presign_client.generate_presigned_url(
                     ClientMethod="put_object",
                     Params=params,
                     ExpiresIn=max(1, int(expires_in)),
@@ -227,12 +276,12 @@ class StorageService:
         expires_in: int = 900,
         bucket: str | None = None,
     ) -> str:
-        """Generate a short-lived S3v4 presigned GET URL for artifact download."""
+        """Generate a short-lived S3v4 presigned GET URL signed against the public endpoint."""
         target = self._target_bucket(bucket)
         cleaned_key = self._clean_key(key)
         try:
             return str(
-                self.client.generate_presigned_url(
+                self._presign_client.generate_presigned_url(
                     ClientMethod="get_object",
                     Params={"Bucket": target, "Key": cleaned_key},
                     ExpiresIn=max(1, int(expires_in)),
@@ -256,7 +305,7 @@ class StorageService:
         target = self._target_bucket(bucket)
         cleaned_key = self._clean_key(key)
         try:
-            response = self.client.head_object(Bucket=target, Key=cleaned_key)
+            response = self._internal_client.head_object(Bucket=target, Key=cleaned_key)
         except ClientError as exc:
             code = _error_code(exc)
             http_status = int(exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0))
@@ -297,7 +346,7 @@ class StorageService:
         target = self._target_bucket(bucket)
         cleaned_key = self._clean_key(key)
         try:
-            self.client.delete_object(Bucket=target, Key=cleaned_key)
+            self._internal_client.delete_object(Bucket=target, Key=cleaned_key)
         except (ClientError, BotoCoreError) as exc:
             raise StorageServiceError(
                 status_code=502,
@@ -326,7 +375,7 @@ class StorageService:
             if continuation_token is not None:
                 list_kwargs["ContinuationToken"] = continuation_token
             try:
-                page = self.client.list_objects_v2(**list_kwargs)
+                page = self._internal_client.list_objects_v2(**list_kwargs)
             except (ClientError, BotoCoreError) as exc:
                 raise StorageServiceError(
                     status_code=502,
@@ -339,7 +388,7 @@ class StorageService:
                 keys = [{"Key": str(item["Key"])} for item in contents if item.get("Key")]
                 if keys:
                     try:
-                        self.client.delete_objects(
+                        self._internal_client.delete_objects(
                             Bucket=target,
                             Delete={"Objects": keys, "Quiet": True},
                         )
@@ -385,7 +434,7 @@ class StorageService:
             )
 
         try:
-            response = self.client.get_object(Bucket=target, Key=cleaned_key)
+            response = self._internal_client.get_object(Bucket=target, Key=cleaned_key)
         except ClientError as exc:
             code = _error_code(exc)
             http_status = int(exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0))

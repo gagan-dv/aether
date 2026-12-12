@@ -23,7 +23,9 @@ export function RecentJobsPanel({
   onNewJob,
 }: RecentJobsPanelProps) {
   const visibleJobs = jobs.slice(0, MAX_RECENT_JOBS);
-  const pendingCount = jobs.filter((j) => j.status === 'pending').length;
+  const pendingCount = jobs.filter(
+    (j) => j.status === 'pending' || j.status === 'pending_approval',
+  ).length;
   const runningCount = jobs.filter((j) => j.status === 'running').length;
   const doneCount = jobs.filter((j) => j.status === 'completed').length;
 
@@ -113,8 +115,14 @@ export function RecentJobsPanel({
                     </div>
 
                     <div className="recent-job-meta">
-                      <span className="mode-tag mono-data">
-                        {job.training_mode === 'distributed' ? 'DDP' : 'Single'}
+                      <span
+                        className={`mode-tag mono-data${
+                          job.training_mode === 'distributed' ? ' is-ddp' : ''
+                        }`}
+                      >
+                        {job.training_mode === 'distributed'
+                          ? `DDP ×${job.world_size}`
+                          : 'Single'}
                       </span>
                       <span
                         className={`status-badge ${

@@ -3540,6 +3540,468 @@ select.field-input {
   min-width: 168px;
 }
 
+/* Login Server URL Collapsible Toggle & Drawer */
+.auth-server-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-recessed);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  transition:
+    border-color var(--duration-fast) var(--ease-hover),
+    color var(--duration-fast) var(--ease-hover),
+    background-color var(--duration-fast) var(--ease-hover);
+}
+
+.auth-server-toggle.is-active {
+  border-color: var(--signal-indigo-border);
+  background: var(--signal-indigo-dim);
+  color: var(--signal-indigo-light);
+}
+
+.auth-server-drawer {
+  padding: 11px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-recessed);
+  border: 1px solid var(--border-default);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.auth-server-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.auth-server-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.auth-server-btn {
+  height: 30px;
+  padding: 0 11px;
+  font-size: 12.5px;
+}
+
+/* Settings Bento Workspace */
+.settings-bento-matrix {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.settings-bento-top {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1.28fr 1fr;
+  gap: 12px;
+  align-items: stretch;
+}
+
+.settings-card,
+.settings-launch-card {
+  gap: 12px;
+}
+
+.settings-cp-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 1;
+  justify-content: space-between;
+}
+
+.settings-switch-notice {
+  padding: 7px 11px;
+  border-radius: var(--radius-md);
+  background: var(--signal-amber-dim);
+  border: 1px solid var(--signal-amber-border);
+  color: var(--signal-amber-bright);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.settings-cp-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.settings-save-btn {
+  height: 34px;
+  padding: 0 16px;
+  font-size: 13px;
+}
+
+.settings-reset-btn {
+  height: 34px;
+  padding: 0 12px;
+  font-size: 13px;
+}
+
+.settings-identity-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.settings-kv-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.settings-kv-row:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.settings-kv-val {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+  text-align: right;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-id-inline,
+.settings-worker-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.settings-command-well {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-terminal);
+  border: 1px solid var(--border-default);
+  color: var(--text-primary);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+/* Submit Job Modal: DDP Mode Toggle & Worker Checklist */
+.modal-mode-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.mode-segmented-toggle {
+  display: inline-grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 3px;
+  padding: 3px;
+  border-radius: var(--radius-md);
+  background: var(--bg-recessed);
+  border: 1px solid var(--border-default);
+}
+
+.mode-segment-btn {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  transition:
+    background-color var(--duration-fast) var(--ease-hover),
+    color var(--duration-fast) var(--ease-hover);
+}
+
+.mode-segment-btn.is-active {
+  background: linear-gradient(180deg, rgba(99, 102, 241, 0.28) 0%, rgba(79, 70, 229, 0.22) 100%);
+  border: 1px solid var(--signal-indigo-border);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.ddp-target-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ddp-target-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.ddp-target-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ddp-backend-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ddp-backend-select {
+  width: 112px;
+  height: 32px;
+  font-size: 13px;
+}
+
+.ddp-worker-checklist {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 158px;
+  overflow-y: auto;
+  padding: 2px;
+}
+
+.ddp-worker-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background: var(--bg-recessed);
+  border: 1px solid var(--border-default);
+  cursor: pointer;
+  transition:
+    border-color var(--duration-fast) var(--ease-hover),
+    background-color var(--duration-fast) var(--ease-hover);
+}
+
+.ddp-worker-item.is-selected {
+  border-color: var(--signal-indigo-border);
+  background: rgba(99, 102, 241, 0.12);
+}
+
+.ddp-worker-checkbox {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+}
+
+.ddp-worker-item:has(.ddp-worker-checkbox:focus-visible) {
+  outline: 2px solid var(--signal-indigo-bright);
+  outline-offset: 2px;
+}
+
+.ddp-check-box {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-canvas);
+  color: var(--text-inverse);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.ddp-check-box.is-checked {
+  background: linear-gradient(180deg, var(--signal-indigo) 0%, var(--signal-indigo-deep) 100%);
+  border-color: var(--signal-indigo-border);
+}
+
+.ddp-worker-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.ddp-worker-primary {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ddp-worker-sub {
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ddp-min-hint {
+  font-size: 12px;
+  color: var(--signal-amber-bright);
+}
+
+/* Distributed Job Badges, Ranks Strip & Console Rank Filter */
+.mode-tag.is-ddp {
+  background: var(--signal-indigo-dim);
+  border-color: var(--signal-indigo-border);
+  color: var(--signal-indigo-light);
+}
+
+.job-list-row-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.ranks-strip-block {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 10px;
+  border-radius: var(--radius-md);
+  background: var(--bg-recessed);
+  border: 1px solid var(--border-subtle);
+}
+
+.job-detail-card.has-ranks .job-console-well {
+  min-height: 120px;
+  max-height: 190px;
+}
+
+.ranks-strip-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.ranks-rendezvous {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.ranks-strip {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.rank-chip-card {
+  flex: 1 1 180px;
+  min-width: 170px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: linear-gradient(180deg, rgba(22, 27, 40, 0.88) 0%, rgba(10, 12, 18, 0.96) 100%);
+  border: 1px solid var(--border-default);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rank-chip-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.rank-chip-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.rank-chip-worker {
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.job-console-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.rank-filter-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-recessed);
+  border: 1px solid var(--border-subtle);
+}
+
+.rank-filter-pill {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  transition:
+    background-color var(--duration-fast) var(--ease-hover),
+    color var(--duration-fast) var(--ease-hover);
+}
+
+.rank-filter-pill.is-active {
+  background: var(--signal-indigo-dim);
+  border: 1px solid var(--signal-indigo-border);
+  color: var(--signal-indigo-light);
+  font-weight: 600;
+}
+
+.console-line.is-distributed {
+  grid-template-columns: 74px 44px 86px minmax(0, 1fr);
+}
+
+.console-rank-tag {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--signal-indigo-light);
+  background: var(--signal-indigo-dim);
+  border: 1px solid var(--signal-indigo-border);
+  border-radius: 4px;
+  text-align: center;
+  padding: 1px 4px;
+  white-space: nowrap;
+}
+
 /* Loading Skeletons */
 .skeleton-block {
   border-radius: var(--radius-sm);
@@ -3768,6 +4230,17 @@ select.field-input {
   .archive-picker-box:hover {
     border-color: var(--signal-indigo-bright);
   }
+
+  .auth-server-toggle:hover:not(:disabled),
+  .rank-filter-pill:not(.is-active):hover,
+  .mode-segment-btn:not(.is-active):hover {
+    background-color: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .ddp-worker-item:hover {
+    border-color: var(--border-strong);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -3846,7 +4319,8 @@ select.field-input {
   .home-bento-top,
   .home-bento-bottom,
   .peers-panels,
-  .jobs-workbench {
+  .jobs-workbench,
+  .settings-bento-top {
     grid-template-columns: 1fr;
   }
   .interlock-metrics,

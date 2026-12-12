@@ -83,7 +83,7 @@ Proof standards:
 - Exercise the real Electron user flow; never fabricate UI state via internal setters.
 - Capture before/action/after state (`snapshot` + `screenshot`), not only a terminal screenshot.
 - Verify persisted PostgreSQL side effects (`users`, `revoked_tokens`, `friendships`, `workers`, `gpu_devices`, `jobs`, `job_events`, `artifacts`) via `db-query` (or a reload round-trip) for every mutating flow.
-- Current mock boundary: Auth (`/api/v1/auth/*`), Friends (`/api/v1/friends/*`), local worker NVML telemetry + GPU sharing kill-switch (`/api/v1/workers/*`), friend GPU availability (`/api/v1/gpus/available`), and Single-GPU Jobs + RustFS S3 transfers + WebSocket log streaming (`/api/v1/jobs/*`) all hit real FastAPI + PostgreSQL + RustFS + Docker + `worker/agent.py`. Only `Settings` remains a `Soon` navigation stub; multi-GPU DDP training arrives in Phase 5.
+- Current mock boundary: Auth (`/api/v1/auth/*`), Friends (`/api/v1/friends/*`), local worker NVML telemetry + GPU sharing kill-switch (`/api/v1/workers/*`), friend GPU availability (`/api/v1/gpus/available`), Single-GPU & Multi-Worker PyTorch DDP Jobs + RustFS S3 transfers + rank-tagged WebSocket log streaming (`/api/v1/jobs/*`), and `Settings` dynamic Control Plane URL configuration (`/health`) all hit real FastAPI + PostgreSQL + RustFS + Docker + `worker/agent.py`.
 
 ## Cleanup
 

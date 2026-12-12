@@ -8,6 +8,7 @@ export const JOB_STATUS_META: Record<
   }
 > = {
   pending: { label: 'Pending Approval', tone: 'is-amber' },
+  pending_approval: { label: 'Pending Quorum', tone: 'is-amber' },
   approved: { label: 'Approved', tone: 'is-sage' },
   running: { label: 'Running', tone: 'is-indigo' },
   completed: { label: 'Completed', tone: 'is-neutral' },

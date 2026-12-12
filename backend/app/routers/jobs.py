@@ -234,10 +234,15 @@ async def stream_job_ws(
             await websocket.close(code=4404, reason="Job not found")
             return
 
-        approval = await db.scalar(select(JobApproval).where(JobApproval.job_id == job_id))
-        is_participant = job.sender_user_id == user.user_id or (
-            approval is not None and approval.approver_user_id == user.user_id
+        approver_match = await db.scalar(
+            select(JobApproval.approval_id)
+            .where(
+                JobApproval.job_id == job_id,
+                JobApproval.approver_user_id == user.user_id,
+            )
+            .limit(1)
         )
+        is_participant = job.sender_user_id == user.user_id or approver_match is not None
         if not is_participant:
             await websocket.close(code=4403, reason="Forbidden")
             return
@@ -276,6 +281,14 @@ async def stream_job_ws(
                     if current_job.completed_at is not None
                     else None
                 )
+                rank_rows = (
+                    await db.execute(
+                        select(JobWorker.worker_id, JobWorker.worker_rank, JobWorker.finished_at)
+                        .where(JobWorker.job_id == job_id)
+                    )
+                ).all()
+                rank_by_worker_id = {wid: int(rank) for wid, rank, _fin in rank_rows}
+
                 rows = list(
                     (
                         await db.scalars(
@@ -295,14 +308,18 @@ async def stream_job_ws(
                             "event_id": str(ev.event_id),
                             "seq": ev.seq,
                             "worker_id": str(ev.worker_id) if ev.worker_id is not None else None,
+                            "worker_rank": (
+                                rank_by_worker_id.get(ev.worker_id)
+                                if ev.worker_id is not None
+                                else None
+                            ),
                             "event_type": ev.event_type,
                             "message": ev.message,
                             "created_at": ev.created_at.isoformat(),
                         }
                     )
-                if job_status == "stopped":
-                    jw = await db.scalar(select(JobWorker).where(JobWorker.job_id == job_id))
-                    job_worker_finished = jw is None or jw.finished_at is not None
+                if job_status in {"stopped", "failed"}:
+                    job_worker_finished = all(fin is not None for _wid, _rank, fin in rank_rows)
 
             for payload in event_payloads:
                 last_seq = int(payload["seq"])  # type: ignore[arg-type]
@@ -320,7 +337,7 @@ async def stream_job_ws(
                     }
                 )
 
-            if job_status == "stopped" and not job_worker_finished:
+            if job_status in {"stopped", "failed"} and not job_worker_finished:
                 stop_wait_ticks += 1
             else:
                 stop_wait_ticks = 0

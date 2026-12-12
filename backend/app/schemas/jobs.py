@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 
 JobStatus = Literal[
     "pending",
+    "pending_approval",
     "approved",
     "running",
     "completed",
@@ -14,16 +15,20 @@ JobStatus = Literal[
     "stopped",
 ]
 TrainingMode = Literal["single", "distributed"]
+DdpBackend = Literal["auto", "nccl", "gloo"]
 ApprovalDecision = Literal["pending", "approved", "rejected"]
 RespondDecision = Literal["approved", "rejected"]
 CompleteJobStatus = Literal["completed", "failed", "stopped"]
 
 
 class JobCreateRequest(BaseModel):
-    """Requester payload to create a single-GPU training job and obtain an upload URL."""
+    """Requester payload to create a single-GPU or multi-worker DDP training job."""
 
     job_name: str = Field(min_length=1, max_length=160)
-    target_worker_id: UUID
+    target_worker_id: UUID | None = None
+    target_worker_ids: list[UUID] | None = None
+    training_mode: TrainingMode = "single"
+    ddp_backend: DdpBackend = "auto"
     entry_file: str = Field(min_length=1, max_length=255)
     requirements_file: str | None = Field(default=None, max_length=255)
     configuration: dict[str, Any] = Field(default_factory=dict)
@@ -61,24 +66,34 @@ class ArtifactResponse(BaseModel):
 
 
 class JobApprovalResponse(BaseModel):
-    """Serialized approval state attached to a job."""
+    """Serialized approval state attached to a job worker target."""
 
     approval_id: str
     worker_id: str
+    worker_name: str | None = None
     approver_user_id: str
+    approver_name: str | None = None
+    approver_aether_id: str | None = None
     decision: ApprovalDecision
     decided_at: datetime | None = None
 
 
-class JobWorkerResponse(BaseModel):
-    """Serialized worker assignment state for a job."""
+class JobWorkerSummary(BaseModel):
+    """Serialized per-rank worker assignment state and rendezvous host metadata."""
 
     job_worker_id: str
     worker_id: str
+    worker_name: str | None = None
+    owner_user_id: str | None = None
+    owner_name: str | None = None
     worker_rank: int
     status: str
     started_at: datetime | None = None
     finished_at: datetime | None = None
+    advertised_host: str | None = None
+
+
+JobWorkerResponse = JobWorkerSummary
 
 
 class JobListItemResponse(BaseModel):
@@ -89,6 +104,9 @@ class JobListItemResponse(BaseModel):
     entry_file: str
     training_mode: TrainingMode
     world_size: int
+    ddp_backend: DdpBackend = "auto"
+    master_addr: str | None = None
+    master_port: int | None = None
     status: JobStatus
     sender_user_id: str
     sender_name: str
@@ -106,7 +124,7 @@ class JobListItemResponse(BaseModel):
 
 
 class JobDetailResponse(JobListItemResponse):
-    """Full job detail including configuration, timings, artifacts, and assignment."""
+    """Full job detail including configuration, DDP topology, timings, and artifacts."""
 
     requirements_file: str | None = None
     configuration: dict[str, Any] = Field(default_factory=dict)
@@ -114,8 +132,11 @@ class JobDetailResponse(JobListItemResponse):
     phase_timings: PhaseTimingsPayload | None = None
     cuda_oom_detected: bool = False
     error_message: str | None = None
+    worker_rank: int | None = None
     approval: JobApprovalResponse | None = None
-    worker_assignment: JobWorkerResponse | None = None
+    approvals: list[JobApprovalResponse] = Field(default_factory=list)
+    worker_assignment: JobWorkerSummary | None = None
+    workers: list[JobWorkerSummary] = Field(default_factory=list)
     artifacts: list[ArtifactResponse] = Field(default_factory=list)
 
 
@@ -135,9 +156,15 @@ class JobsListResponse(BaseModel):
 
 
 class WorkerJobClaimResponse(BaseModel):
-    """Claimed job descriptor plus presigned RustFS input download URL."""
+    """Claimed job descriptor, DDP rank context, and presigned input download URL."""
 
     job: JobDetailResponse | None = None
+    training_mode: TrainingMode | None = None
+    worker_rank: int | None = None
+    world_size: int | None = None
+    master_addr: str | None = None
+    master_port: int | None = None
+    ddp_backend: DdpBackend | None = None
     input_download_url: str | None = None
     input_sha256: str | None = None
     archive_filename: str | None = None
@@ -153,6 +180,7 @@ class JobEventInput(BaseModel):
 class JobEventsBatchRequest(BaseModel):
     """Batch of events pushed by a worker during execution."""
 
+    worker_id: UUID | None = None
     events: list[JobEventInput] = Field(min_length=1, max_length=500)
 
 
@@ -166,6 +194,7 @@ class JobEventsBatchResponse(BaseModel):
 class ArtifactPresignRequest(BaseModel):
     """Request to presign an output artifact upload path in RustFS."""
 
+    worker_id: UUID | None = None
     artifact_name: str = Field(min_length=1, max_length=255)
     content_type: str | None = Field(default=None, max_length=128)
 
@@ -190,6 +219,7 @@ class CompletedArtifactInput(BaseModel):
 class JobCompleteRequest(BaseModel):
     """Final execution summary reported by an assigned worker."""
 
+    worker_id: UUID | None = None
     status: CompleteJobStatus
     phase_timings: PhaseTimingsPayload
     cuda_oom_detected: bool = False
@@ -203,6 +233,7 @@ class JobEventItemResponse(BaseModel):
     event_id: str
     seq: int
     worker_id: str | None = None
+    worker_rank: int | None = None
     event_type: str
     message: str
     created_at: datetime

@@ -1,4 +1,4 @@
-"""Hardened Docker GPU execution runner for Aether single-GPU training jobs."""
+"""Hardened Docker GPU execution runner for Aether single-GPU and DDP training jobs."""
 
 from __future__ import annotations
 
@@ -34,10 +34,99 @@ _CHUNK_SIZE = 64 * 1024
 _DEFAULT_MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024
 _DEFAULT_MAX_ARCHIVE_FILES = 10_000
 _MAX_RETAINED_LOGS = 5_000
+_MAX_REQUIREMENT_ENTRIES = 50
+_MAX_REQUIREMENT_LINE_LEN = 200
+_MAX_REQUIREMENTS_FILE_BYTES = 64 * 1024
+_FORBIDDEN_REQ_SUBSTRINGS = (
+    "http://",
+    "https://",
+    "git+",
+    "hg+",
+    "svn+",
+    "bzr+",
+    "file:",
+    "://",
+    "@",
+    "/",
+    "./",
+    "../",
+    "~",
+    "\\",
+)
+_PEP508_NAME_RE = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
+_PEP508_EXTRAS_RE = rf"(?:\[\s*{_PEP508_NAME_RE}(?:\s*,\s*{_PEP508_NAME_RE})*\s*\])?"
+_PEP508_VER_RE = r"[A-Za-z0-9.*+_!-]+"
+_PEP508_SPEC_RE = rf"(?:\s*(?:===|==|~=|!=|<=|>=|<|>)\s*{_PEP508_VER_RE}(?:\s*,\s*(?:===|==|~=|!=|<=|>=|<|>)\s*{_PEP508_VER_RE})*)?"
+_VALID_REQUIREMENT_RE = re.compile(rf"^{_PEP508_NAME_RE}{_PEP508_EXTRAS_RE}{_PEP508_SPEC_RE}$")
 _OOM_PATTERN = re.compile(
     r"(?:cuda\s+out\s+of\s+memory|outofmemoryerror|cublas_status_alloc_failed)",
     re.IGNORECASE,
 )
+_WHEEL_ERROR_MARKERS = (
+    "only-binary",
+    "no matching distribution found",
+    "could not find a version that satisfies",
+)
+_DEPS_PREP_SCRIPT = """
+import json
+import subprocess
+import sys
+
+req_path = sys.argv[1]
+dry = subprocess.run(
+    [
+        sys.executable, "-m", "pip", "install",
+        "--dry-run", "--quiet", "--report", "/tmp/pip-report.json",
+        "--break-system-packages", "--no-cache-dir", "--disable-pip-version-check",
+        "--only-binary=:all:", "-r", req_path,
+    ],
+    capture_output=True,
+    text=True,
+)
+if dry.returncode != 0:
+    msg = (dry.stderr or dry.stdout or "pip dependency resolution failed").strip()
+    print(msg, file=sys.stderr, flush=True)
+    lower = msg.lower()
+    if (
+        "only-binary" in lower
+        or "no matching distribution" in lower
+        or "could not find a version" in lower
+    ):
+        print(
+            "AETHER_HINT: Package lacks a compatible binary wheel (.whl) under --only-binary=:all:.",
+            file=sys.stderr,
+            flush=True,
+        )
+    sys.exit(dry.returncode)
+
+with open("/tmp/pip-report.json", encoding="utf-8") as handle:
+    report = json.load(handle)
+
+pins = [
+    f"{item['metadata']['name']}=={item['metadata']['version']}"
+    for item in report.get("install", [])
+    if isinstance(item, dict) and isinstance(item.get("metadata"), dict)
+]
+if not pins:
+    print("[deps] All requirements already satisfied by base trainer image.", flush=True)
+    sys.exit(0)
+
+with open("/tmp/resolved-requirements.txt", "w", encoding="utf-8") as handle:
+    handle.write("\\n".join(pins) + "\\n")
+
+print(f"[deps] Installing {len(pins)} wheel(s): {', '.join(pins)}", flush=True)
+inst = subprocess.run(
+    [
+        sys.executable, "-m", "pip", "install",
+        "--no-cache-dir", "--disable-pip-version-check",
+        "--only-binary=:all:", "--no-deps",
+        "--target", "/workspace/deps",
+        "-r", "/tmp/resolved-requirements.txt",
+    ],
+    check=False,
+)
+sys.exit(inst.returncode)
+""".strip()
 
 
 class RunnerError(RuntimeError):
@@ -72,6 +161,10 @@ class SafetyViolationError(RunnerError):
         self.scan_result = scan_result
 
 
+class RequirementsValidationError(RunnerError, ValueError):
+    """Raised when requirements_file violates path containment or static PEP 508 rules."""
+
+
 @dataclass(frozen=True, slots=True)
 class RunnerConfig:
     """Host isolation and resource-limit defaults for trainer containers."""
@@ -86,6 +179,11 @@ class RunnerConfig:
     gpu_index: int = 0
     max_archive_bytes: int = _DEFAULT_MAX_ARCHIVE_BYTES
     max_archive_files: int = _DEFAULT_MAX_ARCHIVE_FILES
+    nano_cpus: int = 4_000_000_000
+    deps_mem_limit: str = "2g"
+    deps_pids_limit: int = 128
+    deps_nano_cpus: int = 2_000_000_000
+    deps_timeout_seconds: float = 120.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +203,15 @@ class JobRunConfig:
     gpu_index: int | None = None
     download_fn: Callable[[Path], None] | None = None
     upload_fn: Callable[[list[OutputArtifact], Path], None] | None = None
+    worker_id: str | None = None
+    requirements_file: str | None = None
+    training_mode: Literal["single", "distributed"] = "single"
+    worker_rank: int = 0
+    world_size: int = 1
+    master_addr: str | None = None
+    master_port: int | None = None
+    ddp_backend: Literal["auto", "nccl", "gloo"] = "auto"
+    ddp_interface: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -339,13 +446,129 @@ def _validate_entry_file(input_dir: Path, entry_file: str) -> str:
     return rel.as_posix()
 
 
-def cleanup_orphan_containers(docker_client: docker.DockerClient | None = None) -> int:
+def resolve_safe_project_file(
+    project_root: Path,
+    relative_path: str,
+    *,
+    label: str = "requirements_file",
+) -> tuple[str, Path]:
+    """Resolve a project-relative file path strictly inside project_root without symlinks."""
+    try:
+        rel = _validate_relative_member_path(relative_path)
+    except UnsafeArchiveError as exc:
+        raise RequirementsValidationError(f"Unsafe {label} path '{relative_path}': {exc}") from exc
+    if rel == PurePosixPath("."):
+        raise RequirementsValidationError(f"{label} cannot be empty.")
+
+    resolved_root = project_root.resolve()
+    current = project_root
+    for part in rel.parts:
+        current = current / part
+        if current.is_symlink():
+            raise RequirementsValidationError(
+                f"Symlink segment is forbidden in {label} path: '{relative_path}'."
+            )
+
+    resolved_target = current.resolve()
+    if resolved_target == resolved_root or not resolved_target.is_relative_to(resolved_root):
+        raise RequirementsValidationError(
+            f"{label} escapes extracted project root: '{relative_path}'."
+        )
+    if not resolved_target.is_file():
+        raise RequirementsValidationError(
+            f"{label} not found inside extracted project root: '{relative_path}'."
+        )
+    return rel.as_posix(), resolved_target
+
+
+def validate_requirements_file(
+    path: Path,
+    *,
+    project_root: Path | None = None,
+) -> list[str]:
+    """Validate requirements.txt strictly to safe PEP 508 PyPI names/extras/version specs."""
+    if path.is_symlink():
+        raise RequirementsValidationError(f"Requirements file cannot be a symlink: {path}")
+
+    if project_root is not None:
+        resolved_root = project_root.resolve()
+        resolved_path = path.resolve()
+        if resolved_path == resolved_root or not resolved_path.is_relative_to(resolved_root):
+            raise RequirementsValidationError(
+                f"Requirements file escapes project root: {path}"
+            )
+        rel_parts = resolved_path.relative_to(resolved_root).parts
+        cur = project_root
+        for part in rel_parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise RequirementsValidationError(
+                    f"Requirements path contains forbidden symlink: {cur}"
+                )
+
+    if not path.is_file():
+        raise RequirementsValidationError(f"Requirements file not found: {path}")
+    if path.stat().st_size > _MAX_REQUIREMENTS_FILE_BYTES:
+        raise RequirementsValidationError(
+            f"Requirements file exceeds maximum size ({_MAX_REQUIREMENTS_FILE_BYTES} bytes)."
+        )
+
+    text = path.read_text(encoding="utf-8")
+    entries: list[str] = []
+
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        if not raw_line.strip() or raw_line.lstrip().startswith("#"):
+            continue
+        if len(raw_line) > _MAX_REQUIREMENT_LINE_LEN:
+            raise RequirementsValidationError(
+                f"{path.name}:{line_no}: requirement line exceeds {_MAX_REQUIREMENT_LINE_LEN} characters."
+            )
+
+        entry = raw_line.split("#", 1)[0].strip()
+        if not entry:
+            continue
+
+        tokens = entry.split()
+        if any(token.startswith("-") for token in tokens):
+            raise RequirementsValidationError(
+                f"{path.name}:{line_no}: pip option/flag is forbidden: '{entry}'."
+            )
+
+        lowered = entry.lower()
+        for forbidden in _FORBIDDEN_REQ_SUBSTRINGS:
+            if forbidden in lowered:
+                raise RequirementsValidationError(
+                    f"{path.name}:{line_no}: URL, VCS, or local path reference '{forbidden}' is forbidden: '{entry}'."
+                )
+
+        if not _VALID_REQUIREMENT_RE.fullmatch(entry):
+            raise RequirementsValidationError(
+                f"{path.name}:{line_no}: only standard PEP 508 package names, extras, and version specifiers are allowed: '{entry}'."
+            )
+
+        entries.append(entry)
+        if len(entries) > _MAX_REQUIREMENT_ENTRIES:
+            raise RequirementsValidationError(
+                f"{path.name}: exceeds maximum of {_MAX_REQUIREMENT_ENTRIES} package entries."
+            )
+
+    return entries
+
+
+def cleanup_orphan_containers(
+    docker_client: docker.DockerClient | None = None,
+    *,
+    worker_id: str | None = None,
+) -> int:
     """Best-effort sweep of lingering aether.managed=true containers on worker startup."""
+    labels = ["aether.managed=true"]
+    if worker_id:
+        labels.append(f"aether.worker_id={worker_id}")
     try:
         client = docker_client or docker.from_env()
         rows = client.api.containers(
             all=True,
-            filters={"label": "aether.managed=true"},
+            filters={"label": labels},
         )
     except (DockerException, RequestException, OSError) as exc:
         logger.warning("Unable to sweep orphan Aether containers: %s", exc)
@@ -497,7 +720,7 @@ class ContainerJobRunner:
             pass
 
         cfg = config or RunnerConfig()
-        cleanup_targets = [target_dir / "output", target_dir]
+        cleanup_targets = [target_dir / "output", target_dir / "deps", target_dir]
         client = docker_client
         if client is None:
             try:
@@ -534,9 +757,188 @@ class ContainerJobRunner:
             self.remove_tree_safe(extra, self.config, self._client)
         self.remove_tree_safe(temp_root, self.config, self._client)
 
-    def _build_container_name(self, job_id: str) -> str:
+    def _build_container_name(self, job_id: str, stage: str | None = None) -> str:
         safe_id = re.sub(r"[^a-zA-Z0-9_.-]+", "-", job_id).strip("-") or "job"
-        return f"aether-job-{safe_id[:36]}-{uuid4().hex[:8]}"
+        suffix = f"-{stage}" if stage else ""
+        return f"aether-job-{safe_id[:28]}{suffix}-{uuid4().hex[:8]}"
+
+    def _build_distributed_env(self, job: JobRunConfig) -> dict[str, str]:
+        if job.world_size < 2:
+            raise RunnerError(f"Distributed training requires world_size >= 2, got {job.world_size}.")
+        if job.worker_rank < 0 or job.worker_rank >= job.world_size:
+            raise RunnerError(
+                f"Distributed worker_rank {job.worker_rank} out of bounds for world_size={job.world_size}."
+            )
+        master_addr = (job.master_addr or "").strip()
+        if not master_addr:
+            raise RunnerError("Distributed training requires a non-empty master_addr.")
+        if job.master_port is None or job.master_port < 1 or job.master_port > 65535:
+            raise RunnerError(f"Distributed training requires a valid master_port, got {job.master_port!r}.")
+
+        raw_backend = (job.ddp_backend or "auto").strip().lower()
+        if raw_backend == "auto":
+            resolved_backend = "nccl"
+        elif raw_backend in {"nccl", "gloo"}:
+            resolved_backend = raw_backend
+        else:
+            raise RunnerError(f"Unsupported DDP backend: {job.ddp_backend!r}")
+
+        env: dict[str, str] = {
+            "MASTER_ADDR": master_addr,
+            "MASTER_PORT": str(job.master_port),
+            "WORLD_SIZE": str(job.world_size),
+            "RANK": str(job.worker_rank),
+            "LOCAL_RANK": "0",
+            "AETHER_DDP_BACKEND": resolved_backend,
+            "NCCL_IB_DISABLE": "1",
+            "NCCL_P2P_DISABLE": "0",
+        }
+        iface = (job.ddp_interface or "").strip() or None
+        is_loopback = master_addr in {"127.0.0.1", "localhost"}
+        if iface is not None:
+            env["NCCL_SOCKET_IFNAME"] = iface
+            env["GLOO_SOCKET_IFNAME"] = iface
+        else:
+            if not is_loopback:
+                env["NCCL_SOCKET_IFNAME"] = "^docker0,lo"
+            else:
+                env["GLOO_SOCKET_IFNAME"] = "lo"
+        return env
+
+    def _run_container_lifecycle(
+        self,
+        *,
+        create_kwargs: dict[str, Any],
+        container_name: str,
+        timeout_seconds: float,
+        stage_label: str,
+        on_log: Callable[[str], None] | None,
+    ) -> tuple[Literal["completed", "failed", "cancelled", "timed_out"], int | None, list[str], bool, str | None, float]:
+        logs: list[str] = []
+        oom_flag = [False]
+        container: Container | None = None
+
+        try:
+            try:
+                container = self._client.containers.create(**create_kwargs)
+            except (DockerException, RequestException, OSError) as exc:
+                raise RunnerError(f"Failed to create Docker {stage_label} container: {exc}") from exc
+
+            with self._lock:
+                if self._cancel_requested:
+                    self._force_kill_and_remove(container)
+                    container = None
+                    return "cancelled", None, [], False, f"Job cancelled before {stage_label} container start.", 0.0
+                self._active_container = container
+                self._active_container_id = container.id
+
+            try:
+                container.start()
+            except NotFound:
+                if self._cancel_requested or self._cancel_event.is_set():
+                    container = None
+                    return "cancelled", None, [], False, f"Job cancelled before {stage_label} container start.", 0.0
+                raise RunnerError(f"Container vanished before start: {container_name}")
+            except (DockerException, RequestException, OSError) as exc:
+                raise RunnerError(f"Failed to start Docker {stage_label} container: {exc}") from exc
+
+            run_start = time.monotonic()
+            log_thread = threading.Thread(
+                target=self._stream_container_logs,
+                args=(container, logs, oom_flag, on_log),
+                daemon=True,
+            )
+            log_thread.start()
+
+            wait_result: dict[str, object] = {}
+            wait_done = threading.Event()
+
+            def _wait_container() -> None:
+                try:
+                    assert container is not None
+                    wait_result["res"] = container.wait()
+                except (APIError, DockerException, RequestException) as exc:
+                    wait_result["err"] = exc
+                finally:
+                    wait_done.set()
+
+            wait_thread = threading.Thread(target=_wait_container, daemon=True)
+            wait_thread.start()
+
+            deadline = run_start + timeout_seconds
+            timed_out = False
+            cancelled = False
+
+            while not wait_done.wait(timeout=0.1):
+                if self._cancel_event.is_set() or self._cancel_requested:
+                    cancelled = True
+                    break
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    try:
+                        self._force_kill_and_remove(container)
+                    except RunnerError:
+                        pass
+                    break
+
+            wait_thread.join(timeout=5.0)
+            self._close_active_log_stream()
+            log_thread.join(timeout=5.0)
+            elapsed = round(time.monotonic() - run_start, 4)
+
+            with self._logs_lock:
+                logs_snapshot = list(logs)
+                oom_detected = oom_flag[0]
+
+            if cancelled or self._cancel_requested or self._cancel_event.is_set():
+                return "cancelled", None, logs_snapshot, oom_detected, "Job terminated by kill-switch.", elapsed
+            if timed_out:
+                return (
+                    "timed_out",
+                    None,
+                    logs_snapshot,
+                    oom_detected,
+                    f"{stage_label.capitalize()} exceeded execution timeout ({timeout_seconds:.1f}s).",
+                    elapsed,
+                )
+            if wait_result.get("err") is not None:
+                return (
+                    "failed",
+                    None,
+                    logs_snapshot,
+                    oom_detected,
+                    f"Docker daemon error while waiting for container: {wait_result['err']}",
+                    elapsed,
+                )
+
+            res_payload = wait_result.get("res")
+            exit_code = int(res_payload.get("StatusCode", -1)) if isinstance(res_payload, dict) else -1
+            if exit_code == 0:
+                return "completed", exit_code, logs_snapshot, oom_detected, None, elapsed
+
+            if oom_detected:
+                err_msg = "CUDA out of memory inside trainer container."
+            elif stage_label == "deps":
+                joined_logs = "\n".join(logs_snapshot[-12:])
+                if any(marker in joined_logs.lower() for marker in _WHEEL_ERROR_MARKERS):
+                    err_msg = (
+                        f"Dependency installation failed (exit code {exit_code}): "
+                        "requested package lacks a binary wheel compatible with --only-binary=:all:."
+                    )
+                else:
+                    err_msg = f"Dependency installation failed with exit code {exit_code}."
+            else:
+                err_msg = f"Container exited with status code {exit_code}."
+            return "failed", exit_code, logs_snapshot, oom_detected, err_msg, elapsed
+        finally:
+            if container is not None:
+                try:
+                    self._force_kill_and_remove(container)
+                except (RunnerError, DockerException, RequestException, OSError):
+                    pass
+            with self._lock:
+                self._active_container = None
+                self._active_container_id = None
 
     def _stream_container_logs(
         self,
@@ -588,8 +990,9 @@ class ContainerJobRunner:
         job: JobRunConfig,
         *,
         on_log: Callable[[str], None] | None = None,
+        on_setup_log: Callable[[str], None] | None = None,
     ) -> JobRunResult:
-        """Stage input workspace, verify VRAM/safety, execute container, and hash outputs."""
+        """Stage input workspace and dependencies, verify VRAM/safety, execute container, and hash outputs."""
         with self._lock:
             self._cancel_requested = False
             self._cancel_event.clear()
@@ -600,6 +1003,7 @@ class ContainerJobRunner:
         os.chmod(temp_root, 0o700)
         input_dir = temp_root / "input"
         input_dir.mkdir(mode=0o755)
+        deps_dir: Path | None = None
 
         caller_owns_output = job.output_dir is not None
         output_dir = job.output_dir.resolve() if job.output_dir is not None else (temp_root / "output")
@@ -609,14 +1013,12 @@ class ContainerJobRunner:
         with self._lock:
             self._active_temp_root = temp_root
 
-        container_name = self._build_container_name(job.job_id)
-        logs: list[str] = []
-        oom_flag = [False]
+        container_name = self._build_container_name(job.job_id, stage="train")
         t_download = 0.0
         t_setup = 0.0
         t_train = 0.0
         t_upload = 0.0
-        container: Container | None = None
+        setup_logs: list[str] = []
 
         try:
             dl_start = time.monotonic()
@@ -647,7 +1049,100 @@ class ContainerJobRunner:
                 if not scan_result.passed:
                     raise SafetyViolationError(scan_result)
 
-            env = {
+            # Validate requirements_file strictly before creating any prep or training container.
+            req_rel: str | None = None
+            req_entries: list[str] = []
+            if job.requirements_file and job.requirements_file.strip():
+                req_rel, req_abs = resolve_safe_project_file(
+                    input_dir,
+                    job.requirements_file.strip(),
+                    label="requirements_file",
+                )
+                req_entries = validate_requirements_file(req_abs, project_root=input_dir)
+
+            if job.training_mode == "distributed":
+                ddp_env = self._build_distributed_env(job)
+                network_mode = "host"
+            elif job.training_mode == "single":
+                ddp_env = {}
+                network_mode = "none"
+            else:
+                raise RunnerError(f"Unsupported training_mode: {job.training_mode!r}")
+
+            base_labels: dict[str, str] = {
+                "aether.managed": "true",
+                "aether.job_id": job.job_id,
+            }
+            if job.worker_id:
+                base_labels["aether.worker_id"] = job.worker_id
+
+            # Stage 1: Ephemeral CPU-only prep container for safe wheel staging into deps_dir.
+            if req_rel is not None:
+                deps_dir = temp_root / "deps"
+                deps_dir.mkdir(mode=0o777, exist_ok=True)
+                os.chmod(deps_dir, 0o777)
+
+                if req_entries:
+                    deps_container_name = self._build_container_name(job.job_id, stage="deps")
+                    deps_labels = {**base_labels, "aether.stage": "deps"}
+                    deps_env = {
+                        "PYTHONUNBUFFERED": "1",
+                        "HOME": "/tmp",
+                        "XDG_CACHE_HOME": "/tmp/.cache",
+                        "PIP_NO_CACHE_DIR": "1",
+                        "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+                    }
+                    deps_create_kwargs: dict[str, Any] = {
+                        "image": self.config.image,
+                        "name": deps_container_name,
+                        "command": ["python", "-c", _DEPS_PREP_SCRIPT, f"/workspace/project/{req_rel}"],
+                        "working_dir": "/workspace/project",
+                        "user": self.config.user,
+                        "environment": deps_env,
+                        "cap_drop": ["ALL"],
+                        "security_opt": ["no-new-privileges:true"],
+                        "read_only": True,
+                        "tmpfs": {"/tmp": f"rw,nosuid,nodev,size={self.config.tmpfs_size}"},
+                        "volumes": {
+                            str(input_dir): {"bind": "/workspace/project", "mode": "ro"},
+                            str(deps_dir): {"bind": "/workspace/deps", "mode": "rw"},
+                        },
+                        "device_requests": None,
+                        "mem_limit": self.config.deps_mem_limit,
+                        "nano_cpus": self.config.deps_nano_cpus,
+                        "pids_limit": self.config.deps_pids_limit,
+                        "labels": deps_labels,
+                    }
+                    setup_sink = on_setup_log or on_log
+                    (
+                        deps_status,
+                        deps_exit,
+                        setup_logs,
+                        _deps_oom,
+                        deps_err,
+                        _deps_elapsed,
+                    ) = self._run_container_lifecycle(
+                        create_kwargs=deps_create_kwargs,
+                        container_name=deps_container_name,
+                        timeout_seconds=self.config.deps_timeout_seconds,
+                        stage_label="deps",
+                        on_log=setup_sink,
+                    )
+                    if deps_status != "completed":
+                        t_setup = round(time.monotonic() - setup_start, 4)
+                        return JobRunResult(
+                            job_id=job.job_id,
+                            status=deps_status,
+                            exit_code=deps_exit,
+                            container_name=deps_container_name,
+                            logs=setup_logs,
+                            cuda_oom_detected=False,
+                            artifacts=[],
+                            timings=PhaseTimings(t_download, t_setup, 0.0, 0.0),
+                            error_message=deps_err,
+                        )
+
+            env: dict[str, str] = {
                 "PYTHONUNBUFFERED": "1",
                 "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
                 "HOME": "/tmp",
@@ -655,7 +1150,20 @@ class ContainerJobRunner:
                 "TORCH_HOME": "/tmp/.cache/torch",
                 "TRITON_CACHE_DIR": "/tmp/.cache/triton",
             }
+            env.update(ddp_env)
             env.update(job.extra_env)
+            if deps_dir is not None:
+                existing_pp = env.get("PYTHONPATH", "").strip()
+                env["PYTHONPATH"] = (
+                    f"/workspace/deps:{existing_pp}" if existing_pp else "/workspace/deps"
+                )
+
+            volumes: dict[str, dict[str, str]] = {
+                str(input_dir): {"bind": "/workspace/input", "mode": "ro"},
+                str(output_dir): {"bind": "/workspace/output", "mode": "rw"},
+            }
+            if deps_dir is not None:
+                volumes[str(deps_dir)] = {"bind": "/workspace/deps", "mode": "ro"}
 
             timeout_seconds = (
                 self.config.default_timeout_seconds
@@ -663,147 +1171,43 @@ class ContainerJobRunner:
                 else max(0.5, float(job.timeout_seconds))
             )
 
-            try:
-                container = self._client.containers.create(
-                    image=self.config.image,
-                    name=container_name,
-                    command=["python", entry_rel, *job.command_args],
-                    working_dir="/workspace/input",
-                    user=self.config.user,
-                    environment=env,
-                    network_mode="none",
-                    cap_drop=["ALL"],
-                    security_opt=["no-new-privileges:true"],
-                    read_only=True,
-                    tmpfs={"/tmp": f"rw,nosuid,nodev,size={self.config.tmpfs_size}"},
-                    volumes={
-                        str(input_dir): {"bind": "/workspace/input", "mode": "ro"},
-                        str(output_dir): {"bind": "/workspace/output", "mode": "rw"},
-                    },
-                    device_requests=[DeviceRequest(device_ids=[str(gpu_index)], capabilities=[["gpu"]])],
-                    mem_limit=self.config.mem_limit,
-                    pids_limit=self.config.pids_limit,
-                    shm_size=self.config.shm_size,
-                    labels={"aether.managed": "true", "aether.job_id": job.job_id},
-                )
-            except (DockerException, RequestException, OSError) as exc:
-                raise RunnerError(f"Failed to create Docker trainer container: {exc}") from exc
-
-            with self._lock:
-                if self._cancel_requested:
-                    self._force_kill_and_remove(container)
-                    container = None
-                    t_setup = round(time.monotonic() - setup_start, 4)
-                    return JobRunResult(
-                        job_id=job.job_id,
-                        status="cancelled",
-                        exit_code=None,
-                        container_name=container_name,
-                        logs=[],
-                        cuda_oom_detected=False,
-                        artifacts=[],
-                        timings=PhaseTimings(t_download, t_setup, 0.0, 0.0),
-                        error_message="Job cancelled before container start.",
-                    )
-                self._active_container = container
-                self._active_container_id = container.id
-
-            try:
-                container.start()
-            except NotFound:
-                if self._cancel_requested or self._cancel_event.is_set():
-                    container = None
-                    t_setup = round(time.monotonic() - setup_start, 4)
-                    return JobRunResult(
-                        job_id=job.job_id,
-                        status="cancelled",
-                        exit_code=None,
-                        container_name=container_name,
-                        logs=[],
-                        cuda_oom_detected=False,
-                        artifacts=[],
-                        timings=PhaseTimings(t_download, t_setup, 0.0, 0.0),
-                        error_message="Job cancelled before container start.",
-                    )
-                raise RunnerError(f"Container vanished before start: {container_name}")
-            except (DockerException, RequestException, OSError) as exc:
-                raise RunnerError(f"Failed to start Docker trainer container: {exc}") from exc
-
+            train_create_kwargs: dict[str, Any] = {
+                "image": self.config.image,
+                "name": container_name,
+                "command": ["python", entry_rel, *job.command_args],
+                "working_dir": "/workspace/input",
+                "user": self.config.user,
+                "environment": env,
+                "network_mode": network_mode,
+                "cap_drop": ["ALL"],
+                "security_opt": ["no-new-privileges:true"],
+                "read_only": True,
+                "tmpfs": {"/tmp": f"rw,nosuid,nodev,size={self.config.tmpfs_size}"},
+                "volumes": volumes,
+                "device_requests": [DeviceRequest(device_ids=[str(gpu_index)], capabilities=[["gpu"]])],
+                "mem_limit": self.config.mem_limit,
+                "nano_cpus": self.config.nano_cpus,
+                "pids_limit": self.config.pids_limit,
+                "shm_size": self.config.shm_size,
+                "labels": {**base_labels, "aether.stage": "train"},
+            }
             t_setup = round(time.monotonic() - setup_start, 4)
 
-            train_start = time.monotonic()
-            log_thread = threading.Thread(
-                target=self._stream_container_logs,
-                args=(container, logs, oom_flag, on_log),
-                daemon=True,
+            status, exit_code, train_logs, oom_detected, err_msg, t_train = (
+                self._run_container_lifecycle(
+                    create_kwargs=train_create_kwargs,
+                    container_name=container_name,
+                    timeout_seconds=timeout_seconds,
+                    stage_label="train",
+                    on_log=on_log,
+                )
             )
-            log_thread.start()
-
-            wait_result: dict[str, object] = {}
-            wait_done = threading.Event()
-
-            def _wait_container() -> None:
-                try:
-                    assert container is not None
-                    wait_result["res"] = container.wait()
-                except (APIError, DockerException, RequestException) as exc:
-                    wait_result["err"] = exc
-                finally:
-                    wait_done.set()
-
-            wait_thread = threading.Thread(target=_wait_container, daemon=True)
-            wait_thread.start()
-
-            deadline = train_start + timeout_seconds
-            timed_out = False
-            cancelled = False
-
-            while not wait_done.wait(timeout=0.1):
-                if self._cancel_event.is_set() or self._cancel_requested:
-                    cancelled = True
-                    break
-                if time.monotonic() >= deadline:
-                    timed_out = True
-                    try:
-                        self._force_kill_and_remove(container)
-                    except RunnerError:
-                        pass
-                    break
-
-            wait_thread.join(timeout=5.0)
-            self._close_active_log_stream()
-            log_thread.join(timeout=5.0)
-            t_train = round(time.monotonic() - train_start, 4)
-
-            with self._logs_lock:
-                logs_snapshot = list(logs)
-                oom_detected = oom_flag[0]
-
-            if cancelled or self._cancel_requested or self._cancel_event.is_set():
-                status: Literal["completed", "failed", "cancelled", "timed_out"] = "cancelled"
-                exit_code = None
-                err_msg: str | None = "Job terminated by kill-switch."
-            elif timed_out:
-                status = "timed_out"
-                exit_code = None
-                err_msg = f"Job exceeded execution timeout ({timeout_seconds:.1f}s)."
-            elif wait_result.get("err") is not None:
-                status = "failed"
-                exit_code = None
-                err_msg = f"Docker daemon error while waiting for container: {wait_result['err']}"
+            if status == "cancelled" and not train_logs and setup_logs:
+                combined_logs = setup_logs
+            elif on_setup_log is None and setup_logs:
+                combined_logs = [*setup_logs, *train_logs][:_MAX_RETAINED_LOGS]
             else:
-                res_payload = wait_result.get("res")
-                exit_code = int(res_payload.get("StatusCode", -1)) if isinstance(res_payload, dict) else -1
-                if exit_code == 0:
-                    status = "completed"
-                    err_msg = None
-                else:
-                    status = "failed"
-                    err_msg = (
-                        "CUDA out of memory inside trainer container."
-                        if oom_detected
-                        else f"Container exited with status code {exit_code}."
-                    )
+                combined_logs = train_logs
 
             upload_start = time.monotonic()
             artifacts = compute_output_artifacts(output_dir) if status == "completed" else []
@@ -811,35 +1215,26 @@ class ContainerJobRunner:
                 job.upload_fn(artifacts, output_dir)
             t_upload = round(time.monotonic() - upload_start, 4)
 
-            if container is not None:
-                self._force_kill_and_remove(container)
-                container = None
-
             return JobRunResult(
                 job_id=job.job_id,
                 status=status,
                 exit_code=exit_code,
                 container_name=container_name,
-                logs=logs_snapshot,
+                logs=combined_logs,
                 cuda_oom_detected=oom_detected,
                 artifacts=artifacts,
                 timings=PhaseTimings(t_download, t_setup, t_train, t_upload),
                 error_message=err_msg,
             )
         finally:
-            if container is not None:
-                try:
-                    self._force_kill_and_remove(container)
-                except (RunnerError, DockerException, RequestException, OSError):
-                    pass
             with self._lock:
-                self._active_container = None
-                self._active_container_id = None
                 self._active_temp_root = None
             should_remove_owned_output = caller_owns_output and (
                 self._cancel_requested or self._cancel_event.is_set()
             )
-            self._cleanup_temp_root(
-                temp_root,
-                extra_dirs=[output_dir] if should_remove_owned_output else (),
-            )
+            extra_cleanup: list[Path] = []
+            if deps_dir is not None:
+                extra_cleanup.append(deps_dir)
+            if should_remove_owned_output:
+                extra_cleanup.append(output_dir)
+            self._cleanup_temp_root(temp_root, extra_dirs=extra_cleanup)

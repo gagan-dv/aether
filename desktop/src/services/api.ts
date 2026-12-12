@@ -21,6 +21,7 @@ import type {
   JobStreamHandlers,
   JobSummary,
   LocalGpuTelemetry,
+  LocalWorkerSummary,
   LoginPayload,
   PeerAvailability,
   PeerGpu,
@@ -32,7 +33,24 @@ import type {
   User,
   WorkerStatus,
 } from '../types/aether';
+import {
+  DEFAULT_API_BASE_URL,
+  getApiBaseUrl,
+  resetApiBaseUrl,
+  setApiBaseUrl,
+  testServerHealth,
+  type ServerHealthResult,
+} from './config';
 import { createJobLogStream } from './jobStream';
+
+export {
+  DEFAULT_API_BASE_URL,
+  getApiBaseUrl,
+  resetApiBaseUrl,
+  setApiBaseUrl,
+  testServerHealth,
+};
+export type { ServerHealthResult };
 
 type FormField = NonNullable<ApiFieldValidation['field']>;
 
@@ -44,6 +62,9 @@ const VALID_FORM_FIELDS = new Set<string>([
   'aether_id',
   'job_name',
   'target_worker_id',
+  'target_worker_ids',
+  'training_mode',
+  'ddp_backend',
   'entry_file',
   'requirements_file',
   'archive_filename',
@@ -89,9 +110,6 @@ interface BackendErrorPayload {
 }
 
 const TOKEN_STORAGE_KEY = 'aether.desktop.token.v1';
-const API_BASE_URL = (
-  import.meta.env.VITE_API_BASE_URL ?? 'http://127.0.0.1:8000'
-).replace(/\/+$/, '');
 
 let inMemoryToken: string | null = null;
 let unauthorizedHandler: (() => void) | null = null;
@@ -200,7 +218,7 @@ async function requestJson<T>(
 
   let response: Response;
   try {
-    response = await fetch(`${API_BASE_URL}${path}`, {
+    response = await fetch(`${getApiBaseUrl()}${path}`, {
       ...options,
       headers,
     });
@@ -277,6 +295,8 @@ interface BackendWorker {
   last_seen: string | null;
   cuda_version: string | null;
   listen_port: number | null;
+  advertised_host: string | null;
+  ddp_interface: string | null;
   gpus: BackendGpuDevice[];
 }
 
@@ -329,6 +349,8 @@ function toLocalGpuTelemetry(worker: BackendWorker | null): LocalGpuTelemetry {
       gpu_name: 'No Local GPU Worker Registered',
       architecture: 'Start local worker agent for live NVML telemetry',
       worker_name: 'unregistered',
+      hostname: null,
+      advertised_host: null,
       cuda_version: 'NVML offline',
       available_vram_mb: 0,
       total_vram_mb: 0,
@@ -348,6 +370,8 @@ function toLocalGpuTelemetry(worker: BackendWorker | null): LocalGpuTelemetry {
       ? `${formatTotalVramGb(primaryGpu.total_vram_mb)} · ${worker.hostname}`
       : worker.hostname,
     worker_name: worker.worker_name,
+    hostname: worker.hostname,
+    advertised_host: worker.advertised_host ?? null,
     cuda_version: worker.cuda_version ?? 'CUDA --',
     available_vram_mb: primaryGpu?.available_vram_mb ?? 0,
     total_vram_mb: primaryGpu?.total_vram_mb ?? 0,
@@ -359,6 +383,22 @@ function toLocalGpuTelemetry(worker: BackendWorker | null): LocalGpuTelemetry {
       worker.sharing_enabled,
       primaryGpu?.status,
     ),
+    listen_port: worker.listen_port,
+  };
+}
+
+function toLocalWorkerSummary(worker: BackendWorker | null): LocalWorkerSummary | null {
+  if (!worker) {
+    return null;
+  }
+  return {
+    worker_id: worker.worker_id,
+    worker_name: worker.worker_name,
+    hostname: worker.hostname,
+    status: worker.status,
+    sharing_enabled: worker.sharing_enabled,
+    advertised_host: worker.advertised_host ?? null,
+    ddp_interface: worker.ddp_interface ?? null,
     listen_port: worker.listen_port,
   };
 }
@@ -403,7 +443,9 @@ function mergeRecentJobs(snapshot: JobsListSnapshot): JobSummary[] {
 
 export function countPendingApprovals(snapshot: JobsListSnapshot): number {
   return snapshot.received_jobs.filter(
-    (job) => job.status === 'pending' && job.approval_decision === 'pending',
+    (job) =>
+      (job.status === 'pending' || job.status === 'pending_approval') &&
+      job.approval_decision === 'pending',
   ).length;
 }
 
@@ -564,15 +606,20 @@ export const api = {
     if (!token) {
       return;
     }
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 2500);
     try {
       await requestJson<{ detail: string }>('/api/v1/auth/logout', {
         method: 'POST',
+        signal: controller.signal,
         headers: {
           Authorization: `Bearer ${token}`,
         },
       });
     } catch {
       // Token is already cleared locally even if server revocation fails or token expired.
+    } finally {
+      window.clearTimeout(timeoutId);
     }
   },
 
@@ -649,6 +696,21 @@ export const api = {
    */
   async unfriend(friendshipId: string): Promise<void> {
     await requestDeleteFriendship(friendshipId);
+  },
+
+  /**
+   * Fetches the authenticated operator's active or most recent local worker via GET /api/v1/workers/me.
+   */
+  async getMyLocalWorker(): Promise<LocalWorkerSummary | null> {
+    const myWorkers = await authorizedRequestJson<BackendMyWorkersResponse>(
+      '/api/v1/workers/me',
+      { method: 'GET' },
+    );
+    const activeWorker =
+      myWorkers.workers.find((worker) => worker.status === 'online') ??
+      myWorkers.workers[0] ??
+      null;
+    return toLocalWorkerSummary(activeWorker);
   },
 
   /**
@@ -904,7 +966,7 @@ export const api = {
   ): () => void {
     return createJobLogStream(
       {
-        apiBaseUrl: API_BASE_URL,
+        getApiBaseUrl,
         readToken: readStoredToken,
         notifyUnauthorized,
         isTerminalStatus: isTerminalJobStatus,

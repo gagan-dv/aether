@@ -2,7 +2,7 @@ export type AppScreen = 'login' | 'register' | 'home';
 
 export type SidebarNavId = 'home' | 'peers' | 'jobs' | 'settings';
 
-export type ActiveNavId = 'home' | 'peers' | 'jobs';
+export type ActiveNavId = 'home' | 'peers' | 'jobs' | 'settings';
 
 export interface User {
   id: string;
@@ -119,11 +119,24 @@ export interface FriendsSnapshot {
 
 export type WorkerStatus = 'online_ready' | 'sharing_paused' | 'busy' | 'offline';
 
+export interface LocalWorkerSummary {
+  worker_id: string;
+  worker_name: string;
+  hostname: string;
+  status: 'online' | 'offline';
+  sharing_enabled: boolean;
+  advertised_host: string | null;
+  ddp_interface: string | null;
+  listen_port: number | null;
+}
+
 export interface LocalGpuTelemetry {
   worker_id: string | null;
   gpu_name: string;
   architecture: string;
   worker_name: string;
+  hostname: string | null;
+  advertised_host: string | null;
   cuda_version: string;
   available_vram_mb: number;
   total_vram_mb: number;
@@ -152,8 +165,11 @@ export interface PeerGpu {
 
 export type TrainingMode = 'single' | 'distributed';
 
+export type DdpBackend = 'auto' | 'nccl' | 'gloo';
+
 export type JobStatus =
   | 'pending'
+  | 'pending_approval'
   | 'approved'
   | 'running'
   | 'completed'
@@ -186,19 +202,28 @@ export interface JobArtifact {
 export interface JobApproval {
   approval_id: string;
   worker_id: string;
+  worker_name: string | null;
   approver_user_id: string;
+  approver_name: string | null;
+  approver_aether_id: string | null;
   decision: ApprovalDecision;
   decided_at: string | null;
 }
 
-export interface JobWorkerAssignment {
+export interface JobWorkerSummary {
   job_worker_id: string;
   worker_id: string;
+  worker_name: string | null;
+  owner_user_id: string | null;
+  owner_name: string | null;
   worker_rank: number;
   status: string;
   started_at: string | null;
   finished_at: string | null;
+  advertised_host: string | null;
 }
+
+export type JobWorkerAssignment = JobWorkerSummary;
 
 export interface JobSummary {
   job_id: string;
@@ -206,6 +231,9 @@ export interface JobSummary {
   entry_file: string;
   training_mode: TrainingMode;
   world_size: number;
+  ddp_backend: DdpBackend;
+  master_addr: string | null;
+  master_port: number | null;
   status: JobStatus;
   sender_user_id: string;
   sender_name: string;
@@ -229,8 +257,11 @@ export interface JobDetail extends JobSummary {
   phase_timings: PhaseTimings | null;
   cuda_oom_detected: boolean;
   error_message: string | null;
+  worker_rank: number | null;
   approval: JobApproval | null;
-  worker_assignment: JobWorkerAssignment | null;
+  approvals: JobApproval[];
+  worker_assignment: JobWorkerSummary | null;
+  workers: JobWorkerSummary[];
   artifacts: JobArtifact[];
 }
 
@@ -241,7 +272,10 @@ export interface JobsListSnapshot {
 
 export interface CreateJobPayload {
   job_name: string;
-  target_worker_id: string;
+  target_worker_id?: string | null;
+  target_worker_ids?: string[] | null;
+  training_mode?: TrainingMode;
+  ddp_backend?: DdpBackend;
   entry_file: string;
   requirements_file?: string | null;
   configuration: Record<string, unknown>;
@@ -260,6 +294,7 @@ export interface JobEvent {
   event_id: string;
   seq: number;
   worker_id: string | null;
+  worker_rank: number | null;
   event_type: string;
   message: string;
   created_at: string;
@@ -274,9 +309,9 @@ export interface JobEventsFeed {
 }
 
 export type JobStreamConnectionState =
-  | 'connecting'
-  | 'live'
+  | 'connected'
   | 'reconnecting'
+  | 'stale'
   | 'closed';
 
 export interface JobStreamStatusUpdate {
@@ -308,6 +343,9 @@ export interface ApiFieldValidation {
     | 'aether_id'
     | 'job_name'
     | 'target_worker_id'
+    | 'target_worker_ids'
+    | 'training_mode'
+    | 'ddp_backend'
     | 'entry_file'
     | 'requirements_file'
     | 'archive_filename';

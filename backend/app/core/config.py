@@ -1,4 +1,6 @@
 from functools import lru_cache
+import json
+import re
 from typing import Annotated
 
 from pydantic import field_validator
@@ -30,6 +32,7 @@ class Settings(BaseSettings):
     approved_offline_grace_seconds: int = 120
     max_archive_size_bytes: int = 512 * 1024 * 1024
     s3_endpoint_url: str = "http://127.0.0.1:9000"
+    s3_public_endpoint_url: str | None = None
     s3_access_key: str = "aether_rustfs_access"
     s3_secret_key: str = "aether_rustfs_secret"
     s3_bucket_name: str = "aether-artifacts"
@@ -39,23 +42,44 @@ class Settings(BaseSettings):
         "http://127.0.0.1:5173",
         "http://localhost:5174",
         "http://127.0.0.1:5174",
+        "file://",
         "null",
     ]
+    cors_origin_regex: str | None = r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
+
+    @property
+    def effective_s3_public_endpoint_url(self) -> str:
+        """Return normalized public S3 endpoint URL, falling back to internal s3_endpoint_url."""
+        public = (self.s3_public_endpoint_url or "").strip().rstrip("/")
+        if public:
+            return public
+        return self.s3_endpoint_url.strip().rstrip("/")
 
     @field_validator("cors_origins", mode="before")
     @classmethod
     def parse_cors_origins(cls, value: object) -> list[str]:
         if isinstance(value, str):
             raw = value.strip()
+            if not raw:
+                return []
             if raw.startswith("["):
-                import json
-
                 parsed = json.loads(raw)
                 return [str(item).strip() for item in parsed if str(item).strip()]
             return [item.strip() for item in raw.split(",") if item.strip()]
         if isinstance(value, list):
             return [str(item).strip() for item in value if str(item).strip()]
         return []
+
+    @field_validator("cors_origin_regex", mode="before")
+    @classmethod
+    def validate_cors_origin_regex(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        if not cleaned:
+            return None
+        re.compile(cleaned)
+        return cleaned
 
 
 @lru_cache(maxsize=1)

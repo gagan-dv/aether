@@ -58,6 +58,8 @@ class Worker(Base):
     )
     cuda_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
     listen_port: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    advertised_host: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    ddp_interface: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     __table_args__ = (
         UniqueConstraint(

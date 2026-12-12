@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Integer, String, UniqueConstraint
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, String, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -47,6 +47,12 @@ class JobWorker(Base):
 
     __table_args__ = (
         UniqueConstraint("job_id", "worker_id", name="job_worker_pair"),
+        UniqueConstraint(
+            "job_id",
+            "worker_rank",
+            name="uq_job_workers_job_worker_rank_pair",
+        ),
+        Index("ix_job_workers_worker_status", "worker_id", "status"),
         CheckConstraint(
             "status IN ('pending', 'assigned', 'running', 'cancelling', 'completed', 'failed', 'rejected', 'stopped')",
             name="job_worker_status_valid",

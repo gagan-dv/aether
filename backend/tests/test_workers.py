@@ -330,3 +330,112 @@ async def test_available_gpus_enforces_friends_sharing_liveness_and_self_exclusi
     await client.delete(f"/api/v1/friends/{fid_ab}", headers=alice_h)
     avail_unfriended = (await client.get("/api/v1/gpus/available", headers=alice_h)).json()
     assert avail_unfriended["gpus"] == []
+
+
+@pytest.mark.asyncio
+async def test_worker_advertised_host_and_ddp_interface_validation_and_defaults(
+    client: httpx.AsyncClient,
+) -> None:
+    alice = await register_user(client, "Alice Chen", "alice@aether.dev")
+    alice_h = auth_headers(alice["token"])
+
+    # Omitting advertised_host/ddp_interface defaults to advertised_host='127.0.0.1' and ddp_interface=None.
+    default_reg = await client.post(
+        "/api/v1/workers/register",
+        json=_sample_register_payload("default-node", "default.local"),
+        headers=alice_h,
+    )
+    assert default_reg.status_code == 200, default_reg.text
+    default_body = default_reg.json()
+    assert default_body["advertised_host"] == "127.0.0.1"
+    assert default_body["ddp_interface"] is None
+
+    # Registering with Tailscale IP and DDP interface strips whitespace and persists across responses.
+    net_payload = _sample_register_payload("tailscale-node", "gpu-box.local")
+    net_payload["advertised_host"] = "  100.64.0.10  "
+    net_payload["ddp_interface"] = "  tailscale0  "
+    reg_net = await client.post(
+        "/api/v1/workers/register",
+        json=net_payload,
+        headers=alice_h,
+    )
+    assert reg_net.status_code == 200, reg_net.text
+    reg_body = reg_net.json()
+    wid = reg_body["worker_id"]
+    assert reg_body["advertised_host"] == "100.64.0.10"
+    assert reg_body["ddp_interface"] == "tailscale0"
+
+    me_body = (await client.get("/api/v1/workers/me", headers=alice_h)).json()
+    by_id = {w["worker_id"]: w for w in me_body["workers"]}
+    assert by_id[wid]["advertised_host"] == "100.64.0.10"
+    assert by_id[wid]["ddp_interface"] == "tailscale0"
+
+    # Heartbeat omitting networking fields preserves existing values.
+    hb_keep = await client.post(
+        f"/api/v1/workers/{wid}/heartbeat",
+        json={"gpu_devices": []},
+        headers=alice_h,
+    )
+    assert hb_keep.status_code == 200
+    assert hb_keep.json()["advertised_host"] == "100.64.0.10"
+    assert hb_keep.json()["ddp_interface"] == "tailscale0"
+
+    # Heartbeat can update advertised_host (including RFC-1123 / IPv6) and clear/update ddp_interface.
+    hb_update = await client.post(
+        f"/api/v1/workers/{wid}/heartbeat",
+        json={
+            "gpu_devices": [],
+            "advertised_host": "node-1.tailnet.ts.net",
+            "ddp_interface": "wlan0",
+        },
+        headers=alice_h,
+    )
+    assert hb_update.status_code == 200
+    assert hb_update.json()["advertised_host"] == "node-1.tailnet.ts.net"
+    assert hb_update.json()["ddp_interface"] == "wlan0"
+
+    hb_ipv6 = await client.post(
+        f"/api/v1/workers/{wid}/heartbeat",
+        json={
+            "gpu_devices": [],
+            "advertised_host": "fd7a:115c:a1e0::1",
+            "ddp_interface": "",
+        },
+        headers=alice_h,
+    )
+    assert hb_ipv6.status_code == 200
+    assert hb_ipv6.json()["advertised_host"] == "fd7a:115c:a1e0::1"
+    assert hb_ipv6.json()["ddp_interface"] is None
+
+    # Malformed advertised_host and ddp_interface return HTTP 422 on both register and heartbeat.
+    for bad_host in (
+        "http://10.0.0.5/bad",
+        "10.0.0.5/path",
+        "10.0.0.5:8000",
+        "bad host",
+        "999.999.999.999",
+        "   ",
+    ):
+        bad_reg = dict(net_payload, advertised_host=bad_host)
+        assert (
+            await client.post("/api/v1/workers/register", json=bad_reg, headers=alice_h)
+        ).status_code == 422
+        assert (
+            await client.post(
+                f"/api/v1/workers/{wid}/heartbeat",
+                json={"gpu_devices": [], "advertised_host": bad_host},
+                headers=alice_h,
+            )
+        ).status_code == 422
+
+    bad_iface_reg = dict(net_payload, ddp_interface="eth0/bad")
+    assert (
+        await client.post("/api/v1/workers/register", json=bad_iface_reg, headers=alice_h)
+    ).status_code == 422
+    assert (
+        await client.post(
+            f"/api/v1/workers/{wid}/heartbeat",
+            json={"gpu_devices": [], "ddp_interface": "x" * 65},
+            headers=alice_h,
+        )
+    ).status_code == 422

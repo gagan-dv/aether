@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 from types import FrameType
+from typing import Literal
 import zipfile
 import zlib
 
@@ -27,6 +28,7 @@ from runner import (
     ContainerJobRunner,
     InsufficientVramError,
     JobRunConfig,
+    RequirementsValidationError,
     RunnerConfig,
     RunnerError,
     UnsafeArchiveError,
@@ -59,6 +61,8 @@ class WorkerSettings(BaseSettings):
     worker_name: str | None = None
     hostname: str | None = None
     listen_port: int = 8765
+    advertise_host: str = "127.0.0.1"
+    ddp_interface: str | None = None
     heartbeat_interval_seconds: float = 5.0
 
 
@@ -79,6 +83,8 @@ class WorkerConfig:
     event_flush_interval_seconds: float = 0.6
     shutdown_grace_seconds: float = 45.0
     runner_config: RunnerConfig = field(default_factory=RunnerConfig)
+    advertised_host: str = "127.0.0.1"
+    ddp_interface: str | None = None
 
 
 def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
@@ -95,6 +101,16 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
     parser.add_argument("--worker-name", default=default_worker_name, help="Registered worker name")
     parser.add_argument("--hostname", default=default_host, help="Machine hostname")
     parser.add_argument("--listen-port", type=int, default=defaults.listen_port, help="Local agent listen port")
+    parser.add_argument(
+        "--advertise-host",
+        default=defaults.advertise_host,
+        help="IP or hostname sent as advertised_host for PyTorch DDP MASTER_ADDR",
+    )
+    parser.add_argument(
+        "--ddp-interface",
+        default=defaults.ddp_interface,
+        help="Optional network interface (e.g. tailscale0, wlan0, eth0) for DDP sockets",
+    )
     parser.add_argument(
         "--interval",
         type=float,
@@ -113,6 +129,9 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
     )
     args = parser.parse_args(argv)
 
+    advertised_host = (args.advertise_host or "").strip() or "127.0.0.1"
+    ddp_interface = (args.ddp_interface or "").strip() or None if args.ddp_interface else None
+
     return WorkerConfig(
         api_url=args.api_url.rstrip("/"),
         access_token=args.token,
@@ -124,6 +143,8 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
         heartbeat_interval_seconds=max(0.25, float(args.interval)),
         once=bool(args.once),
         enable_job_execution=not bool(args.no_jobs),
+        advertised_host=advertised_host,
+        ddp_interface=ddp_interface,
     )
 
 
@@ -213,6 +234,15 @@ def _http_with_retry(
     raise last_exc
 
 
+@dataclass(frozen=True, slots=True)
+class _HeartbeatResult:
+    """Authoritative worker state and distributed cancellation signals from heartbeat."""
+
+    sharing_enabled: bool
+    cancelling_job_ids: frozenset[str] = frozenset()
+    cancelling_job_worker_ids: frozenset[str] = frozenset()
+
+
 def _register_worker(
     client: httpx.Client,
     config: WorkerConfig,
@@ -226,6 +256,8 @@ def _register_worker(
                 "hostname": config.hostname,
                 "cuda_version": probe.cuda_version,
                 "listen_port": config.listen_port,
+                "advertised_host": config.advertised_host,
+                "ddp_interface": config.ddp_interface,
                 "gpu_devices": [gpu.to_register_payload() for gpu in probe.gpus],
             },
         )
@@ -243,8 +275,10 @@ def _send_heartbeat(
     *,
     worker_status: str = "online",
     force_gpu_busy: bool = False,
+    advertised_host: str | None = None,
+    ddp_interface: str | None = None,
     token_mgr: _TokenManager | None = None,
-) -> bool:
+) -> _HeartbeatResult:
     device_payloads: list[dict[str, object]] = []
     for idx, gpu in enumerate(probe.gpus):
         gpu_id = gpu_ids[idx] if idx < len(gpu_ids) else None
@@ -255,6 +289,14 @@ def _send_heartbeat(
             payload["status"] = "busy"
         device_payloads.append(payload)
 
+    hb_payload: dict[str, object] = {
+        "gpu_devices": device_payloads,
+        "status": worker_status,
+        "ddp_interface": ddp_interface,
+    }
+    if advertised_host is not None:
+        hb_payload["advertised_host"] = advertised_host
+
     def _on_unauth() -> None:
         if token_mgr is not None and token_mgr.can_refresh():
             token_mgr.refresh(client)
@@ -262,13 +304,19 @@ def _send_heartbeat(
     response = _http_with_retry(
         lambda: client.post(
             f"/api/v1/workers/{worker_id}/heartbeat",
-            json={"gpu_devices": device_payloads, "status": worker_status},
+            json=hb_payload,
         ),
         max_attempts=2,
         on_unauthorized=_on_unauth if token_mgr and token_mgr.can_refresh() else None,
     )
     data = response.json()
-    return bool(data["sharing_enabled"])
+    return _HeartbeatResult(
+        sharing_enabled=bool(data["sharing_enabled"]),
+        cancelling_job_ids=frozenset(str(item) for item in data.get("cancelling_job_ids", [])),
+        cancelling_job_worker_ids=frozenset(
+            str(item) for item in data.get("cancelling_job_worker_ids", [])
+        ),
+    )
 
 
 class _ActiveJobController:
@@ -279,15 +327,21 @@ class _ActiveJobController:
         self.busy_event = threading.Event()
         self.remote_stop_event = threading.Event()
         self._active_job_id: str | None = None
+        self._active_job_worker_id: str | None = None
         self._runner: ContainerJobRunner | None = None
         self._thread: threading.Thread | None = None
 
-    def begin_job(self, job_id: str) -> None:
+    def begin_job(self, job_id: str, *, job_worker_id: str | None = None) -> None:
         with self._lock:
             self._active_job_id = job_id
+            self._active_job_worker_id = job_worker_id
             self._runner = None
             self.remote_stop_event.clear()
             self.busy_event.set()
+
+    def active_identifiers(self) -> tuple[str | None, str | None]:
+        with self._lock:
+            return self._active_job_id, self._active_job_worker_id
 
     def set_runner(self, runner: ContainerJobRunner | None, *, job_id: str | None = None) -> None:
         with self._lock:
@@ -299,6 +353,7 @@ class _ActiveJobController:
         with self._lock:
             if self._active_job_id == job_id:
                 self._active_job_id = None
+                self._active_job_worker_id = None
                 self._runner = None
                 self.remote_stop_event.clear()
                 self.busy_event.clear()
@@ -396,6 +451,7 @@ def _safe_complete_job(
     api_client: httpx.Client,
     job_id: str,
     *,
+    worker_id: str | None = None,
     status: str,
     t_download: float,
     t_setup: float,
@@ -406,7 +462,7 @@ def _safe_complete_job(
     artifacts: list[dict[str, object]] | None = None,
     token_mgr: _TokenManager | None = None,
 ) -> None:
-    payload = {
+    payload: dict[str, object] = {
         "status": status,
         "phase_timings": {
             "t_download": round(max(0.0, t_download), 4),
@@ -418,6 +474,8 @@ def _safe_complete_job(
         "error_message": _truncate_error(error_message),
         "artifacts": artifacts or [],
     }
+    if worker_id is not None:
+        payload["worker_id"] = worker_id
     try:
         _http_with_retry(
             lambda: api_client.post(f"/api/v1/jobs/{job_id}/complete", json=payload),
@@ -440,6 +498,7 @@ def _safe_complete_job(
 def _execute_claimed_job(
     config: WorkerConfig,
     token_mgr: _TokenManager,
+    worker_id: str,
     claim_data: dict[str, object],
     controller: _ActiveJobController,
     shutdown_event: threading.Event,
@@ -448,9 +507,39 @@ def _execute_claimed_job(
     assert isinstance(job, dict)
     job_id = str(job["job_id"])
     entry_file = str(job["entry_file"])
+    raw_req_file = job.get("requirements_file")
+    requirements_file = (
+        raw_req_file.strip() if isinstance(raw_req_file, str) and raw_req_file.strip() else None
+    )
     archive_filename = Path(str(claim_data.get("archive_filename") or "input.zip")).name or "input.zip"
     input_download_url = str(claim_data["input_download_url"])
     input_sha256 = str(claim_data["input_sha256"])
+
+    raw_training_mode = str(claim_data.get("training_mode") or job.get("training_mode") or "single")
+    training_mode: Literal["single", "distributed"] = (
+        "distributed" if raw_training_mode == "distributed" else "single"
+    )
+    assignment = job.get("worker_assignment") if isinstance(job.get("worker_assignment"), dict) else {}
+    raw_rank = claim_data.get("worker_rank")
+    if raw_rank is None:
+        raw_rank = job.get("worker_rank")
+    if raw_rank is None:
+        raw_rank = assignment.get("worker_rank", 0)
+    worker_rank = int(raw_rank)
+
+    raw_world_size = claim_data.get("world_size")
+    if raw_world_size is None:
+        raw_world_size = job.get("world_size", 1)
+    world_size = int(raw_world_size)
+
+    raw_master_addr = claim_data.get("master_addr") or job.get("master_addr")
+    master_addr = str(raw_master_addr).strip() if raw_master_addr else None
+    raw_master_port = claim_data.get("master_port") or job.get("master_port")
+    master_port = int(raw_master_port) if isinstance(raw_master_port, (int, float)) else None
+    raw_ddp_backend = str(claim_data.get("ddp_backend") or job.get("ddp_backend") or "auto")
+    ddp_backend: Literal["auto", "nccl", "gloo"] = (
+        raw_ddp_backend if raw_ddp_backend in {"auto", "nccl", "gloo"} else "auto"  # type: ignore[assignment]
+    )
 
     job_config = job.get("configuration")
     min_vram_mb = (
@@ -506,13 +595,13 @@ def _execute_claimed_job(
             try:
                 resp = api_client.post(
                     f"/api/v1/jobs/{job_id}/events",
-                    json={"events": batch},
+                    json={"worker_id": worker_id, "events": batch},
                 )
                 if resp.status_code == 401 and token_mgr.can_refresh():
                     token_mgr.refresh(api_client)
                     resp = api_client.post(
                         f"/api/v1/jobs/{job_id}/events",
-                        json={"events": batch},
+                        json={"worker_id": worker_id, "events": batch},
                     )
                 if resp.status_code == 409:
                     terminal_on_server.set()
@@ -528,7 +617,7 @@ def _execute_claimed_job(
                 controller.request_remote_stop(expected_job_id=job_id)
         else:
             feed = api_client.get(f"/api/v1/jobs/{job_id}/events", params={"limit": 1})
-            if feed.status_code == 200 and feed.json().get("job_status") == "stopped":
+            if feed.status_code == 200 and feed.json().get("job_status") in {"stopped", "failed"}:
                 controller.request_remote_stop(expected_job_id=job_id)
 
     def drain_events_best_effort(api_client: httpx.Client, max_batches: int = 10) -> None:
@@ -588,6 +677,7 @@ def _execute_claimed_job(
         _safe_complete_job(
             api_client,
             job_id,
+            worker_id=worker_id,
             status=status,
             t_download=t_download,
             t_setup=t_setup,
@@ -694,9 +784,29 @@ def _execute_claimed_job(
                         min_vram_mb=min_vram_mb,
                         timeout_seconds=timeout_seconds,
                         run_safety_scan=False,
+                        worker_id=worker_id,
+                        requirements_file=requirements_file,
+                        training_mode=training_mode,
+                        worker_rank=worker_rank,
+                        world_size=world_size,
+                        master_addr=master_addr,
+                        master_port=master_port,
+                        ddp_backend=ddp_backend,
+                        ddp_interface=config.ddp_interface,
                     ),
                     on_log=lambda line: enqueue_event("log", line),
+                    on_setup_log=lambda line: enqueue_event("setup", line),
                 )
+            except RequirementsValidationError as exc:
+                controller.set_runner(None, job_id=job_id)
+                enqueue_event("preflight_failed", str(exc))
+                _finalize_and_complete(
+                    api_client,
+                    flusher,
+                    status="stopped" if controller.remote_stop_event.is_set() else "failed",
+                    error_message=str(exc),
+                )
+                return
             except (RunnerError, InsufficientVramError, GpuProbeError, DockerException, OSError) as exc:
                 controller.set_runner(None, job_id=job_id)
                 enqueue_event("runner_error", str(exc))
@@ -714,70 +824,78 @@ def _execute_claimed_job(
             t_train = run_result.timings.t_train
             cuda_oom_detected = run_result.cuda_oom_detected
 
-            # 4. Upload output artifacts if completed and not remotely stopped
+            # 4. Upload output artifacts (Rank 0 only in distributed mode) if completed and not stopped
+            is_rank0_uploader = (training_mode != "distributed") or (worker_rank == 0)
             if controller.remote_stop_event.is_set() or run_result.status == "cancelled":
                 final_status = "stopped"
                 final_error = "Job cancelled by kill-switch."
             elif run_result.status == "completed":
-                upload_start = time.monotonic()
-                try:
-                    for artifact in run_result.artifacts:
-                        if controller.remote_stop_event.is_set() or shutdown_event.is_set():
-                            break
-                        presign_resp = _http_with_retry(
-                            lambda a_name=artifact.relative_path: api_client.post(
-                                f"/api/v1/jobs/{job_id}/artifacts/presign",
-                                json={
-                                    "artifact_name": a_name,
-                                    "content_type": "application/octet-stream",
-                                },
-                            ),
-                            on_unauthorized=(
-                                (lambda: token_mgr.refresh(api_client))
-                                if token_mgr.can_refresh()
-                                else None
-                            ),
-                        )
-                        presign_data = presign_resp.json()
-                        storage_key = str(presign_data["storage_key"])
-                        upload_url = str(presign_data["upload_url"])
-
-                        local_file = output_dir / artifact.relative_path
-                        file_size = local_file.stat().st_size
-                        _http_with_retry(
-                            lambda url=upload_url, path=local_file, sz=file_size: s3_client.put(
-                                url,
-                                content=_iter_file_chunks(path),
-                                headers={
-                                    "Content-Type": "application/octet-stream",
-                                    "Content-Length": str(sz),
-                                },
-                            ),
-                            max_attempts=3,
-                        )
-
-                        uploaded_artifacts.append(
-                            {
-                                "artifact_name": artifact.relative_path,
-                                "artifact_type": "output_artifact",
-                                "storage_key": storage_key,
-                                "file_hash": artifact.sha256,
-                                "size_bytes": artifact.size_bytes,
-                            }
-                        )
-                except Exception as exc:
-                    t_upload = time.monotonic() - upload_start
-                    enqueue_event("upload_failed", f"Output artifact upload failed: {exc}")
-                    final_status = "failed"
-                    final_error = str(exc)
+                if not is_rank0_uploader:
+                    t_upload = 0.0
+                    uploaded_artifacts = []
+                    final_status = "completed"
+                    final_error = None
                 else:
-                    t_upload = time.monotonic() - upload_start
-                    if controller.remote_stop_event.is_set() or shutdown_event.is_set():
-                        final_status = "stopped"
-                        final_error = "Job cancelled during output upload."
+                    upload_start = time.monotonic()
+                    try:
+                        for artifact in run_result.artifacts:
+                            if controller.remote_stop_event.is_set() or shutdown_event.is_set():
+                                break
+                            presign_resp = _http_with_retry(
+                                lambda a_name=artifact.relative_path: api_client.post(
+                                    f"/api/v1/jobs/{job_id}/artifacts/presign",
+                                    json={
+                                        "worker_id": worker_id,
+                                        "artifact_name": a_name,
+                                        "content_type": "application/octet-stream",
+                                    },
+                                ),
+                                on_unauthorized=(
+                                    (lambda: token_mgr.refresh(api_client))
+                                    if token_mgr.can_refresh()
+                                    else None
+                                ),
+                            )
+                            presign_data = presign_resp.json()
+                            storage_key = str(presign_data["storage_key"])
+                            upload_url = str(presign_data["upload_url"])
+
+                            local_file = output_dir / artifact.relative_path
+                            file_size = local_file.stat().st_size
+                            _http_with_retry(
+                                lambda url=upload_url, path=local_file, sz=file_size: s3_client.put(
+                                    url,
+                                    content=_iter_file_chunks(path),
+                                    headers={
+                                        "Content-Type": "application/octet-stream",
+                                        "Content-Length": str(sz),
+                                    },
+                                ),
+                                max_attempts=3,
+                            )
+
+                            uploaded_artifacts.append(
+                                {
+                                    "artifact_name": artifact.relative_path,
+                                    "artifact_type": "output_artifact",
+                                    "storage_key": storage_key,
+                                    "file_hash": artifact.sha256,
+                                    "size_bytes": artifact.size_bytes,
+                                }
+                            )
+                    except Exception as exc:
+                        t_upload = time.monotonic() - upload_start
+                        enqueue_event("upload_failed", f"Output artifact upload failed: {exc}")
+                        final_status = "failed"
+                        final_error = str(exc)
                     else:
-                        final_status = "completed"
-                        final_error = None
+                        t_upload = time.monotonic() - upload_start
+                        if controller.remote_stop_event.is_set() or shutdown_event.is_set():
+                            final_status = "stopped"
+                            final_error = "Job cancelled during output upload."
+                        else:
+                            final_status = "completed"
+                            final_error = None
             else:
                 final_status = "failed"
                 final_error = run_result.error_message
@@ -825,10 +943,6 @@ def run_agent(
         signal.signal(signal.SIGINT, _handle_signal)
         signal.signal(signal.SIGTERM, _handle_signal)
 
-    removed_orphans = cleanup_orphan_containers()
-    if removed_orphans:
-        logger.info("Cleaned %d orphaned trainer container(s) on startup.", removed_orphans)
-
     try:
         initial_probe = probe_gpus()
     except GpuProbeError as exc:
@@ -856,24 +970,32 @@ def run_agent(
             logger.error("Worker registration failed: %s", exc)
             return 1
 
+        removed_orphans = cleanup_orphan_containers(worker_id=worker_id)
+        if removed_orphans:
+            logger.info("Cleaned %d orphaned trainer container(s) for worker %s.", removed_orphans, worker_id)
+
         logger.info(
-            "Registered worker=%s (%s) with %d GPU(s); sharing_enabled=%s",
+            "Registered worker=%s (%s) advertised_host=%s ddp_interface=%s with %d GPU(s); sharing_enabled=%s",
             config.worker_name,
             worker_id,
+            config.advertised_host,
+            config.ddp_interface,
             len(initial_probe.gpus),
             sharing_enabled,
         )
 
         if config.once:
             try:
-                sharing_enabled = _send_heartbeat(
+                hb_once = _send_heartbeat(
                     client,
                     worker_id,
                     initial_probe,
                     gpu_ids,
+                    advertised_host=config.advertised_host,
+                    ddp_interface=config.ddp_interface,
                     token_mgr=token_mgr,
                 )
-                logger.info("Sent single heartbeat; sharing_enabled=%s", sharing_enabled)
+                logger.info("Sent single heartbeat; sharing_enabled=%s", hb_once.sharing_enabled)
                 return 0
             except httpx.HTTPError as exc:
                 logger.error("Single heartbeat failed: %s", exc)
@@ -886,25 +1008,42 @@ def run_agent(
                 logger.warning("NVML probe skipped during heartbeat; reusing last snapshot: %s", exc)
 
             try:
-                next_sharing = _send_heartbeat(
+                hb_result = _send_heartbeat(
                     client,
                     worker_id,
                     last_probe,
                     gpu_ids,
                     force_gpu_busy=controller.busy_event.is_set(),
+                    advertised_host=config.advertised_host,
+                    ddp_interface=config.ddp_interface,
                     token_mgr=token_mgr,
                 )
-                if next_sharing != sharing_enabled:
-                    sharing_enabled = next_sharing
+                if hb_result.sharing_enabled != sharing_enabled:
+                    sharing_enabled = hb_result.sharing_enabled
                     logger.info("Sharing state synced from control plane: sharing_enabled=%s", sharing_enabled)
             except httpx.HTTPError as exc:
                 logger.warning("Heartbeat failed: %s", exc)
                 continue
 
+            active_job_id, active_job_worker_id = controller.active_identifiers()
+            is_cancelling = (
+                (active_job_id is not None and active_job_id in hb_result.cancelling_job_ids)
+                or (
+                    active_job_worker_id is not None
+                    and active_job_worker_id in hb_result.cancelling_job_worker_ids
+                )
+            )
             if not sharing_enabled:
                 if controller.busy_event.is_set():
                     logger.info("Sharing disabled while executing job; firing local kill-switch.")
                     controller.request_remote_stop_async()
+                continue
+            if is_cancelling and controller.busy_event.is_set():
+                logger.info(
+                    "Control plane marked active job %s as cancelling; firing local kill-switch.",
+                    active_job_id,
+                )
+                controller.request_remote_stop_async(expected_job_id=active_job_id)
                 continue
 
             if config.enable_job_execution and not controller.busy_event.is_set():
@@ -922,7 +1061,16 @@ def run_agent(
                 claimed_job = claim_data.get("job")
                 if isinstance(claimed_job, dict) and claimed_job.get("job_id"):
                     job_id = str(claimed_job["job_id"])
-                    controller.begin_job(job_id)
+                    assignment = (
+                        claimed_job.get("worker_assignment")
+                        if isinstance(claimed_job.get("worker_assignment"), dict)
+                        else {}
+                    )
+                    raw_jwid = assignment.get("job_worker_id")
+                    controller.begin_job(
+                        job_id,
+                        job_worker_id=str(raw_jwid) if raw_jwid else None,
+                    )
                     try:
                         _send_heartbeat(
                             client,
@@ -930,6 +1078,8 @@ def run_agent(
                             last_probe,
                             gpu_ids,
                             force_gpu_busy=True,
+                            advertised_host=config.advertised_host,
+                            ddp_interface=config.ddp_interface,
                             token_mgr=token_mgr,
                         )
                     except httpx.HTTPError:
@@ -937,7 +1087,7 @@ def run_agent(
 
                     job_thread = threading.Thread(
                         target=_execute_claimed_job,
-                        args=(config, token_mgr, claim_data, controller, stop_event),
+                        args=(config, token_mgr, worker_id, claim_data, controller, stop_event),
                         daemon=True,
                     )
                     controller.set_thread(job_thread)
@@ -954,6 +1104,8 @@ def run_agent(
                 last_probe,
                 gpu_ids,
                 worker_status="offline",
+                advertised_host=config.advertised_host,
+                ddp_interface=config.ddp_interface,
                 token_mgr=token_mgr,
             )
             logger.info("Marked worker %s offline cleanly.", worker_id)

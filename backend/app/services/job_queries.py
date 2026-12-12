@@ -1,35 +1,32 @@
-"""Validation helpers, job context hydration, and read/event-feed query functions."""
+"""Validation helpers and participant read/event-feed query functions for jobs."""
 
 from __future__ import annotations
 
 from pathlib import PurePosixPath
 import re
-from typing import Any
 from uuid import UUID
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import AppServiceError
-from app.models.artifact import Artifact
 from app.models.friendship import Friendship
-from app.models.gpu_device import GpuDevice
 from app.models.job import Job
 from app.models.job_approval import JobApproval
 from app.models.job_event import JobEvent
 from app.models.job_worker import JobWorker
 from app.models.user import User
-from app.models.worker import Worker
 from app.schemas.jobs import (
-    ArtifactResponse,
-    JobApprovalResponse,
     JobDetailResponse,
     JobEventItemResponse,
     JobEventsFeedResponse,
-    JobListItemResponse,
     JobsListResponse,
-    JobWorkerResponse,
-    PhaseTimingsPayload,
+)
+from app.services.job_hydration import (
+    get_job_ddp_context,
+    hydrate_jobs_map,
+    load_job_detail,
+    to_job_list_item,
 )
 from app.services.storage_service import StorageService
 
@@ -38,6 +35,21 @@ TERMINAL_JOB_STATUSES: frozenset[str] = frozenset(
 )
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _ARCHIVE_SUFFIXES = (".zip", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".tar")
+
+__all__ = [
+    "TERMINAL_JOB_STATUSES",
+    "JobServiceError",
+    "find_accepted_friendship",
+    "get_job_ddp_context",
+    "get_job_detail",
+    "get_job_for_participant",
+    "list_job_events_feed",
+    "list_jobs_for_user",
+    "load_job_detail",
+    "validate_archive_filename",
+    "validate_relative_path",
+    "validate_sha256",
+]
 
 
 class JobServiceError(AppServiceError):
@@ -145,230 +157,6 @@ def validate_sha256(raw: str, field: str = "archive_sha256") -> str:
     return cleaned
 
 
-async def _hydrate_jobs_map(
-    db: AsyncSession,
-    jobs: list[Job],
-) -> dict[UUID, dict[str, Any]]:
-    if not jobs:
-        return {}
-
-    job_ids = [j.job_id for j in jobs]
-    approvals = list(
-        (await db.scalars(select(JobApproval).where(JobApproval.job_id.in_(job_ids)))).all()
-    )
-    assignments = list(
-        (
-            await db.scalars(
-                select(JobWorker)
-                .where(JobWorker.job_id.in_(job_ids))
-                .order_by(JobWorker.worker_rank.asc())
-            )
-        ).all()
-    )
-
-    approval_by_job = {a.job_id: a for a in approvals}
-    assignment_by_job: dict[UUID, JobWorker] = {}
-    for assignment in assignments:
-        assignment_by_job.setdefault(assignment.job_id, assignment)
-
-    worker_ids = {
-        *(a.worker_id for a in approvals),
-        *(w.worker_id for w in assignments),
-    }
-    workers = (
-        list((await db.scalars(select(Worker).where(Worker.worker_id.in_(worker_ids)))).all())
-        if worker_ids
-        else []
-    )
-    worker_by_id = {w.worker_id: w for w in workers}
-
-    gpus = (
-        list(
-            (
-                await db.scalars(
-                    select(GpuDevice)
-                    .where(GpuDevice.worker_id.in_(worker_ids))
-                    .order_by(GpuDevice.gpu_id.asc())
-                )
-            ).all()
-        )
-        if worker_ids
-        else []
-    )
-    gpu_name_by_worker: dict[UUID, str] = {}
-    for gpu in gpus:
-        gpu_name_by_worker.setdefault(gpu.worker_id, gpu.gpu_name)
-
-    user_ids = {
-        *(j.sender_user_id for j in jobs),
-        *(a.approver_user_id for a in approvals),
-        *(w.owner_user_id for w in workers),
-    }
-    users = (
-        list((await db.scalars(select(User).where(User.user_id.in_(user_ids)))).all())
-        if user_ids
-        else []
-    )
-    user_by_id = {u.user_id: u for u in users}
-
-    hydrated: dict[UUID, dict[str, Any]] = {}
-    for job in jobs:
-        approval = approval_by_job.get(job.job_id)
-        assignment = assignment_by_job.get(job.job_id)
-        target_worker_id = (
-            assignment.worker_id
-            if assignment is not None
-            else (approval.worker_id if approval is not None else None)
-        )
-        worker = worker_by_id.get(target_worker_id) if target_worker_id else None
-        approver_id = (
-            approval.approver_user_id
-            if approval is not None
-            else (worker.owner_user_id if worker is not None else None)
-        )
-        sender = user_by_id[job.sender_user_id]
-        approver = user_by_id.get(approver_id) if approver_id else None
-
-        hydrated[job.job_id] = {
-            "approval": approval,
-            "assignment": assignment,
-            "worker": worker,
-            "gpu_name": gpu_name_by_worker.get(target_worker_id) if target_worker_id else None,
-            "sender": sender,
-            "approver": approver,
-        }
-    return hydrated
-
-
-def _to_list_item(job: Job, ctx: dict[str, Any]) -> JobListItemResponse:
-    sender: User = ctx["sender"]
-    approver: User | None = ctx["approver"]
-    worker: Worker | None = ctx["worker"]
-    approval: JobApproval | None = ctx["approval"]
-
-    return JobListItemResponse(
-        job_id=str(job.job_id),
-        job_name=job.job_name,
-        entry_file=job.entry_file,
-        training_mode=job.training_mode,  # type: ignore[arg-type]
-        world_size=job.world_size,
-        status=job.status,  # type: ignore[arg-type]
-        sender_user_id=str(sender.user_id),
-        sender_name=sender.name,
-        sender_aether_id=sender.aether_id,
-        approver_user_id=str(approver.user_id) if approver is not None else None,
-        approver_name=approver.name if approver is not None else None,
-        approver_aether_id=approver.aether_id if approver is not None else None,
-        target_worker_id=str(worker.worker_id) if worker is not None else None,
-        target_worker_name=worker.worker_name if worker is not None else None,
-        target_gpu_name=ctx["gpu_name"],
-        approval_decision=approval.decision if approval is not None else None,  # type: ignore[arg-type]
-        upload_verified=bool(job.runtime_metadata.get("upload_verified", False)),
-        created_at=job.created_at,
-        completed_at=job.completed_at,
-    )
-
-
-def _to_detail_response(
-    job: Job,
-    ctx: dict[str, Any],
-    artifacts: list[Artifact],
-    *,
-    storage: StorageService | None = None,
-    include_download_urls: bool = False,
-) -> JobDetailResponse:
-    base = _to_list_item(job, ctx)
-    approval: JobApproval | None = ctx["approval"]
-    assignment: JobWorker | None = ctx["assignment"]
-    meta = dict(job.runtime_metadata or {})
-    raw_timings = meta.get("phase_timings")
-    timings = (
-        PhaseTimingsPayload(**raw_timings)
-        if isinstance(raw_timings, dict)
-        and {"t_download", "t_setup", "t_train", "t_upload"}.issubset(raw_timings)
-        else None
-    )
-
-    serialized_artifacts: list[ArtifactResponse] = []
-    for item in artifacts:
-        download_url: str | None = None
-        if include_download_urls and storage is not None and item.artifact_type != "input_archive":
-            download_url = storage.generate_presigned_get_url(item.storage_key, expires_in=900)
-        serialized_artifacts.append(
-            ArtifactResponse(
-                artifact_id=str(item.artifact_id),
-                artifact_name=item.artifact_name,
-                artifact_type=item.artifact_type,
-                storage_key=item.storage_key,
-                file_hash=item.file_hash,
-                size_bytes=item.size_bytes,
-                uploaded_at=item.uploaded_at,
-                download_url=download_url,
-            )
-        )
-
-    return JobDetailResponse(
-        **base.model_dump(),
-        requirements_file=job.requirements_file,
-        configuration=dict(job.configuration or {}),
-        runtime_metadata=meta,
-        phase_timings=timings,
-        cuda_oom_detected=bool(meta.get("cuda_oom_detected", False)),
-        error_message=meta.get("error_message"),
-        approval=(
-            JobApprovalResponse(
-                approval_id=str(approval.approval_id),
-                worker_id=str(approval.worker_id),
-                approver_user_id=str(approval.approver_user_id),
-                decision=approval.decision,  # type: ignore[arg-type]
-                decided_at=approval.decided_at,
-            )
-            if approval is not None
-            else None
-        ),
-        worker_assignment=(
-            JobWorkerResponse(
-                job_worker_id=str(assignment.job_worker_id),
-                worker_id=str(assignment.worker_id),
-                worker_rank=assignment.worker_rank,
-                status=assignment.status,
-                started_at=assignment.started_at,
-                finished_at=assignment.finished_at,
-            )
-            if assignment is not None
-            else None
-        ),
-        artifacts=serialized_artifacts,
-    )
-
-
-async def load_job_detail(
-    db: AsyncSession,
-    job: Job,
-    *,
-    storage: StorageService | None = None,
-    include_download_urls: bool = False,
-) -> JobDetailResponse:
-    """Hydrate a Job row into a full JobDetailResponse with optional artifact download URLs."""
-    ctx_map = await _hydrate_jobs_map(db, [job])
-    artifacts = list(
-        (
-            await db.scalars(
-                select(Artifact)
-                .where(Artifact.job_id == job.job_id)
-                .order_by(Artifact.uploaded_at.asc(), Artifact.artifact_name.asc())
-            )
-        ).all()
-    )
-    return _to_detail_response(
-        job,
-        ctx_map[job.job_id],
-        artifacts,
-        storage=storage,
-        include_download_urls=include_download_urls,
-    )
-
-
 async def get_job_for_participant(
     db: AsyncSession,
     job_id: UUID,
@@ -376,7 +164,7 @@ async def get_job_for_participant(
     *,
     for_update: bool = False,
 ) -> tuple[Job, JobApproval | None]:
-    """Load a Job and verify caller is either sender or target approver."""
+    """Load a Job and verify caller is either sender or one of the target approvers."""
     stmt = select(Job).where(Job.job_id == job_id)
     if for_update:
         stmt = stmt.with_for_update()
@@ -388,20 +176,24 @@ async def get_job_for_participant(
             code="JOB_NOT_FOUND",
         )
 
-    approval_stmt = select(JobApproval).where(JobApproval.job_id == job.job_id)
+    approval_stmt = (
+        select(JobApproval)
+        .where(JobApproval.job_id == job.job_id)
+        .order_by(JobApproval.approval_id.asc())
+    )
     if for_update:
         approval_stmt = approval_stmt.with_for_update()
-    approval = await db.scalar(approval_stmt)
+    approvals = list((await db.scalars(approval_stmt)).all())
 
+    caller_approval = next((a for a in approvals if a.approver_user_id == user_id), None)
     is_sender = job.sender_user_id == user_id
-    is_approver = approval is not None and approval.approver_user_id == user_id
-    if not is_sender and not is_approver:
+    if not is_sender and caller_approval is None:
         raise JobServiceError(
             status_code=403,
             message="You are not authorized to access this job.",
             code="FORBIDDEN",
         )
-    return job, approval
+    return job, caller_approval or (approvals[0] if approvals else None)
 
 
 async def list_jobs_for_user(
@@ -409,32 +201,43 @@ async def list_jobs_for_user(
     current_user: User,
 ) -> JobsListResponse:
     """List sent and received jobs for the authenticated user, newest first."""
+    viewer_id = current_user.user_id
     sent_rows = list(
         (
             await db.scalars(
                 select(Job)
-                .where(Job.sender_user_id == current_user.user_id)
+                .where(Job.sender_user_id == viewer_id)
                 .order_by(Job.created_at.desc())
             )
         ).all()
     )
-    received_rows = list(
+    raw_received = list(
         (
             await db.scalars(
                 select(Job)
                 .join(JobApproval, JobApproval.job_id == Job.job_id)
-                .where(JobApproval.approver_user_id == current_user.user_id)
+                .where(JobApproval.approver_user_id == viewer_id)
                 .order_by(Job.created_at.desc())
             )
         ).all()
     )
+    received_rows: list[Job] = []
+    seen_received: set[UUID] = set()
+    for row in raw_received:
+        if row.job_id not in seen_received:
+            seen_received.add(row.job_id)
+            received_rows.append(row)
 
     combined = {j.job_id: j for j in [*sent_rows, *received_rows]}
-    ctx_map = await _hydrate_jobs_map(db, list(combined.values()))
+    ctx_map = await hydrate_jobs_map(
+        db,
+        list(combined.values()),
+        viewer_user_id=viewer_id,
+    )
 
     return JobsListResponse(
-        sent_jobs=[_to_list_item(job, ctx_map[job.job_id]) for job in sent_rows],
-        received_jobs=[_to_list_item(job, ctx_map[job.job_id]) for job in received_rows],
+        sent_jobs=[to_job_list_item(job, ctx_map[job.job_id]) for job in sent_rows],
+        received_jobs=[to_job_list_item(job, ctx_map[job.job_id]) for job in received_rows],
     )
 
 
@@ -447,12 +250,14 @@ async def get_job_detail(
     include_download_urls: bool = True,
 ) -> JobDetailResponse:
     """Return full job detail + presigned download URLs for authorized sender or approver."""
-    job, _approval = await get_job_for_participant(db, job_id, current_user.user_id)
+    viewer_id = current_user.user_id
+    job, _approval = await get_job_for_participant(db, job_id, viewer_id)
     return await load_job_detail(
         db,
         job,
         storage=storage,
         include_download_urls=include_download_urls,
+        viewer_user_id=viewer_id,
     )
 
 
@@ -483,6 +288,15 @@ async def list_job_events_feed(
             )
         after_seq = int(cursor_seq)
 
+    rank_rows = (
+        await db.execute(
+            select(JobWorker.worker_id, JobWorker.worker_rank).where(
+                JobWorker.job_id == job.job_id
+            )
+        )
+    ).all()
+    rank_by_worker_id = {wid: int(rank) for wid, rank in rank_rows}
+
     rows = list(
         (
             await db.scalars(
@@ -501,6 +315,9 @@ async def list_job_events_feed(
             event_id=str(ev.event_id),
             seq=ev.seq,
             worker_id=str(ev.worker_id) if ev.worker_id is not None else None,
+            worker_rank=(
+                rank_by_worker_id.get(ev.worker_id) if ev.worker_id is not None else None
+            ),
             event_type=ev.event_type,
             message=ev.message,
             created_at=ev.created_at,

@@ -57,6 +57,7 @@ class Job(Base):
     status: Mapped[str] = mapped_column(
         SAEnum(
             "pending",
+            "pending_approval",
             "approved",
             "running",
             "completed",

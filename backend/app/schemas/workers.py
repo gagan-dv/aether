@@ -1,11 +1,61 @@
 from datetime import datetime
+import ipaddress
+import re
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 WorkerOnlineStatus = Literal["online", "offline"]
 GpuDeviceStatus = Literal["available", "busy", "offline"]
+
+_RFC1123_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_DDP_INTERFACE_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+
+
+def _validate_advertised_host(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("advertised_host must be a string.")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("advertised_host cannot be blank.")
+    if len(cleaned) > 255:
+        raise ValueError("advertised_host must be at most 255 characters.")
+    if "://" in cleaned or "%" in cleaned or any(ch.isspace() for ch in cleaned):
+        raise ValueError(
+            "advertised_host must be a bare IP address or RFC-1123 hostname without scheme, zone, or spaces."
+        )
+    try:
+        ipaddress.ip_address(cleaned)
+        return cleaned
+    except ValueError:
+        pass
+
+    if len(cleaned) > 253 or ":" in cleaned or "/" in cleaned or "\\" in cleaned:
+        raise ValueError("advertised_host must be a valid IPv4/IPv6 address or hostname without port or path.")
+    labels = cleaned.split(".")
+    if any(not _RFC1123_LABEL_RE.match(label) for label in labels):
+        raise ValueError("advertised_host is not a valid IP address or RFC-1123 hostname.")
+    if all(label.isdigit() for label in labels):
+        raise ValueError("Invalid numeric host; expected valid IPv4 address or RFC-1123 hostname.")
+    return cleaned
+
+
+def _validate_ddp_interface(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("ddp_interface must be a string.")
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if not _DDP_INTERFACE_RE.match(cleaned):
+        raise ValueError(
+            "ddp_interface may contain only alphanumeric characters and '._-:' (max 64 characters)."
+        )
+    return cleaned
 
 
 class GpuDeviceRegisterInput(BaseModel):
@@ -27,6 +77,18 @@ class WorkerRegisterRequest(BaseModel):
     gpu_devices: list[GpuDeviceRegisterInput] = Field(default_factory=list)
     cuda_version: str | None = Field(default=None, max_length=64)
     listen_port: int | None = Field(default=None, ge=1, le=65535)
+    advertised_host: str | None = Field(default=None, max_length=255)
+    ddp_interface: str | None = Field(default=None, max_length=64)
+
+    @field_validator("advertised_host", mode="before")
+    @classmethod
+    def validate_advertised_host(cls, value: object) -> str | None:
+        return _validate_advertised_host(value)
+
+    @field_validator("ddp_interface", mode="before")
+    @classmethod
+    def validate_ddp_interface(cls, value: object) -> str | None:
+        return _validate_ddp_interface(value)
 
 
 class GpuDeviceHeartbeatInput(BaseModel):
@@ -45,6 +107,18 @@ class WorkerHeartbeatRequest(BaseModel):
 
     gpu_devices: list[GpuDeviceHeartbeatInput] = Field(default_factory=list)
     status: WorkerOnlineStatus = "online"
+    advertised_host: str | None = Field(default=None, max_length=255)
+    ddp_interface: str | None = Field(default=None, max_length=64)
+
+    @field_validator("advertised_host", mode="before")
+    @classmethod
+    def validate_advertised_host(cls, value: object) -> str | None:
+        return _validate_advertised_host(value)
+
+    @field_validator("ddp_interface", mode="before")
+    @classmethod
+    def validate_ddp_interface(cls, value: object) -> str | None:
+        return _validate_ddp_interface(value)
 
 
 class WorkerSharingUpdate(BaseModel):
@@ -78,6 +152,8 @@ class WorkerResponse(BaseModel):
     last_seen: datetime | None
     cuda_version: str | None = None
     listen_port: int | None = None
+    advertised_host: str | None = None
+    ddp_interface: str | None = None
     gpus: list[GpuDeviceResponse]
 
 
@@ -88,6 +164,10 @@ class WorkerHeartbeatResponse(BaseModel):
     status: WorkerOnlineStatus
     sharing_enabled: bool
     last_seen: datetime
+    advertised_host: str | None = None
+    ddp_interface: str | None = None
+    cancelling_job_worker_ids: list[str] = Field(default_factory=list)
+    cancelling_job_ids: list[str] = Field(default_factory=list)
     gpus: list[GpuDeviceResponse]
 
 

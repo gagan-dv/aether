@@ -39,7 +39,7 @@ async def register_local_worker(
     db: AsyncSession = Depends(get_db),
     storage: StorageService = Depends(get_storage_service),
 ) -> WorkerResponse:
-    """Idempotently register or refresh an owned worker and its GPUs."""
+    """Idempotently register or refresh an owned worker, networking metadata, and GPUs."""
     user, _claims = auth
     timeout = get_settings().worker_heartbeat_timeout_seconds
     return await register_worker(db, user, payload, timeout, storage=storage)
@@ -53,7 +53,7 @@ async def heartbeat_worker(
     db: AsyncSession = Depends(get_db),
     storage: StorageService = Depends(get_storage_service),
 ) -> WorkerHeartbeatResponse:
-    """Update worker last_seen and live GPU metrics, returning authoritative sharing_enabled."""
+    """Update worker last_seen, networking metadata, and live GPU metrics, returning authoritative sharing_enabled."""
     user, _claims = auth
     timeout = get_settings().worker_heartbeat_timeout_seconds
     return await record_worker_heartbeat(db, user, worker_id, payload, timeout, storage=storage)

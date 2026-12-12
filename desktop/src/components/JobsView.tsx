@@ -142,7 +142,9 @@ export function JobsView({
           return prev;
         }
         const firstPending = data.received_jobs.find(
-          (j) => j.status === 'pending' && j.approval_decision === 'pending',
+          (j) =>
+            (j.status === 'pending' || j.status === 'pending_approval') &&
+            j.approval_decision === 'pending',
         );
         if (firstPending) return firstPending.job_id;
         return merged[0]?.job_id ?? null;
@@ -222,6 +224,11 @@ export function JobsView({
             onConnectionChange: (state) => {
               if (active && epoch === detailEpochRef.current) {
                 setStreamState(state);
+                if (state === 'connected') {
+                  setActionError((prev) =>
+                    prev === 'Log stream interrupted; reconnecting...' ? null : prev,
+                  );
+                }
               }
             },
             onEvent: (ev) => {
@@ -350,7 +357,9 @@ export function JobsView({
   const pendingApprovals = useMemo(
     () =>
       (snapshot?.received_jobs ?? []).filter(
-        (j) => j.status === 'pending' && j.approval_decision === 'pending',
+        (j) =>
+          (j.status === 'pending' || j.status === 'pending_approval') &&
+          j.approval_decision === 'pending',
       ),
     [snapshot],
   );
@@ -455,6 +464,11 @@ export function JobsView({
                   >
                     <div className="approval-row-top">
                       <span className="cell-primary">{item.job_name}</span>
+                      {item.training_mode === 'distributed' ? (
+                        <span className="mode-tag is-ddp mono-data">
+                          DDP ×{item.world_size}
+                        </span>
+                      ) : null}
                       <span className="mode-tag mono-data">
                         {item.entry_file}
                       </span>
@@ -599,19 +613,31 @@ export function JobsView({
                   >
                     <div className="job-list-row-top">
                       <span className="cell-primary">{item.job_name}</span>
-                      <span
-                        className={`status-badge ${badge.tone}`}
-                      >
-                        {item.status === 'running' ? (
-                          <span className="pulse-dot is-indigo" aria-hidden="true" />
+                      <div className="job-list-row-badges">
+                        {item.training_mode === 'distributed' ? (
+                          <span className="mode-tag is-ddp mono-data">
+                            DDP ×{item.world_size}
+                          </span>
                         ) : null}
-                        <span>{badge.label}</span>
-                      </span>
+                        <span
+                          className={`status-badge ${badge.tone}`}
+                        >
+                          {item.status === 'running' ? (
+                            <span className="pulse-dot is-indigo" aria-hidden="true" />
+                          ) : null}
+                          <span>{badge.label}</span>
+                        </span>
+                      </div>
                     </div>
                     <div className="job-list-row-bottom mono-data">
                       <span>
                         {isSent
-                          ? `To ${item.target_worker_name ?? 'peer'}`
+                          ? `To ${item.target_worker_name ?? 'peer'}${
+                              item.training_mode === 'distributed' &&
+                              item.world_size > 1
+                                ? ` +${item.world_size - 1}`
+                                : ''
+                            }`
                           : `From ${item.sender_name}`}
                       </span>
                       <span>{formatRelativeTime(item.created_at)}</span>

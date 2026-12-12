@@ -17,11 +17,14 @@ from runner import (
     ContainerJobRunner,
     InsufficientVramError,
     JobRunConfig,
+    RequirementsValidationError,
+    RunnerConfig,
     RunnerError,
     SafetyViolationError,
     UnsafeArchiveError,
     cleanup_orphan_containers,
     safe_extract_archive,
+    validate_requirements_file,
 )
 from safety import scan_directory
 
@@ -495,3 +498,296 @@ def test_daemon_wait_error_and_prestart_cancel_not_found(tmp_path: Path) -> None
     # 3. Orphan container cleanup helper kills and removes dangling managed containers
     mock_client.api.containers.return_value = [{"Id": "orphan1"}, {"Id": "orphan2"}]
     assert cleanup_orphan_containers(mock_client) == 2
+
+
+def test_requirements_validator_rejects_unsafe_directives(tmp_path: Path) -> None:
+    good_req = tmp_path / "requirements.txt"
+    good_req.write_text(
+        "# Valid ML deps\n\neinops==0.8.0\ntqdm>=4.66,<5 # progress\nscikit-learn\n",
+        encoding="utf-8",
+    )
+    assert validate_requirements_file(good_req, project_root=tmp_path) == [
+        "einops==0.8.0",
+        "tqdm>=4.66,<5",
+        "scikit-learn",
+    ]
+
+    bad_directives = [
+        "--index-url https://evil.example/simple",
+        "--extra-index-url https://evil.example/simple",
+        "-i https://evil.example/simple",
+        "-f ./wheels",
+        "-e .",
+        "--editable git+https://github.com/evil/repo.git",
+        "-r other.txt",
+        "-c constraints.txt",
+        "--trusted-host evil.example",
+        "--config-settings foo=bar",
+        "--global-option=--bad",
+        "--install-option=--bad",
+        "git+https://github.com/evil/repo.git",
+        "hg+https://example.com/repo",
+        "https://evil.example/pkg-1.0-py3-none-any.whl",
+        "http://evil.example/pkg.whl",
+        "file:///etc/passwd",
+        "evilpkg @ https://evil.example/pkg.whl",
+        "../secret",
+        "./local_pkg",
+        "~/home_pkg",
+        "a" * 201,
+    ]
+
+    mock_client = MagicMock()
+    runner = ContainerJobRunner(docker_client=mock_client)
+    runner._check_vram_headroom = lambda *_args: None  # type: ignore[method-assign]
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "train.py").write_text("print('hi')\n", encoding="utf-8")
+
+    for directive in bad_directives:
+        req_file = proj / "requirements.txt"
+        req_file.write_text(f"{directive}\n", encoding="utf-8")
+        with pytest.raises(RequirementsValidationError):
+            validate_requirements_file(req_file, project_root=proj)
+        with pytest.raises(RequirementsValidationError):
+            runner.run(
+                JobRunConfig(
+                    job_id="req-reject",
+                    entry_file="train.py",
+                    source_dir=proj,
+                    requirements_file="requirements.txt",
+                    run_safety_scan=False,
+                )
+            )
+
+    # > 50 package entries rejected
+    (proj / "requirements.txt").write_text(
+        "\n".join(f"pkg{i}==1.0.0" for i in range(51)) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RequirementsValidationError):
+        validate_requirements_file(proj / "requirements.txt", project_root=proj)
+
+    # Path traversal and symlink escape rejected before any container runs
+    secret_req = tmp_path / "secret.txt"
+    secret_req.write_text("einops==0.8.0\n", encoding="utf-8")
+    with pytest.raises(RequirementsValidationError):
+        runner.run(
+            JobRunConfig(
+                job_id="req-traversal",
+                entry_file="train.py",
+                source_dir=proj,
+                requirements_file="../secret.txt",
+                run_safety_scan=False,
+            )
+        )
+
+    sym_req = proj / "escape_req.txt"
+    sym_req.symlink_to(secret_req)
+    with pytest.raises(RequirementsValidationError):
+        validate_requirements_file(sym_req, project_root=proj)
+    mock_client.containers.create.assert_not_called()
+
+
+def test_requirements_two_stage_ro_mount_and_cleanup(tmp_path: Path) -> None:
+    src = tmp_path / "deps_job"
+    out = tmp_path / "deps_out"
+    src.mkdir()
+    # Combine pre-installed torch with a tiny pure wheel (einops) to exercise Stage 1 -> Stage 2.
+    (src / "requirements.txt").write_text("torch>=2.0\neinops==0.8.0\n", encoding="utf-8")
+    (src / "train.py").write_text(
+        """
+import os
+import socket
+from pathlib import Path
+import einops
+import torch
+
+print(f"PYTHONPATH={os.environ.get('PYTHONPATH', '')}")
+print(f"EINOPS_FILE={einops.__file__}")
+assert einops.__file__.startswith("/workspace/deps/"), f"Expected /workspace/deps import, got {einops.__file__}"
+
+# /workspace/deps must be read-only in Stage 2
+try:
+    Path("/workspace/deps/tamper.txt").write_text("nope")
+    raise AssertionError("/workspace/deps should be read-only")
+except OSError:
+    print("DEPS_RO_OK")
+
+# Single-GPU Stage 2 container remains strictly network-isolated (network_mode="none")
+try:
+    socket.create_connection(("1.1.1.1", 80), timeout=0.8)
+    raise AssertionError("Expected outbound TCP blocked in Stage 2")
+except OSError:
+    print("STAGE2_NET_NONE_OK")
+
+t = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+reshaped = einops.rearrange(t, "b c -> c b")
+Path("/workspace/output/shape.txt").write_text(f"{tuple(reshaped.shape)}")
+print("TWO_STAGE_DEPS_OK")
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    setup_logs: list[str] = []
+    train_logs: list[str] = []
+    before_tmp = {p.name for p in Path(tempfile.gettempdir()).glob("aether-job-*")}
+    runner = ContainerJobRunner()
+    result = runner.run(
+        JobRunConfig(
+            job_id="deps-two-stage-01",
+            entry_file="train.py",
+            source_dir=src,
+            output_dir=out,
+            requirements_file="requirements.txt",
+            run_safety_scan=False,
+            extra_env={"PYTHONPATH": "/workspace/custom"},
+            timeout_seconds=90.0,
+        ),
+        on_log=train_logs.append,
+        on_setup_log=setup_logs.append,
+    )
+    after_tmp = {p.name for p in Path(tempfile.gettempdir()).glob("aether-job-*")}
+
+    assert result.status == "completed", f"err={result.error_message} setup={setup_logs} logs={result.logs}"
+    assert result.timings.t_setup > 0.0
+    assert any("einops" in line for line in setup_logs), f"Expected einops install log, got: {setup_logs}"
+    assert any("PYTHONPATH=/workspace/deps:/workspace/custom" in line for line in train_logs)
+    assert "DEPS_RO_OK" in train_logs
+    assert "STAGE2_NET_NONE_OK" in train_logs
+    assert "TWO_STAGE_DEPS_OK" in train_logs
+    assert (out / "shape.txt").read_text(encoding="utf-8") == "(3, 2)"
+    assert _list_aether_containers("deps-two-stage-01") == []
+    assert after_tmp == before_tmp
+
+
+def test_distributed_container_env_and_network_policy(tmp_path: Path) -> None:
+    src = tmp_path / "ddp_src"
+    src.mkdir()
+    (src / "train.py").write_text("print('ok')\n", encoding="utf-8")
+
+    mock_container = MagicMock()
+    mock_container.id = "ddp-mock-id"
+    mock_container.wait.return_value = {"StatusCode": 0}
+    mock_container.logs.return_value = iter(())
+
+    mock_client = MagicMock()
+    mock_client.containers.create.return_value = mock_container
+    mock_client.api.inspect_container.side_effect = NotFound("gone")
+
+    runner = ContainerJobRunner(docker_client=mock_client)
+    runner._check_vram_headroom = lambda *_args: None  # type: ignore[method-assign]
+
+    # 1. Distributed mode with explicit --ddp-interface (Tailscale)
+    res_iface = runner.run(
+        JobRunConfig(
+            job_id="ddp-policy-1",
+            entry_file="train.py",
+            source_dir=src,
+            training_mode="distributed",
+            worker_rank=1,
+            world_size=2,
+            master_addr="100.64.0.10",
+            master_port=29512,
+            ddp_backend="auto",
+            ddp_interface="tailscale0",
+        )
+    )
+    assert res_iface.status == "completed"
+    kwargs1 = mock_client.containers.create.call_args.kwargs
+    assert kwargs1["network_mode"] == "host"
+    assert kwargs1["user"] == "10001:10001"
+    assert kwargs1["cap_drop"] == ["ALL"]
+    assert kwargs1["security_opt"] == ["no-new-privileges:true"]
+    assert kwargs1["read_only"] is True
+    assert kwargs1["mem_limit"] == RunnerConfig().mem_limit
+    assert kwargs1["nano_cpus"] == RunnerConfig().nano_cpus
+    assert kwargs1["pids_limit"] == RunnerConfig().pids_limit
+    env1 = kwargs1["environment"]
+    assert env1["MASTER_ADDR"] == "100.64.0.10"
+    assert env1["MASTER_PORT"] == "29512"
+    assert env1["WORLD_SIZE"] == "2"
+    assert env1["RANK"] == "1"
+    assert env1["LOCAL_RANK"] == "0"
+    assert env1["AETHER_DDP_BACKEND"] == "nccl"
+    assert env1["NCCL_IB_DISABLE"] == "1"
+    assert env1["NCCL_P2P_DISABLE"] == "0"
+    assert env1["NCCL_SOCKET_IFNAME"] == "tailscale0"
+    assert env1["GLOO_SOCKET_IFNAME"] == "tailscale0"
+
+    # 2. Distributed mode without interface on remote IP -> NCCL_SOCKET_IFNAME=^docker0,lo
+    runner.run(
+        JobRunConfig(
+            job_id="ddp-policy-2",
+            entry_file="train.py",
+            source_dir=src,
+            training_mode="distributed",
+            worker_rank=0,
+            world_size=2,
+            master_addr="100.64.0.10",
+            master_port=29513,
+            ddp_backend="nccl",
+            ddp_interface=None,
+        )
+    )
+    env2 = mock_client.containers.create.call_args.kwargs["environment"]
+    assert env2["NCCL_SOCKET_IFNAME"] == "^docker0,lo"
+    assert "GLOO_SOCKET_IFNAME" not in env2
+
+    # 3. Distributed mode without interface on localhost -> GLOO_SOCKET_IFNAME=lo
+    runner.run(
+        JobRunConfig(
+            job_id="ddp-policy-3",
+            entry_file="train.py",
+            source_dir=src,
+            training_mode="distributed",
+            worker_rank=0,
+            world_size=2,
+            master_addr="127.0.0.1",
+            master_port=29514,
+            ddp_backend="gloo",
+            ddp_interface=None,
+        )
+    )
+    env3 = mock_client.containers.create.call_args.kwargs["environment"]
+    assert env3["AETHER_DDP_BACKEND"] == "gloo"
+    assert env3["GLOO_SOCKET_IFNAME"] == "lo"
+    assert "NCCL_SOCKET_IFNAME" not in env3
+
+    # 4. Single-GPU mode strictly enforces network_mode="none"
+    runner.run(
+        JobRunConfig(
+            job_id="single-policy",
+            entry_file="train.py",
+            source_dir=src,
+            training_mode="single",
+        )
+    )
+    kwargs_single = mock_client.containers.create.call_args.kwargs
+    assert kwargs_single["network_mode"] == "none"
+
+    # 5. Bundled examples pass static AST pre-flight safety scanner cleanly
+    repo_root = Path(__file__).resolve().parents[2]
+    assert scan_directory(repo_root / "examples" / "tiny_mlp_cuda").passed is True
+    assert scan_directory(repo_root / "examples" / "ddp_mlp").passed is True
+
+    # 6. Agent CLI preserves --api-url and resolves --advertise-host / --ddp-interface
+    from agent import parse_args
+
+    parsed = parse_args(
+        [
+            "--api-url",
+            "http://10.0.0.2:8000/",
+            "--token",
+            "jwt-tok",
+            "--advertise-host",
+            "100.64.0.10",
+            "--ddp-interface",
+            "tailscale0",
+        ]
+    )
+    assert parsed.api_url == "http://10.0.0.2:8000"
+    assert parsed.advertised_host == "100.64.0.10"
+    assert parsed.ddp_interface == "tailscale0"

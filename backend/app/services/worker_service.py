@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.exceptions import AppServiceError
 from app.models.friendship import Friendship
 from app.models.gpu_device import GpuDevice
+from app.models.job_worker import JobWorker
 from app.models.user import User
 from app.models.worker import Worker
 from app.services.job_lifecycle import (
@@ -82,6 +83,8 @@ def _to_worker_response(
         last_seen=worker.last_seen,
         cuda_version=worker.cuda_version,
         listen_port=worker.listen_port,
+        advertised_host=worker.advertised_host,
+        ddp_interface=worker.ddp_interface,
         gpus=[_to_gpu_response(gpu, worker_online=online) for gpu in gpus],
     )
 
@@ -207,6 +210,8 @@ async def register_worker(
                 existing.cuda_version = payload.cuda_version.strip() or None
             if payload.listen_port is not None:
                 existing.listen_port = payload.listen_port
+            existing.advertised_host = payload.advertised_host or "127.0.0.1"
+            existing.ddp_interface = payload.ddp_interface
             gpus = await _sync_registered_gpus(db, existing, payload)
             prefixes_to_clean = await reconcile_worker_jobs_on_lifecycle(
                 db,
@@ -235,6 +240,8 @@ async def register_worker(
             last_seen=now,
             cuda_version=payload.cuda_version.strip() if payload.cuda_version else None,
             listen_port=payload.listen_port,
+            advertised_host=payload.advertised_host or "127.0.0.1",
+            ddp_interface=payload.ddp_interface,
         )
         db.add(worker)
         try:
@@ -277,6 +284,10 @@ async def record_worker_heartbeat(
 
     worker.last_seen = now
     worker.status = payload.status
+    if "advertised_host" in payload.model_fields_set and payload.advertised_host is not None:
+        worker.advertised_host = payload.advertised_host
+    if "ddp_interface" in payload.model_fields_set:
+        worker.ddp_interface = payload.ddp_interface
 
     gpus = await _load_worker_gpus(db, worker.worker_id)
     gpus_by_id = {gpu.gpu_id: gpu for gpu in gpus}
@@ -308,6 +319,16 @@ async def record_worker_heartbeat(
             reason="Worker disconnected cleanly while job execution was incomplete.",
         )
 
+    cancelling_rows = list(
+        (
+            await db.scalars(
+                select(JobWorker).where(
+                    JobWorker.worker_id == worker.worker_id,
+                    JobWorker.status == "cancelling",
+                )
+            )
+        ).all()
+    )
     await db.commit()
     await cleanup_job_prefixes(storage, prefixes_to_clean)
     await db.refresh(worker)
@@ -318,6 +339,10 @@ async def record_worker_heartbeat(
         status="online" if online else "offline",
         sharing_enabled=worker.sharing_enabled,
         last_seen=worker.last_seen or now,
+        advertised_host=worker.advertised_host,
+        ddp_interface=worker.ddp_interface,
+        cancelling_job_worker_ids=[str(row.job_worker_id) for row in cancelling_rows],
+        cancelling_job_ids=[str(row.job_id) for row in cancelling_rows],
         gpus=[_to_gpu_response(gpu, worker_online=online) for gpu in gpus],
     )
 

@@ -4,7 +4,7 @@ Authenticated operators inspect real local NVML GPU telemetry from `worker/agent
 
 ## Sub-features
 
-- `home-shell` displays operator identity, derived node slug, copyable `aether_id` pill, active `Home` + `Peers & GPUs` nav items, and disabled `Soon` stubs for `Jobs` and `Settings`.
+- `home-shell` displays operator identity, derived node slug, copyable `aether_id` pill, and active `Home`, `Peers & GPUs`, `Jobs`, and `Settings` nav items.
 - `home-unregistered-state` renders `No Local GPU Worker Registered` with `Enable GPU Sharing` disabled when `/api/v1/workers/me` returns zero workers.
 - `home-live-worker-telemetry` reflects `worker/agent.py` NVML readings (`gpu_name`, total/available VRAM MB, utilization %, temperature °C, CUDA driver version, worker status, and Used/Free VRAM legend) within one 5-second poll cycle or reload.
 - `home-kill-switch` persists `PATCH /api/v1/workers/{worker_id}/sharing` across `SHARING ENABLED` (`Online` / `Disable GPU Sharing`) and `SHARING PAUSED` (`Paused · Local Only` / `Enable GPU Sharing`), surviving `reload`.
@@ -21,8 +21,8 @@ Preconditions:
 
 - Authenticated session is on `Home`, plus a remote peer user registered via `api` (`<PEER_B_TOKEN>` and `<PEER_B_ID>`) if testing friend-only peer GPU visibility.
 
-- **Confirm initial unregistered state & stubs.** Capture baseline `Home`:
-  Run `node .agents/skills/verify-aether/scripts/aether-ctl.mjs snapshot --run <id> --path /tmp/aether-verify-<id>/evidence/home/unregistered.aria.txt`. Confirm `No Local GPU Worker Registered`, `Enable GPU Sharing` `[disabled]`, `No peer GPUs online`, `No jobs yet`, and `New Training Job` `[disabled]`.
+- **Confirm initial unregistered state.** Capture baseline `Home`:
+  Run `node .agents/skills/verify-aether/scripts/aether-ctl.mjs snapshot --run <id> --path /tmp/aether-verify-<id>/evidence/home/unregistered.aria.txt`. Confirm `No Local GPU Worker Registered`, `Enable GPU Sharing` `[disabled]`, `No peer GPUs online`, `No jobs yet`, and enabled `New Training Job`.
 - **Start local NVML worker and verify live telemetry.** Launch worker for the Electron operator (`--email <USER_A_EMAIL> --password <USER_A_PW>` or `--token <USER_A_TOKEN>`):
   Run `node .agents/skills/verify-aether/scripts/aether-ctl.mjs worker-start --run <id> --email <USER_A_EMAIL> --password <USER_A_PW> --worker-name <host>-node --interval 2`.
   Newly registered workers default to `sharing_enabled = false`. Run `node .agents/skills/verify-aether/scripts/aether-ctl.mjs wait-for --run <id> --text "Paused · Local Only"` (and confirm the real NVIDIA GPU model name, non-zero VRAM MB, and `Enable GPU Sharing` enabled), then click `Enable GPU Sharing`:
@@ -37,6 +37,6 @@ Preconditions:
 
 ## Gotchas
 
-- **Current mock boundary:** Local worker NVML telemetry (`workers`, `gpu_devices`), `Disable GPU Sharing` / `Enable GPU Sharing`, and `Peer GPUs` are all live PostgreSQL + FastAPI + NVML (`worker/agent.py`). Only `Recent Jobs` remains a placeholder (`No jobs yet`, disabled `New Training Job` / `+ New Job`) when no jobs exist.
+- **Current mock boundary:** Local worker NVML telemetry (`workers`, `gpu_devices`), `Disable GPU Sharing` / `Enable GPU Sharing`, `Peer GPUs`, `Recent Jobs` (`New Training Job` / `+ New Job`), and `Settings` are all live PostgreSQL + FastAPI + NVML (`worker/agent.py`).
 - Two workers running on the same physical machine via `worker-start` both probe the same host NVIDIA GPU via NVML; assign distinct `--worker-name` values (`--worker-name node-a`, `--worker-name node-b`) so database rows stay distinct.
 - Sidebar's `CopyIdControl` sets `aria-label="Copy Aether ID AETH-..."`, not `Copy`, so match by `--name "Copy Aether ID"`.

@@ -18,7 +18,7 @@ import httpx
 import pytest
 import websockets
 
-from agent import WorkerConfig, run_agent
+from agent import WorkerConfig, parse_args, run_agent
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_DIR = REPO_ROOT / "backend"
@@ -509,4 +509,266 @@ def test_agent_corrupt_archive_reports_failed_and_cleans_stage() -> None:
         finally:
             stop_event.set()
             agent_thread.join(timeout=15.0)
+            _cleanup_s3_keys(s3_keys)
+
+
+def test_agent_two_worker_ddp_gloo_e2e() -> None:
+    s3_keys: list[str] = []
+    ddp_script = (REPO_ROOT / "examples" / "ddp_mlp" / "train.py").read_text(encoding="utf-8")
+
+    with _live_backend_server() as api_url, httpx.Client(base_url=api_url, timeout=15.0) as client:
+        reg_alice = client.post(
+            "/api/v1/auth/register",
+            json={"name": "Alice Rank0", "email": "ddp-e2e-a@aether.dev", "password": "password123"},
+        )
+        reg_charlie = client.post(
+            "/api/v1/auth/register",
+            json={"name": "Charlie Rank1", "email": "ddp-e2e-c@aether.dev", "password": "password123"},
+        )
+        reg_bob = client.post(
+            "/api/v1/auth/register",
+            json={"name": "Bob Requester", "email": "ddp-e2e-b@aether.dev", "password": "password123"},
+        )
+        assert reg_alice.status_code == 201
+        assert reg_charlie.status_code == 201
+        assert reg_bob.status_code == 201
+
+        alice = reg_alice.json()
+        charlie = reg_charlie.json()
+        bob = reg_bob.json()
+        alice_h = {"Authorization": f"Bearer {alice['access_token']}"}
+        charlie_h = {"Authorization": f"Bearer {charlie['access_token']}"}
+        bob_h = {"Authorization": f"Bearer {bob['access_token']}"}
+
+        # Bob is accepted friends with both Alice and Charlie.
+        for peer_aether_id, peer_h in (
+            (alice["user"]["aether_id"], alice_h),
+            (charlie["user"]["aether_id"], charlie_h),
+        ):
+            freq = client.post("/api/v1/friends/requests", json={"aether_id": peer_aether_id}, headers=bob_h)
+            assert freq.status_code == 201, freq.text
+            fid = freq.json()["friendship_id"]
+            assert (
+                client.post(
+                    f"/api/v1/friends/requests/{fid}/respond",
+                    json={"decision": "accepted"},
+                    headers=peer_h,
+                ).status_code
+                == 200
+            )
+
+        stop_0 = threading.Event()
+        stop_1 = threading.Event()
+        cfg_0 = parse_args(
+            [
+                "--api-url",
+                api_url,
+                "--token",
+                alice["access_token"],
+                "--worker-name",
+                "ddp-worker-0",
+                "--hostname",
+                "ddp-node-0",
+                "--listen-port",
+                str(_free_port()),
+                "--interval",
+                "0.4",
+                "--advertise-host",
+                "127.0.0.1",
+            ]
+        )
+        cfg_0.event_flush_interval_seconds = 0.25
+
+        cfg_1 = parse_args(
+            [
+                "--api-url",
+                api_url,
+                "--token",
+                charlie["access_token"],
+                "--worker-name",
+                "ddp-worker-1",
+                "--hostname",
+                "ddp-node-1",
+                "--listen-port",
+                str(_free_port()),
+                "--interval",
+                "0.4",
+                "--advertise-host",
+                "127.0.0.1",
+            ]
+        )
+        cfg_1.event_flush_interval_seconds = 0.25
+
+        thread_0 = threading.Thread(target=run_agent, args=(cfg_0,), kwargs={"external_stop_event": stop_0}, daemon=True)
+        thread_1 = threading.Thread(target=run_agent, args=(cfg_1,), kwargs={"external_stop_event": stop_1}, daemon=True)
+        thread_0.start()
+        thread_1.start()
+
+        try:
+            def _wait_worker_id(headers: dict[str, str]) -> str:
+                deadline = time.monotonic() + 12.0
+                while time.monotonic() < deadline:
+                    res = client.get("/api/v1/workers/me", headers=headers)
+                    if res.status_code == 200 and res.json()["workers"]:
+                        w = res.json()["workers"][0]
+                        assert w["advertised_host"] == "127.0.0.1"
+                        return str(w["worker_id"])
+                    time.sleep(0.15)
+                raise AssertionError("Worker agent did not register in time")
+
+            w0_id = _wait_worker_id(alice_h)
+            w1_id = _wait_worker_id(charlie_h)
+
+            assert client.patch(f"/api/v1/workers/{w0_id}/sharing", json={"sharing_enabled": True}, headers=alice_h).status_code == 200
+            assert client.patch(f"/api/v1/workers/{w1_id}/sharing", json={"sharing_enabled": True}, headers=charlie_h).status_code == 200
+
+            zip_bytes, zip_sha256 = _make_zip({"train.py": ddp_script})
+            create_res = client.post(
+                "/api/v1/jobs",
+                json={
+                    "job_name": "e2e-ddp-gloo-mlp",
+                    "target_worker_ids": [w0_id, w1_id],
+                    "training_mode": "distributed",
+                    "ddp_backend": "gloo",
+                    "entry_file": "train.py",
+                    "configuration": {"min_vram_mb": 128, "timeout_seconds": 90},
+                    "archive_filename": "ddp_mlp.zip",
+                    "archive_sha256": zip_sha256,
+                    "archive_size_bytes": len(zip_bytes),
+                },
+                headers=bob_h,
+            )
+            assert create_res.status_code == 201, create_res.text
+            created = create_res.json()
+            job_id = created["job"]["job_id"]
+            s3_keys.append(created["storage_key"])
+
+            assert httpx.put(created["upload_url"], content=zip_bytes, timeout=15.0).status_code in {200, 204}
+            assert client.post(f"/api/v1/jobs/{job_id}/upload-complete", headers=bob_h).status_code == 200
+
+            assert client.post(f"/api/v1/jobs/{job_id}/respond", json={"decision": "approved"}, headers=alice_h).status_code == 200
+            assert client.post(f"/api/v1/jobs/{job_id}/respond", json={"decision": "approved"}, headers=charlie_h).status_code == 200
+
+            detail: dict[str, object] = {}
+            deadline = time.monotonic() + 75.0
+            while time.monotonic() < deadline:
+                resp = client.get(f"/api/v1/jobs/{job_id}", headers=bob_h)
+                assert resp.status_code == 200
+                detail = resp.json()
+                if detail["status"] in {"completed", "failed", "stopped"}:
+                    workers_list = detail.get("workers", [])
+                    if all(w.get("finished_at") is not None for w in workers_list):
+                        break
+                time.sleep(0.35)
+
+            assert detail.get("status") == "completed", f"DDP job did not complete cleanly: {detail}"
+            assert detail.get("training_mode") == "distributed"
+            assert detail.get("world_size") == 2
+            assert detail.get("master_addr") == "127.0.0.1"
+            workers_meta = detail["workers"]
+            assert isinstance(workers_meta, list) and len(workers_meta) == 2
+            assert [w["worker_rank"] for w in workers_meta] == [0, 1]
+            assert [w["status"] for w in workers_meta] == ["completed", "completed"]
+
+            all_events: list[dict[str, object]] = []
+            cursor: str | None = None
+            while True:
+                params: dict[str, object] = {"limit": 500}
+                if cursor is not None:
+                    params["after_event_id"] = cursor
+                feed = client.get(f"/api/v1/jobs/{job_id}/events", params=params, headers=bob_h).json()
+                all_events.extend(feed["events"])
+                if not feed["has_more"]:
+                    break
+                cursor = feed["next_after_event_id"]
+
+            messages = [str(ev["message"]) for ev in all_events]
+            assert any("[Rank 0/2]" in msg for msg in messages), f"Missing Rank 0 logs: {messages}"
+            assert any("[Rank 1/2]" in msg for msg in messages), f"Missing Rank 1 logs: {messages}"
+            assert any("[Rank 0/2] sync_verified=True" in msg for msg in messages), f"Missing Rank 0 sync: {messages}"
+            assert any("[Rank 1/2] sync_verified=True" in msg for msg in messages), f"Missing Rank 1 sync: {messages}"
+
+            out_artifacts = [a for a in detail["artifacts"] if a["artifact_type"] == "output_artifact"]
+            for art in out_artifacts:
+                s3_keys.append(str(art["storage_key"]))
+            model_artifacts = [a for a in out_artifacts if a["artifact_name"] == "model.pt"]
+            assert len(model_artifacts) == 1, f"Expected exactly one model.pt from Rank 0, got: {out_artifacts}"
+            model_art = model_artifacts[0]
+            dl = httpx.get(model_art["download_url"], timeout=15.0)
+            assert dl.status_code == 200
+            assert hashlib.sha256(dl.content).hexdigest() == model_art["file_hash"]
+            assert model_art["size_bytes"] == len(dl.content)
+
+            metrics_artifacts = [a for a in out_artifacts if a["artifact_name"] == "metrics.json"]
+            assert len(metrics_artifacts) == 1
+            metrics_dl = httpx.get(metrics_artifacts[0]["download_url"], timeout=15.0)
+            assert metrics_dl.status_code == 200
+            metrics_data = metrics_dl.json()
+            assert metrics_data["world_size"] == 2
+            assert metrics_data["backend"] == "gloo"
+
+            assert _list_managed_containers() == []
+
+            # Sibling failure cascade: Rank 1 fails fast while Rank 0 waits -> heartbeat/events
+            # cancelling transition must kill Rank 0 promptly instead of hanging for 60s.
+            fail_cascade_script = """
+import os
+import time
+
+rank = int(os.environ.get("RANK", "0"))
+if rank == 1:
+    print("RANK1_FAILING_FAST", flush=True)
+    raise RuntimeError("Intentional Rank 1 failure")
+print("RANK0_WAITING_ON_PEER", flush=True)
+for _ in range(120):
+    time.sleep(0.5)
+""".strip() + "\n"
+            fail_zip, fail_sha = _make_zip({"train.py": fail_cascade_script})
+            fail_create = client.post(
+                "/api/v1/jobs",
+                json={
+                    "job_name": "e2e-ddp-sibling-cancel",
+                    "target_worker_ids": [w0_id, w1_id],
+                    "training_mode": "distributed",
+                    "ddp_backend": "gloo",
+                    "entry_file": "train.py",
+                    "configuration": {"min_vram_mb": 128, "timeout_seconds": 60},
+                    "archive_filename": "ddp_fail.zip",
+                    "archive_sha256": fail_sha,
+                    "archive_size_bytes": len(fail_zip),
+                },
+                headers=bob_h,
+            )
+            assert fail_create.status_code == 201, fail_create.text
+            fail_created = fail_create.json()
+            fail_jid = fail_created["job"]["job_id"]
+            s3_keys.append(fail_created["storage_key"])
+            assert httpx.put(fail_created["upload_url"], content=fail_zip, timeout=15.0).status_code in {200, 204}
+            assert client.post(f"/api/v1/jobs/{fail_jid}/upload-complete", headers=bob_h).status_code == 200
+            assert client.post(f"/api/v1/jobs/{fail_jid}/respond", json={"decision": "approved"}, headers=alice_h).status_code == 200
+            assert client.post(f"/api/v1/jobs/{fail_jid}/respond", json={"decision": "approved"}, headers=charlie_h).status_code == 200
+
+            fail_detail: dict[str, object] = {}
+            cancel_deadline = time.monotonic() + 20.0
+            while time.monotonic() < cancel_deadline:
+                resp = client.get(f"/api/v1/jobs/{fail_jid}", headers=bob_h)
+                assert resp.status_code == 200
+                fail_detail = resp.json()
+                workers_list = fail_detail.get("workers", [])
+                if (
+                    fail_detail.get("status") == "failed"
+                    and len(workers_list) == 2
+                    and all(w.get("finished_at") is not None for w in workers_list)
+                ):
+                    break
+                time.sleep(0.25)
+
+            assert fail_detail.get("status") == "failed", f"Expected failed status: {fail_detail}"
+            assert [w["status"] for w in fail_detail["workers"]] == ["stopped", "failed"]
+            assert _list_managed_containers() == []
+        finally:
+            stop_0.set()
+            stop_1.set()
+            thread_0.join(timeout=15.0)
+            thread_1.join(timeout=15.0)
             _cleanup_s3_keys(s3_keys)

@@ -6,7 +6,7 @@ import {
   Network,
   Settings,
 } from 'lucide-react';
-import type { ActiveNavId, SidebarNavId, User } from '../types/aether';
+import type { ActiveNavId, User } from '../types/aether';
 import { BrandMark } from './BrandMark';
 import { CopyIdControl } from './CopyIdControl';
 
@@ -19,20 +19,17 @@ interface SidebarProps {
   isLoggingOut: boolean;
 }
 
-type SidebarNavItem =
-  | { id: ActiveNavId; label: string; enabled: true; icon: typeof Home }
-  | {
-      id: Exclude<SidebarNavId, ActiveNavId>;
-      label: string;
-      enabled: false;
-      icon: typeof Home;
-    };
+interface SidebarNavItem {
+  id: ActiveNavId;
+  label: string;
+  icon: typeof Home;
+}
 
 const NAV_ITEMS: SidebarNavItem[] = [
-  { id: 'home', label: 'Home', enabled: true, icon: Home },
-  { id: 'peers', label: 'Peers & GPUs', enabled: true, icon: Network },
-  { id: 'jobs', label: 'Jobs', enabled: true, icon: Activity },
-  { id: 'settings', label: 'Settings', enabled: false, icon: Settings },
+  { id: 'home', label: 'Home', icon: Home },
+  { id: 'peers', label: 'Peers & GPUs', icon: Network },
+  { id: 'jobs', label: 'Jobs', icon: Activity },
+  { id: 'settings', label: 'Settings', icon: Settings },
 ];
 
 export function Sidebar({
@@ -72,27 +69,16 @@ export function Sidebar({
               <button
                 key={item.id}
                 type="button"
-                disabled={!item.enabled}
-                onClick={
-                  item.enabled ? () => onSelectNav(item.id) : undefined
-                }
+                onClick={() => onSelectNav(item.id)}
                 aria-current={isActive ? 'page' : undefined}
-                title={
-                  item.enabled
-                    ? item.label
-                    : `${item.label} view is coming in a later milestone`
-                }
-                className={`nav-btn${isActive ? ' is-active' : ''}${
-                  !item.enabled ? ' is-stub' : ''
-                }`}
+                title={item.label}
+                className={`nav-btn${isActive ? ' is-active' : ''}`}
               >
                 <span className="nav-btn-left">
                   <Icon size={15} strokeWidth={1.75} aria-hidden="true" />
                   <span>{item.label}</span>
                 </span>
-                {!item.enabled ? (
-                  <span className="nav-soon-pill">Soon</span>
-                ) : item.id === 'jobs' && pendingApprovalCount > 0 ? (
+                {item.id === 'jobs' && pendingApprovalCount > 0 ? (
                   <span
                     className="nav-count-pill mono-data"
                     title={`${pendingApprovalCount} incoming job${pendingApprovalCount === 1 ? '' : 's'} awaiting approval`}

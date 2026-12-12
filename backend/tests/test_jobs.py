@@ -59,25 +59,29 @@ async def _register_worker(
     *,
     worker_name: str = "provider-gpu-01",
     sharing_enabled: bool = True,
+    advertised_host: str | None = None,
 ) -> str:
+    payload: dict[str, object] = {
+        "worker_name": worker_name,
+        "hostname": "test-node.local",
+        "cuda_version": "CUDA 13.2",
+        "listen_port": 8765,
+        "gpu_devices": [
+            {
+                "gpu_name": "NVIDIA GeForce RTX 3050 Laptop GPU",
+                "total_vram_mb": 4096,
+                "available_vram_mb": 3758,
+                "utilization_percent": 4,
+                "temperature_c": 40,
+                "status": "available",
+            }
+        ],
+    }
+    if advertised_host is not None:
+        payload["advertised_host"] = advertised_host
     reg = await client.post(
         "/api/v1/workers/register",
-        json={
-            "worker_name": worker_name,
-            "hostname": "test-node.local",
-            "cuda_version": "CUDA 13.2",
-            "listen_port": 8765,
-            "gpu_devices": [
-                {
-                    "gpu_name": "NVIDIA GeForce RTX 3050 Laptop GPU",
-                    "total_vram_mb": 4096,
-                    "available_vram_mb": 3758,
-                    "utilization_percent": 4,
-                    "temperature_c": 40,
-                    "status": "available",
-                }
-            ],
-        },
+        json=payload,
         headers=headers,
     )
     assert reg.status_code == 200, reg.text
@@ -696,7 +700,6 @@ async def test_stale_running_approved_and_abandoned_job_sweeper(
         for key in s3_keys:
             storage.delete_object(key)
 
-
 @pytest.mark.asyncio
 async def test_concurrency_guards_s3_cleanup_and_output_verification(
     client: httpx.AsyncClient,
@@ -876,6 +879,616 @@ async def test_concurrency_guards_s3_cleanup_and_output_verification(
         reconciled = (await client.get(f"/api/v1/jobs/{live_jid}", headers=bob_h)).json()
         assert reconciled["status"] == "failed"
         assert reconciled["worker_assignment"]["status"] == "failed"
+    finally:
+        for key in s3_keys:
+            storage.delete_object(key)
+
+
+@pytest.mark.asyncio
+async def test_distributed_two_worker_quorum_claim_and_rank0_completion(
+    client: httpx.AsyncClient,
+) -> None:
+    alice = await register_user(client, "Alice DDP", "ddp-a@aether.dev")
+    charlie = await register_user(client, "Charlie DDP", "ddp-c@aether.dev")
+    bob = await register_user(client, "Bob Requester", "ddp-b@aether.dev")
+    alice_h = auth_headers(alice["token"])
+    charlie_h = auth_headers(charlie["token"])
+    bob_h = auth_headers(bob["token"])
+
+    w0_id = await _register_worker(
+        client,
+        alice_h,
+        worker_name="alice-node-0",
+        sharing_enabled=True,
+        advertised_host="100.64.0.10",
+    )
+    w1_id = await _register_worker(
+        client,
+        charlie_h,
+        worker_name="charlie-node-1",
+        sharing_enabled=True,
+        advertised_host="100.64.0.11",
+    )
+    await _become_friends(client, bob_h, alice["aether_id"], alice_h)
+    await _become_friends(client, bob_h, charlie["aether_id"], charlie_h)
+
+    zip_bytes, zip_sha256 = _build_zip_bytes({"train_ddp.py": "print('ddp rank ok')\n"})
+    storage = StorageService.from_settings()
+    s3_keys: list[str] = []
+
+    try:
+        created = await client.post(
+            "/api/v1/jobs",
+            json={
+                "job_name": "two-node-resnet-ddp",
+                "target_worker_ids": [w0_id, w1_id],
+                "training_mode": "distributed",
+                "ddp_backend": "nccl",
+                "entry_file": "train_ddp.py",
+                "configuration": {"epochs": 2, "min_vram_mb": 2048},
+                "archive_filename": "ddp_bundle.zip",
+                "archive_sha256": zip_sha256,
+                "archive_size_bytes": len(zip_bytes),
+            },
+            headers=bob_h,
+        )
+        assert created.status_code == 201, created.text
+        created_data = created.json()
+        job = created_data["job"]
+        job_id = job["job_id"]
+        input_key = created_data["storage_key"]
+        s3_keys.append(input_key)
+
+        assert job["training_mode"] == "distributed"
+        assert job["world_size"] == 2
+        assert job["ddp_backend"] == "nccl"
+        assert job["status"] == "pending_approval"
+        assert len(job["approvals"]) == 2
+        assert len(job["workers"]) == 2
+        assert [w["worker_rank"] for w in job["workers"]] == [0, 1]
+        assert job["workers"][0]["advertised_host"] == "100.64.0.10"
+        assert job["workers"][1]["advertised_host"] == "100.64.0.11"
+
+        assert httpx.put(created_data["upload_url"], content=zip_bytes, timeout=10.0).status_code in {200, 204}
+        verified = await client.post(f"/api/v1/jobs/{job_id}/upload-complete", headers=bob_h)
+        assert verified.status_code == 200, verified.text
+        assert verified.json()["upload_verified"] is True
+
+        # Peer 1 approves -> stays pending_approval until quorum reached
+        p1_resp = await client.post(
+            f"/api/v1/jobs/{job_id}/respond",
+            json={"decision": "approved"},
+            headers=alice_h,
+        )
+        assert p1_resp.status_code == 200, p1_resp.text
+        assert p1_resp.json()["status"] == "pending_approval"
+
+        dup_p1 = await client.post(
+            f"/api/v1/jobs/{job_id}/respond",
+            json={"decision": "approved"},
+            headers=alice_h,
+        )
+        assert dup_p1.status_code == 409
+
+        # Peer 2 approves -> quorum complete -> approved with rendezvous coordinates
+        p2_resp = await client.post(
+            f"/api/v1/jobs/{job_id}/respond",
+            json={"decision": "approved"},
+            headers=charlie_h,
+        )
+        assert p2_resp.status_code == 200, p2_resp.text
+        p2_json = p2_resp.json()
+        assert p2_json["status"] == "approved"
+        assert p2_json["master_addr"] == "100.64.0.10"
+        assert 29500 <= p2_json["master_port"] <= 29699
+        master_port = p2_json["master_port"]
+
+        # Both peers can view the job in received_jobs without duplicates
+        c_jobs = (await client.get("/api/v1/jobs", headers=charlie_h)).json()["received_jobs"]
+        assert [item["job_id"] for item in c_jobs] == [job_id]
+
+        # Both workers claim distinct ranks; first claim transitions job -> running
+        claim0 = await client.post(f"/api/v1/workers/{w0_id}/jobs/claim", headers=alice_h)
+        assert claim0.status_code == 200, claim0.text
+        c0 = claim0.json()
+        assert c0["worker_rank"] == 0
+        assert c0["world_size"] == 2
+        assert c0["training_mode"] == "distributed"
+        assert c0["master_addr"] == "100.64.0.10"
+        assert c0["master_port"] == master_port
+        assert c0["ddp_backend"] == "nccl"
+        assert c0["job"]["status"] == "running"
+
+        claim1 = await client.post(f"/api/v1/workers/{w1_id}/jobs/claim", headers=charlie_h)
+        assert claim1.status_code == 200, claim1.text
+        c1 = claim1.json()
+        assert c1["worker_rank"] == 1
+        assert c1["world_size"] == 2
+        assert c1["master_addr"] == "100.64.0.10"
+        assert c1["master_port"] == master_port
+        assert c1["job"]["status"] == "running"
+
+        # Log events carry per-rank worker_rank
+        assert (
+            await client.post(
+                f"/api/v1/jobs/{job_id}/events",
+                json={"worker_id": w0_id, "events": [{"event_type": "log", "message": "rank0 warmup"}]},
+                headers=alice_h,
+            )
+        ).status_code == 200
+        assert (
+            await client.post(
+                f"/api/v1/jobs/{job_id}/events",
+                json={"worker_id": w1_id, "events": [{"event_type": "log", "message": "rank1 synced"}]},
+                headers=charlie_h,
+            )
+        ).status_code == 200
+
+        # Non-zero rank cannot presign or register output artifacts
+        rank1_presign = await client.post(
+            f"/api/v1/jobs/{job_id}/artifacts/presign",
+            json={"worker_id": w1_id, "artifact_name": "bad.pt"},
+            headers=charlie_h,
+        )
+        assert rank1_presign.status_code == 400
+        assert rank1_presign.json()["code"] == "RANK0_ARTIFACTS_ONLY"
+
+        rank1_bad_comp = await client.post(
+            f"/api/v1/jobs/{job_id}/complete",
+            json={
+                "worker_id": w1_id,
+                "status": "completed",
+                "phase_timings": {"t_download": 0.1, "t_setup": 0.1, "t_train": 0.2, "t_upload": 0.0},
+                "artifacts": [
+                    {
+                        "artifact_name": "bad.pt",
+                        "artifact_type": "output_artifact",
+                        "storage_key": f"jobs/{job_id}/output/bad.pt",
+                        "file_hash": "b" * 64,
+                        "size_bytes": 10,
+                    }
+                ],
+            },
+            headers=charlie_h,
+        )
+        assert rank1_bad_comp.status_code == 400
+        assert rank1_bad_comp.json()["code"] == "RANK0_ARTIFACTS_ONLY"
+
+        # Rank 1 finishes cleanly with no artifacts -> job remains running until Rank 0 finishes
+        comp1 = await client.post(
+            f"/api/v1/jobs/{job_id}/complete",
+            json={
+                "worker_id": w1_id,
+                "status": "completed",
+                "phase_timings": {"t_download": 0.1, "t_setup": 0.1, "t_train": 0.4, "t_upload": 0.0},
+                "artifacts": [],
+            },
+            headers=charlie_h,
+        )
+        assert comp1.status_code == 200, comp1.text
+        assert comp1.json()["status"] == "running"
+        assert comp1.json()["completed_at"] is None
+        assert storage.get_object_metadata(input_key).size_bytes == len(zip_bytes)
+
+        # Rank 0 uploads verified output artifact and completes quorum -> job completed
+        presign0 = await client.post(
+            f"/api/v1/jobs/{job_id}/artifacts/presign",
+            json={"worker_id": w0_id, "artifact_name": "checkpoint.pt", "content_type": "application/octet-stream"},
+            headers=alice_h,
+        )
+        assert presign0.status_code == 200, presign0.text
+        out_bytes = b"ddp-weights-v1"
+        out_sha = hashlib.sha256(out_bytes).hexdigest()
+        out_key = presign0.json()["storage_key"]
+        s3_keys.append(out_key)
+        assert (
+            httpx.put(
+                presign0.json()["upload_url"],
+                content=out_bytes,
+                headers={"Content-Type": "application/octet-stream"},
+                timeout=10.0,
+            ).status_code
+            in {200, 204}
+        )
+
+        comp0 = await client.post(
+            f"/api/v1/jobs/{job_id}/complete",
+            json={
+                "worker_id": w0_id,
+                "status": "completed",
+                "phase_timings": {"t_download": 0.1, "t_setup": 0.2, "t_train": 0.6, "t_upload": 0.1},
+                "artifacts": [
+                    {
+                        "artifact_name": "checkpoint.pt",
+                        "artifact_type": "output_artifact",
+                        "storage_key": out_key,
+                        "file_hash": out_sha,
+                        "size_bytes": len(out_bytes),
+                    }
+                ],
+            },
+            headers=alice_h,
+        )
+        assert comp0.status_code == 200, comp0.text
+        comp0_json = comp0.json()
+        assert comp0_json["status"] == "completed"
+        assert comp0_json["completed_at"] is not None
+        assert len([a for a in comp0_json["artifacts"] if a["artifact_name"] == "checkpoint.pt"]) == 1
+
+        # Duplicate /complete from Rank 0 rejected with 409
+        dup0 = await client.post(
+            f"/api/v1/jobs/{job_id}/complete",
+            json={
+                "worker_id": w0_id,
+                "status": "completed",
+                "phase_timings": {"t_download": 0.0, "t_setup": 0.0, "t_train": 0.0, "t_upload": 0.0},
+            },
+            headers=alice_h,
+        )
+        assert dup0.status_code == 409
+        assert dup0.json()["code"] == "JOB_ALREADY_TERMINAL"
+
+        # Input archive cleaned up once all ranks completed; output preserved
+        with pytest.raises(StorageServiceError) as gone:
+            storage.get_object_metadata(input_key)
+        assert gone.value.status_code == 404
+        assert storage.get_object_metadata(out_key).size_bytes == len(out_bytes)
+
+        detail = (await client.get(f"/api/v1/jobs/{job_id}", headers=bob_h)).json()
+        assert [w["status"] for w in detail["workers"]] == ["completed", "completed"]
+        events = (await client.get(f"/api/v1/jobs/{job_id}/events", headers=bob_h)).json()["events"]
+        assert any(ev["message"] == "rank0 warmup" and ev["worker_rank"] == 0 for ev in events)
+        assert any(ev["message"] == "rank1 synced" and ev["worker_rank"] == 1 for ev in events)
+    finally:
+        for key in s3_keys:
+            storage.delete_object(key)
+
+
+@pytest.mark.asyncio
+async def test_distributed_single_peer_rejection_cancels_all_and_cleans_s3(
+    client: httpx.AsyncClient,
+) -> None:
+    alice = await register_user(client, "Alice Rej", "ddp-rej-a@aether.dev")
+    charlie = await register_user(client, "Charlie Rej", "ddp-rej-c@aether.dev")
+    bob = await register_user(client, "Bob Rej", "ddp-rej-b@aether.dev")
+    alice_h = auth_headers(alice["token"])
+    charlie_h = auth_headers(charlie["token"])
+    bob_h = auth_headers(bob["token"])
+
+    w0_id = await _register_worker(client, alice_h, worker_name="rej-0", advertised_host="100.64.1.10")
+    w1_id = await _register_worker(client, charlie_h, worker_name="rej-1", advertised_host="100.64.1.11")
+    await _become_friends(client, bob_h, alice["aether_id"], alice_h)
+    await _become_friends(client, bob_h, charlie["aether_id"], charlie_h)
+
+    zip_bytes, zip_sha256 = _build_zip_bytes({"train.py": "print('reject')\n"})
+    storage = StorageService.from_settings()
+    s3_keys: list[str] = []
+
+    try:
+        created = (
+            await client.post(
+                "/api/v1/jobs",
+                json={
+                    "job_name": "ddp-reject-quorum",
+                    "target_worker_ids": [w0_id, w1_id],
+                    "training_mode": "distributed",
+                    "ddp_backend": "auto",
+                    "entry_file": "train.py",
+                    "configuration": {},
+                    "archive_filename": "rej_ddp.zip",
+                    "archive_sha256": zip_sha256,
+                    "archive_size_bytes": len(zip_bytes),
+                },
+                headers=bob_h,
+            )
+        ).json()
+        job_id = created["job"]["job_id"]
+        s3_keys.append(created["storage_key"])
+        assert httpx.put(created["upload_url"], content=zip_bytes, timeout=10.0).status_code in {200, 204}
+        assert (await client.post(f"/api/v1/jobs/{job_id}/upload-complete", headers=bob_h)).status_code == 200
+
+        # Peer 1 approves -> Peer 2 rejects -> immediate fail-fast + S3 purge
+        assert (
+            await client.post(f"/api/v1/jobs/{job_id}/respond", json={"decision": "approved"}, headers=alice_h)
+        ).json()["status"] == "pending_approval"
+
+        rej = await client.post(
+            f"/api/v1/jobs/{job_id}/respond",
+            json={"decision": "rejected"},
+            headers=charlie_h,
+        )
+        assert rej.status_code == 200, rej.text
+        detail = (await client.get(f"/api/v1/jobs/{job_id}", headers=bob_h)).json()
+        assert detail["status"] == "rejected"
+        assert detail["completed_at"] is not None
+        assert detail["approvals"][1]["decision"] == "rejected"
+        assert [w["status"] for w in detail["workers"]] == ["rejected", "rejected"]
+
+        with pytest.raises(StorageServiceError) as err:
+            storage.get_object_metadata(created["storage_key"])
+        assert err.value.status_code == 404
+    finally:
+        for key in s3_keys:
+            storage.delete_object(key)
+
+
+@pytest.mark.asyncio
+async def test_distributed_rank_failure_and_worker_lost_cancels_sibling(
+    client: httpx.AsyncClient,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    alice = await register_user(client, "Alice Fail", "ddp-fail-a@aether.dev")
+    charlie = await register_user(client, "Charlie Fail", "ddp-fail-c@aether.dev")
+    bob = await register_user(client, "Bob Fail", "ddp-fail-b@aether.dev")
+    alice_h = auth_headers(alice["token"])
+    charlie_h = auth_headers(charlie["token"])
+    bob_h = auth_headers(bob["token"])
+
+    w0_id = await _register_worker(client, alice_h, worker_name="fail-0", advertised_host="100.64.2.10")
+    w1_id = await _register_worker(client, charlie_h, worker_name="fail-1", advertised_host="100.64.2.11")
+    await _become_friends(client, bob_h, alice["aether_id"], alice_h)
+    await _become_friends(client, bob_h, charlie["aether_id"], charlie_h)
+
+    zip_bytes, zip_sha256 = _build_zip_bytes({"train.py": "print('fail propagation')\n"})
+    storage = StorageService.from_settings()
+    s3_keys: list[str] = []
+
+    try:
+        # (a) Rank 1 fails mid-run -> Rank 0 marked cancelling + signals stop via heartbeat and /events
+        c1 = (
+            await client.post(
+                "/api/v1/jobs",
+                json={
+                    "job_name": "ddp-rank1-fail",
+                    "target_worker_ids": [w0_id, w1_id],
+                    "training_mode": "distributed",
+                    "ddp_backend": "gloo",
+                    "entry_file": "train.py",
+                    "configuration": {},
+                    "archive_filename": "fail1.zip",
+                    "archive_sha256": zip_sha256,
+                    "archive_size_bytes": len(zip_bytes),
+                },
+                headers=bob_h,
+            )
+        ).json()
+        jid1 = c1["job"]["job_id"]
+        s3_keys.append(c1["storage_key"])
+        assert httpx.put(c1["upload_url"], content=zip_bytes, timeout=10.0).status_code in {200, 204}
+        assert (await client.post(f"/api/v1/jobs/{jid1}/upload-complete", headers=bob_h)).status_code == 200
+        assert (await client.post(f"/api/v1/jobs/{jid1}/respond", json={"decision": "approved"}, headers=alice_h)).status_code == 200
+        assert (await client.post(f"/api/v1/jobs/{jid1}/respond", json={"decision": "approved"}, headers=charlie_h)).status_code == 200
+        assert (await client.post(f"/api/v1/workers/{w0_id}/jobs/claim", headers=alice_h)).status_code == 200
+        assert (await client.post(f"/api/v1/workers/{w1_id}/jobs/claim", headers=charlie_h)).status_code == 200
+
+        fail1 = await client.post(
+            f"/api/v1/jobs/{jid1}/complete",
+            json={
+                "worker_id": w1_id,
+                "status": "failed",
+                "phase_timings": {"t_download": 0.1, "t_setup": 0.1, "t_train": 0.3, "t_upload": 0.0},
+                "cuda_oom_detected": True,
+                "error_message": "Rank 1 CUDA OOM",
+            },
+            headers=charlie_h,
+        )
+        assert fail1.status_code == 200, fail1.text
+
+        detail1 = (await client.get(f"/api/v1/jobs/{jid1}", headers=bob_h)).json()
+        assert detail1["status"] == "failed"
+        assert detail1["workers"][0]["status"] == "cancelling"
+        assert detail1["workers"][1]["status"] == "failed"
+
+        hb0 = await client.post(
+            f"/api/v1/workers/{w0_id}/heartbeat",
+            json={"gpu_devices": [], "status": "online"},
+            headers=alice_h,
+        )
+        assert hb0.status_code == 200
+        assert jid1 in hb0.json()["cancelling_job_ids"]
+
+        ev0 = await client.post(
+            f"/api/v1/jobs/{jid1}/events",
+            json={"worker_id": w0_id, "events": [{"event_type": "log", "message": "aborting"}]},
+            headers=alice_h,
+        )
+        assert ev0.status_code == 200
+        assert ev0.json()["should_stop"] is True
+
+        comp0_stop = await client.post(
+            f"/api/v1/jobs/{jid1}/complete",
+            json={
+                "worker_id": w0_id,
+                "status": "stopped",
+                "phase_timings": {"t_download": 0.1, "t_setup": 0.1, "t_train": 0.3, "t_upload": 0.0},
+                "error_message": "Sibling aborted cleanly",
+            },
+            headers=alice_h,
+        )
+        assert comp0_stop.status_code == 200
+        after1 = (await client.get(f"/api/v1/jobs/{jid1}", headers=bob_h)).json()
+        assert after1["error_message"] == "Rank 1 CUDA OOM"
+        assert [w["status"] for w in after1["workers"]] == ["stopped", "failed"]
+
+        # (b) Rank 0 goes stale in sweep_stale_jobs_and_workers -> Rank 1 marked cancelling
+        c2 = (
+            await client.post(
+                "/api/v1/jobs",
+                json={
+                    "job_name": "ddp-rank0-stale",
+                    "target_worker_ids": [w0_id, w1_id],
+                    "training_mode": "distributed",
+                    "ddp_backend": "nccl",
+                    "entry_file": "train.py",
+                    "configuration": {},
+                    "archive_filename": "fail2.zip",
+                    "archive_sha256": zip_sha256,
+                    "archive_size_bytes": len(zip_bytes),
+                },
+                headers=bob_h,
+            )
+        ).json()
+        jid2 = c2["job"]["job_id"]
+        s3_keys.append(c2["storage_key"])
+        assert httpx.put(c2["upload_url"], content=zip_bytes, timeout=10.0).status_code in {200, 204}
+        assert (await client.post(f"/api/v1/jobs/{jid2}/upload-complete", headers=bob_h)).status_code == 200
+        assert (await client.post(f"/api/v1/jobs/{jid2}/respond", json={"decision": "approved"}, headers=alice_h)).status_code == 200
+        assert (await client.post(f"/api/v1/jobs/{jid2}/respond", json={"decision": "approved"}, headers=charlie_h)).status_code == 200
+        assert (await client.post(f"/api/v1/workers/{w0_id}/jobs/claim", headers=alice_h)).status_code == 200
+        assert (await client.post(f"/api/v1/workers/{w1_id}/jobs/claim", headers=charlie_h)).status_code == 200
+
+        async with db_session_factory() as db:
+            from sqlalchemy import select
+            w0 = await db.scalar(select(Worker).where(Worker.worker_id == UUID(w0_id)))
+            assert w0 is not None
+            w0.last_seen = datetime.now(UTC) - timedelta(hours=2)
+            await db.commit()
+
+        async with db_session_factory() as db:
+            swept = await sweep_stale_jobs_and_workers(
+                db,
+                storage,
+                heartbeat_timeout_seconds=30,
+                worker_lost_grace_seconds=15,
+            )
+            assert swept == 1
+
+        after2 = (await client.get(f"/api/v1/jobs/{jid2}", headers=bob_h)).json()
+        assert after2["status"] == "failed"
+        assert after2["workers"][0]["status"] == "failed"
+        assert after2["workers"][1]["status"] == "cancelling"
+
+        ev1 = await client.post(
+            f"/api/v1/jobs/{jid2}/events",
+            json={"worker_id": w1_id, "events": [{"event_type": "log", "message": "peer lost"}]},
+            headers=charlie_h,
+        )
+        assert ev1.status_code == 200
+        assert ev1.json()["should_stop"] is True
+    finally:
+        for key in s3_keys:
+            storage.delete_object(key)
+
+
+@pytest.mark.asyncio
+async def test_distributed_validation_and_port_collision_avoidance(
+    client: httpx.AsyncClient,
+) -> None:
+    alice = await register_user(client, "Alice Port", "ddp-port-a@aether.dev")
+    charlie = await register_user(client, "Charlie Port", "ddp-port-c@aether.dev")
+    bob = await register_user(client, "Bob Port", "ddp-port-b@aether.dev")
+    alice_h = auth_headers(alice["token"])
+    charlie_h = auth_headers(charlie["token"])
+    bob_h = auth_headers(bob["token"])
+
+    w0_id = await _register_worker(client, alice_h, worker_name="port-0", advertised_host="100.64.3.10")
+    w1_id = await _register_worker(client, charlie_h, worker_name="port-1", advertised_host="100.64.3.11")
+    await _become_friends(client, bob_h, alice["aether_id"], alice_h)
+    await _become_friends(client, bob_h, charlie["aether_id"], charlie_h)
+
+    zip_bytes, zip_sha256 = _build_zip_bytes({"train.py": "print('validation')\n"})
+    storage = StorageService.from_settings()
+    s3_keys: list[str] = []
+
+    try:
+        # < 2 workers rejected
+        too_few = await client.post(
+            "/api/v1/jobs",
+            json={
+                "job_name": "too-few",
+                "target_worker_ids": [w0_id],
+                "training_mode": "distributed",
+                "entry_file": "train.py",
+                "archive_filename": "v1.zip",
+                "archive_sha256": zip_sha256,
+                "archive_size_bytes": len(zip_bytes),
+            },
+            headers=bob_h,
+        )
+        assert too_few.status_code == 422
+
+        # Duplicate worker IDs rejected
+        dup_workers = await client.post(
+            "/api/v1/jobs",
+            json={
+                "job_name": "dup-workers",
+                "target_worker_ids": [w0_id, w0_id],
+                "training_mode": "distributed",
+                "entry_file": "train.py",
+                "archive_filename": "v2.zip",
+                "archive_sha256": zip_sha256,
+                "archive_size_bytes": len(zip_bytes),
+            },
+            headers=bob_h,
+        )
+        assert dup_workers.status_code == 422
+
+        # Single mode rejects multiple target_worker_ids
+        bad_single = await client.post(
+            "/api/v1/jobs",
+            json={
+                "job_name": "bad-single",
+                "target_worker_ids": [w0_id, w1_id],
+                "training_mode": "single",
+                "entry_file": "train.py",
+                "archive_filename": "v3.zip",
+                "archive_sha256": zip_sha256,
+                "archive_size_bytes": len(zip_bytes),
+            },
+            headers=bob_h,
+        )
+        assert bad_single.status_code == 422
+
+        # min_vram_mb exceeding worker VRAM (3758 MB) rejected with 409 INSUFFICIENT_VRAM
+        low_vram = await client.post(
+            "/api/v1/jobs",
+            json={
+                "job_name": "high-vram",
+                "target_worker_ids": [w0_id, w1_id],
+                "training_mode": "distributed",
+                "entry_file": "train.py",
+                "configuration": {"min_vram_mb": 16000},
+                "archive_filename": "v4.zip",
+                "archive_sha256": zip_sha256,
+                "archive_size_bytes": len(zip_bytes),
+            },
+            headers=bob_h,
+        )
+        assert low_vram.status_code == 409
+        assert low_vram.json()["code"] == "INSUFFICIENT_VRAM"
+
+        # Two concurrent approved distributed jobs get distinct master_port values
+        ports: list[int] = []
+        for idx in range(2):
+            created = (
+                await client.post(
+                    "/api/v1/jobs",
+                    json={
+                        "job_name": f"concurrent-ddp-{idx}",
+                        "target_worker_ids": [w0_id, w1_id],
+                        "training_mode": "distributed",
+                        "ddp_backend": "auto",
+                        "entry_file": "train.py",
+                        "configuration": {},
+                        "archive_filename": f"conc_{idx}.zip",
+                        "archive_sha256": zip_sha256,
+                        "archive_size_bytes": len(zip_bytes),
+                    },
+                    headers=bob_h,
+                )
+            ).json()
+            jid = created["job"]["job_id"]
+            s3_keys.append(created["storage_key"])
+            assert httpx.put(created["upload_url"], content=zip_bytes, timeout=10.0).status_code in {200, 204}
+            assert (await client.post(f"/api/v1/jobs/{jid}/upload-complete", headers=bob_h)).status_code == 200
+            assert (await client.post(f"/api/v1/jobs/{jid}/respond", json={"decision": "approved"}, headers=alice_h)).status_code == 200
+            resp2 = await client.post(f"/api/v1/jobs/{jid}/respond", json={"decision": "approved"}, headers=charlie_h)
+            assert resp2.status_code == 200, resp2.text
+            port = resp2.json()["master_port"]
+            assert 29500 <= port <= 29699
+            ports.append(port)
+
+        assert len(set(ports)) == 2
     finally:
         for key in s3_keys:
             storage.delete_object(key)

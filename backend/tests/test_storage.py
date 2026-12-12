@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
 import httpx
 import pytest
 
+from app.core.config import Settings, get_settings
 from app.services.storage_service import (
     StorageService,
     StorageServiceError,
     compute_sha256,
+    get_storage_service,
 )
 
 
@@ -41,6 +44,9 @@ def test_rustfs_presigned_put_get_and_sha256_roundtrip() -> None:
             "*",
             "http://localhost:5173",
         }
+        cors_rules = storage._internal_client.get_bucket_cors(Bucket=bucket)["CORSRules"]
+        assert "ETag" in cors_rules[0]["ExposeHeaders"]
+        assert "Content-Length" in cors_rules[0]["ExposeHeaders"]
         put_resp = httpx.put(
             put_url,
             content=payload,
@@ -74,3 +80,86 @@ def test_rustfs_presigned_put_get_and_sha256_roundtrip() -> None:
         storage.get_object_metadata(object_key)
     assert exc_info.value.status_code == 404
     assert exc_info.value.code == "ARTIFACT_NOT_FOUND"
+
+
+def test_presigned_urls_use_public_endpoint_while_server_ops_use_internal() -> None:
+    cfg = Settings(
+        s3_endpoint_url="http://127.0.0.1:9000",
+        s3_public_endpoint_url="http://100.64.0.10:9000/",
+    )
+    assert cfg.effective_s3_public_endpoint_url == "http://100.64.0.10:9000"
+
+    storage = StorageService.from_settings(cfg)
+    assert storage.endpoint_url == "http://127.0.0.1:9000"
+    assert storage.public_endpoint_url == "http://100.64.0.10:9000"
+
+    bucket = storage.ensure_bucket_exists()
+    object_key = f"phase4a-tests/{uuid4().hex}/split-endpoint.bin"
+    payload = b"aether-cross-machine-s3-payload-" + (b"\xaa\xbb" * 128)
+    expected_sha256 = compute_sha256(payload)
+
+    put_url = storage.generate_presigned_put_url(object_key, expires_in=300)
+    get_url = storage.generate_presigned_get_url(object_key, expires_in=300)
+
+    for url in (put_url, get_url):
+        parsed = urlparse(url)
+        query = parse_qs(parsed.query)
+        assert parsed.scheme == "http"
+        assert parsed.netloc == "100.64.0.10:9000"
+        assert parsed.path == f"/{bucket}/{object_key}"
+        assert query.get("X-Amz-Algorithm") == ["AWS4-HMAC-SHA256"]
+        assert query.get("X-Amz-Signature") and len(query["X-Amz-Signature"][0]) == 64
+        assert "host" in query.get("X-Amz-SignedHeaders", [])
+
+    # Server-side operations still talk to internal 127.0.0.1:9000 endpoint cleanly.
+    try:
+        storage._internal_client.put_object(Bucket=bucket, Key=object_key, Body=payload)
+        meta = storage.get_object_metadata(object_key)
+        assert meta.size_bytes == len(payload)
+        check = storage.verify_object_sha256(object_key, expected_sha256)
+        assert check.matches is True
+        assert check.actual_sha256 == expected_sha256
+    finally:
+        deleted = storage.delete_prefix(f"phase4a-tests/")
+        assert deleted >= 0
+
+    with pytest.raises(StorageServiceError) as exc_info:
+        storage.get_object_metadata(object_key)
+    assert exc_info.value.status_code == 404
+
+
+def test_public_s3_endpoint_falls_back_when_none_or_blank_and_cache_resets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    none_cfg = Settings(
+        s3_endpoint_url="http://127.0.0.1:9000/",
+        s3_public_endpoint_url=None,
+    )
+    blank_cfg = Settings(
+        s3_endpoint_url="http://127.0.0.1:9000/",
+        s3_public_endpoint_url="   ",
+    )
+    assert none_cfg.effective_s3_public_endpoint_url == "http://127.0.0.1:9000"
+    assert blank_cfg.effective_s3_public_endpoint_url == "http://127.0.0.1:9000"
+
+    fallback_storage = StorageService.from_settings(blank_cfg)
+    put_url = urlparse(fallback_storage.generate_presigned_put_url("phase4a/fallback.bin"))
+    get_url = urlparse(fallback_storage.generate_presigned_get_url("phase4a/fallback.bin"))
+    assert put_url.netloc == "127.0.0.1:9000"
+    assert get_url.netloc == "127.0.0.1:9000"
+
+    try:
+        monkeypatch.setenv("S3_ENDPOINT_URL", "http://127.0.0.1:9000")
+        monkeypatch.setenv("S3_PUBLIC_ENDPOINT_URL", "http://192.168.1.42:9000")
+        get_settings.cache_clear()
+        get_storage_service.cache_clear()
+
+        cached_storage = get_storage_service()
+        assert cached_storage is get_storage_service()
+        assert cached_storage.public_endpoint_url == "http://192.168.1.42:9000"
+        assert urlparse(cached_storage.generate_presigned_put_url("phase4a/cache.bin")).netloc == "192.168.1.42:9000"
+    finally:
+        monkeypatch.delenv("S3_PUBLIC_ENDPOINT_URL", raising=False)
+        monkeypatch.delenv("S3_ENDPOINT_URL", raising=False)
+        get_settings.cache_clear()
+        get_storage_service.cache_clear()

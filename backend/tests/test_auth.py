@@ -9,6 +9,7 @@ import httpx
 import pytest
 from sqlalchemy.exc import IntegrityError
 
+from app.core.config import get_settings
 from app.core.database import Base, get_db
 from app.core.security import create_access_token, decode_access_token, hash_password, verify_password
 from app.main import create_app
@@ -212,3 +213,39 @@ async def test_auth_lifecycle_and_cors() -> None:
             headers={"Authorization": f"Bearer {token}"},
         )
         assert me_unrevoked.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_configurable_cors_origins_and_regex(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    try:
+        monkeypatch.setenv(
+            "CORS_ORIGINS",
+            "http://localhost:5173,http://192.168.1.25:5173,file://,null",
+        )
+        monkeypatch.setenv(
+            "CORS_ORIGIN_REGEX",
+            r"^https?://100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+(:\d+)?$",
+        )
+        get_settings.cache_clear()
+        app = create_app()
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8000") as client:
+            for origin in (
+                "http://192.168.1.25:5173",
+                "http://100.64.0.10:5173",
+                "file://",
+                "null",
+            ):
+                res = await client.get("/health", headers={"Origin": origin})
+                assert res.status_code == 200
+                assert res.headers.get("access-control-allow-origin") == origin
+
+            denied = await client.get("/health", headers={"Origin": "https://evil.example"})
+            assert denied.status_code == 200
+            assert "access-control-allow-origin" not in denied.headers
+    finally:
+        monkeypatch.delenv("CORS_ORIGINS", raising=False)
+        monkeypatch.delenv("CORS_ORIGIN_REGEX", raising=False)
+        get_settings.cache_clear()
