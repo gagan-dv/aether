@@ -415,9 +415,11 @@ async function cmdLaunch(flags) {
     );
   }
 
+  const downloadDir = path.join(paths.runtimeDir, 'downloads');
   fs.mkdirSync(paths.logsDir, { recursive: true });
   fs.mkdirSync(paths.profileDir, { recursive: true });
   fs.mkdirSync(paths.evidenceDir, { recursive: true });
+  fs.mkdirSync(downloadDir, { recursive: true });
 
   const state = {
     runId: paths.safeId,
@@ -428,6 +430,7 @@ async function cmdLaunch(flags) {
     db: { dbName: paths.dbName },
     evidenceDir: paths.evidenceDir,
     runtimeDir: paths.runtimeDir,
+    downloadDir,
     profileDir: paths.profileDir,
   };
 
@@ -515,6 +518,7 @@ async function cmdLaunch(flags) {
       ...process.env,
       VITE_DEV_SERVER_URL: `${state.urls.vite}/`,
       VITE_API_BASE_URL: state.urls.api,
+      AETHER_DOWNLOAD_DIR: downloadDir,
     };
     delete electronEnv.ELECTRON_RUN_AS_NODE;
 
@@ -748,6 +752,91 @@ async function cmdFill(flags) {
         filled: true,
         role: node.role?.value,
         name: node.name?.value,
+      }),
+    );
+  } finally {
+    cdp.close();
+  }
+}
+
+async function cmdUploadFile(flags) {
+  if (!flags.path) {
+    throw new Error('Missing --path "<file path>"');
+  }
+  const absPath = path.resolve(String(flags.path));
+  if (!fs.existsSync(absPath)) {
+    throw new Error(`File not found: ${absPath}`);
+  }
+  const selector = String(flags.selector || 'input[type="file"]');
+  const { state } = readState(flags.run);
+  const cdp = await openPageCdp(state);
+  try {
+    await cdp.send('DOM.enable', {});
+    const { root } = await cdp.send('DOM.getDocument', { depth: -1 });
+    const { nodeId } = await cdp.send('DOM.querySelector', {
+      nodeId: root.nodeId,
+      selector,
+    });
+    if (!nodeId) {
+      throw new Error(`File input not found for selector "${selector}"`);
+    }
+    await cdp.send('DOM.setFileInputFiles', {
+      nodeId,
+      files: [absPath],
+    });
+    console.log(JSON.stringify({ uploaded: true, selector, path: absPath }));
+  } finally {
+    cdp.close();
+  }
+}
+
+async function cmdSelectOption(flags) {
+  if (!flags.name || flags.value === undefined) {
+    throw new Error('Missing --name "<accessible name>" and --value "<option value or label>"');
+  }
+  const { state } = readState(flags.run);
+  const cdp = await openPageCdp(state);
+  try {
+    const { node, objectId } = await resolveAccessibleNode(
+      cdp,
+      typeof flags.role === 'string' ? flags.role : 'combobox',
+      String(flags.name),
+      Boolean(flags.exact),
+    );
+    const wanted = String(flags.value);
+    const res = await cdp.send('Runtime.callFunctionOn', {
+      objectId,
+      returnByValue: true,
+      functionDeclaration: `function (targetValue) {
+        const opts = Array.from(this.options || []);
+        const match = opts.find((o) => o.value === targetValue)
+          || opts.find((o) => o.text.includes(targetValue));
+        if (!match) {
+          return { ok: false, options: opts.map((o) => ({ value: o.value, text: o.text })) };
+        }
+        const proto = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');
+        if (proto && proto.set) {
+          proto.set.call(this, match.value);
+        } else {
+          this.value = match.value;
+        }
+        this.dispatchEvent(new Event('input', { bubbles: true }));
+        this.dispatchEvent(new Event('change', { bubbles: true }));
+        return { ok: true, value: match.value, text: match.text };
+      }`,
+      arguments: [{ value: wanted }],
+    });
+    const out = res?.result?.value;
+    if (!out?.ok) {
+      throw new Error(`Option "${wanted}" not found in select "${flags.name}": ${JSON.stringify(out?.options || [])}`);
+    }
+    console.log(
+      JSON.stringify({
+        selected: true,
+        role: node.role?.value,
+        name: node.name?.value,
+        value: out.value,
+        text: out.text,
       }),
     );
   } finally {
@@ -993,7 +1082,7 @@ async function main() {
 
   if (!cmd || cmd === '--help' || cmd === 'help') {
     console.log(
-      'Usage: aether-ctl.mjs <launch|doctor|snapshot|screenshot|click|fill|reload|wait-for|db-query|api|worker-start|worker-stop|cleanup> [flags]',
+      'Usage: aether-ctl.mjs <launch|doctor|snapshot|screenshot|click|fill|upload-file|select-option|reload|wait-for|db-query|api|worker-start|worker-stop|cleanup> [flags]',
     );
     return;
   }
@@ -1004,6 +1093,8 @@ async function main() {
   if (cmd === 'screenshot') return cmdScreenshot(flags);
   if (cmd === 'click') return cmdClick(flags);
   if (cmd === 'fill') return cmdFill(flags);
+  if (cmd === 'upload-file') return cmdUploadFile(flags);
+  if (cmd === 'select-option') return cmdSelectOption(flags);
   if (cmd === 'reload') return cmdReload(flags);
   if (cmd === 'wait-for') return cmdWaitFor(flags);
   if (cmd === 'db-query') return cmdDbQuery(flags);

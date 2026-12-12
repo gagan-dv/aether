@@ -13,6 +13,7 @@ import { CopyIdControl } from './CopyIdControl';
 interface SidebarProps {
   user: User;
   activeNav: ActiveNavId;
+  pendingApprovalCount?: number;
   onSelectNav: (nav: ActiveNavId) => void;
   onLogout: () => void;
   isLoggingOut: boolean;
@@ -30,17 +31,23 @@ type SidebarNavItem =
 const NAV_ITEMS: SidebarNavItem[] = [
   { id: 'home', label: 'Home', enabled: true, icon: Home },
   { id: 'peers', label: 'Peers & GPUs', enabled: true, icon: Network },
-  { id: 'jobs', label: 'Jobs', enabled: false, icon: Activity },
+  { id: 'jobs', label: 'Jobs', enabled: true, icon: Activity },
   { id: 'settings', label: 'Settings', enabled: false, icon: Settings },
 ];
 
 export function Sidebar({
   user,
   activeNav,
+  pendingApprovalCount = 0,
   onSelectNav,
   onLogout,
   isLoggingOut,
 }: SidebarProps) {
+  const activeIndex = Math.max(
+    0,
+    NAV_ITEMS.findIndex((item) => item.id === activeNav),
+  );
+
   return (
     <aside className="sidebar" aria-label="Primary navigation">
       <div>
@@ -53,6 +60,11 @@ export function Sidebar({
         </div>
 
         <nav className="sidebar-nav">
+          <div
+            className="nav-active-pill"
+            style={{ transform: `translateY(${activeIndex * 46}px)` }}
+            aria-hidden="true"
+          />
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const isActive = item.id === activeNav;
@@ -80,6 +92,13 @@ export function Sidebar({
                 </span>
                 {!item.enabled ? (
                   <span className="nav-soon-pill">Soon</span>
+                ) : item.id === 'jobs' && pendingApprovalCount > 0 ? (
+                  <span
+                    className="nav-count-pill mono-data"
+                    title={`${pendingApprovalCount} incoming job${pendingApprovalCount === 1 ? '' : 's'} awaiting approval`}
+                  >
+                    {pendingApprovalCount}
+                  </span>
                 ) : null}
               </button>
             );

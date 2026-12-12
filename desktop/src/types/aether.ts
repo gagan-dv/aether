@@ -2,7 +2,7 @@ export type AppScreen = 'login' | 'register' | 'home';
 
 export type SidebarNavId = 'home' | 'peers' | 'jobs' | 'settings';
 
-export type ActiveNavId = 'home' | 'peers';
+export type ActiveNavId = 'home' | 'peers' | 'jobs';
 
 export interface User {
   id: string;
@@ -138,6 +138,7 @@ export type PeerAvailability = 'available' | 'in_use' | 'offline';
 
 export interface PeerGpu {
   id: string;
+  worker_id: string;
   worker_name: string;
   owner_name: string;
   owner_aether_id: string;
@@ -149,25 +150,165 @@ export interface PeerGpu {
   last_seen: string;
 }
 
-export type TrainingMode = 'single' | 'ddp';
+export type TrainingMode = 'single' | 'distributed';
 
-export type JobStatus = 'running' | 'completed' | 'stopped' | 'failed';
+export type JobStatus =
+  | 'pending'
+  | 'approved'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'rejected'
+  | 'stopped';
 
-export interface TrainingJob {
-  id: string;
+export type ApprovalDecision = 'pending' | 'approved' | 'rejected';
+
+export type JobRespondDecision = 'approved' | 'rejected';
+
+export interface PhaseTimings {
+  t_download: number;
+  t_setup: number;
+  t_train: number;
+  t_upload: number;
+}
+
+export interface JobArtifact {
+  artifact_id: string;
+  artifact_name: string;
+  artifact_type: string;
+  storage_key: string;
+  file_hash: string;
+  size_bytes: number;
+  uploaded_at: string;
+  download_url: string | null;
+}
+
+export interface JobApproval {
+  approval_id: string;
+  worker_id: string;
+  approver_user_id: string;
+  decision: ApprovalDecision;
+  decided_at: string | null;
+}
+
+export interface JobWorkerAssignment {
+  job_worker_id: string;
+  worker_id: string;
+  worker_rank: number;
+  status: string;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface JobSummary {
+  job_id: string;
   job_name: string;
+  entry_file: string;
   training_mode: TrainingMode;
+  world_size: number;
   status: JobStatus;
-  timestamp: string;
-  gpu_summary: string;
+  sender_user_id: string;
+  sender_name: string;
+  sender_aether_id: string;
+  approver_user_id: string | null;
+  approver_name: string | null;
+  approver_aether_id: string | null;
+  target_worker_id: string | null;
+  target_worker_name: string | null;
+  target_gpu_name: string | null;
+  approval_decision: ApprovalDecision | null;
+  upload_verified: boolean;
+  created_at: string;
+  completed_at: string | null;
+}
+
+export interface JobDetail extends JobSummary {
+  requirements_file: string | null;
+  configuration: Record<string, unknown>;
+  runtime_metadata: Record<string, unknown>;
+  phase_timings: PhaseTimings | null;
+  cuda_oom_detected: boolean;
+  error_message: string | null;
+  approval: JobApproval | null;
+  worker_assignment: JobWorkerAssignment | null;
+  artifacts: JobArtifact[];
+}
+
+export interface JobsListSnapshot {
+  sent_jobs: JobSummary[];
+  received_jobs: JobSummary[];
+}
+
+export interface CreateJobPayload {
+  job_name: string;
+  target_worker_id: string;
+  entry_file: string;
+  requirements_file?: string | null;
+  configuration: Record<string, unknown>;
+  archive_filename: string;
+  archive_sha256: string;
+  archive_size_bytes: number;
+}
+
+export interface CreateJobResponse {
+  job: JobDetail;
+  upload_url: string;
+  storage_key: string;
+}
+
+export interface JobEvent {
+  event_id: string;
+  seq: number;
+  worker_id: string | null;
+  event_type: string;
+  message: string;
+  created_at: string;
+}
+
+export interface JobEventsFeed {
+  job_id: string;
+  job_status: JobStatus;
+  events: JobEvent[];
+  has_more: boolean;
+  next_after_event_id: string | null;
+}
+
+export type JobStreamConnectionState =
+  | 'connecting'
+  | 'live'
+  | 'reconnecting'
+  | 'closed';
+
+export interface JobStreamStatusUpdate {
+  status: JobStatus;
+  terminal: boolean;
+  completed_at: string | null;
+}
+
+export interface JobStreamHandlers {
+  onEvent?: (event: JobEvent) => void;
+  onStatus?: (update: JobStreamStatusUpdate) => void;
+  onConnectionChange?: (state: JobStreamConnectionState) => void;
+  onError?: (message: string) => void;
 }
 
 export interface HomeDashboardSnapshot {
   local_gpu: LocalGpuTelemetry;
   peer_gpus: PeerGpu[];
-  recent_jobs: TrainingJob[];
+  recent_jobs: JobSummary[];
+  pending_approval_count: number;
 }
 
 export interface ApiFieldValidation {
-  field?: 'name' | 'email' | 'password' | 'confirmPassword' | 'aether_id';
+  field?:
+    | 'name'
+    | 'email'
+    | 'password'
+    | 'confirmPassword'
+    | 'aether_id'
+    | 'job_name'
+    | 'target_worker_id'
+    | 'entry_file'
+    | 'requirements_file'
+    | 'archive_filename';
 }

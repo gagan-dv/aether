@@ -37,11 +37,12 @@ async def register_local_worker(
     payload: WorkerRegisterRequest,
     auth: tuple[User, TokenClaims] = Depends(require_auth),
     db: AsyncSession = Depends(get_db),
+    storage: StorageService = Depends(get_storage_service),
 ) -> WorkerResponse:
     """Idempotently register or refresh an owned worker and its GPUs."""
     user, _claims = auth
     timeout = get_settings().worker_heartbeat_timeout_seconds
-    return await register_worker(db, user, payload, timeout)
+    return await register_worker(db, user, payload, timeout, storage=storage)
 
 
 @workers_router.post("/{worker_id}/heartbeat", response_model=WorkerHeartbeatResponse)
@@ -50,11 +51,12 @@ async def heartbeat_worker(
     payload: WorkerHeartbeatRequest,
     auth: tuple[User, TokenClaims] = Depends(require_auth),
     db: AsyncSession = Depends(get_db),
+    storage: StorageService = Depends(get_storage_service),
 ) -> WorkerHeartbeatResponse:
     """Update worker last_seen and live GPU metrics, returning authoritative sharing_enabled."""
     user, _claims = auth
     timeout = get_settings().worker_heartbeat_timeout_seconds
-    return await record_worker_heartbeat(db, user, worker_id, payload, timeout)
+    return await record_worker_heartbeat(db, user, worker_id, payload, timeout, storage=storage)
 
 
 @workers_router.patch("/{worker_id}/sharing", response_model=WorkerResponse)
@@ -63,11 +65,19 @@ async def toggle_worker_sharing(
     payload: WorkerSharingUpdate,
     auth: tuple[User, TokenClaims] = Depends(require_auth),
     db: AsyncSession = Depends(get_db),
+    storage: StorageService = Depends(get_storage_service),
 ) -> WorkerResponse:
     """Toggle sharing_enabled on an owned worker."""
     user, _claims = auth
     timeout = get_settings().worker_heartbeat_timeout_seconds
-    return await set_worker_sharing(db, user, worker_id, payload.sharing_enabled, timeout)
+    return await set_worker_sharing(
+        db,
+        user,
+        worker_id,
+        payload.sharing_enabled,
+        timeout,
+        storage=storage,
+    )
 
 
 @workers_router.get("/me", response_model=MyWorkersResponse)

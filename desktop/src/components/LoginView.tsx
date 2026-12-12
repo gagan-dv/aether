@@ -2,6 +2,7 @@ import { useState, type FormEvent } from 'react';
 import { AlertCircle, Loader2 } from 'lucide-react';
 import { ApiError, api } from '../services/api';
 import type { AuthResponse } from '../types/aether';
+import { trackCardSpotlight } from '../utils/spotlight';
 import { BrandMark } from './BrandMark';
 
 interface LoginViewProps {
@@ -99,7 +100,11 @@ export function LoginView({
 
   return (
     <main className="auth-stage">
-      <section className="auth-plate" aria-label="Node sign in">
+      <section
+        className="auth-plate"
+        onMouseMove={trackCardSpotlight}
+        aria-label="Node sign in"
+      >
         <div className="auth-brand-row">
           <div className="brand-lockup">
             <BrandMark />

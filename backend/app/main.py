@@ -1,14 +1,69 @@
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
+import logging
+
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import get_settings
+from app.core.database import get_session_factory
 from app.core.exceptions import AppServiceError
 from app.routers.auth import router as auth_router
 from app.routers.friends import router as friends_router
 from app.routers.jobs import router as jobs_router
 from app.routers.workers import gpus_router, workers_router
 from app.schemas.auth import HealthResponse
+from app.services.job_lifecycle import sweep_stale_jobs_and_workers
+from app.services.storage_service import StorageServiceError, get_storage_service
+
+logger = logging.getLogger("aether.control_plane")
+
+
+@asynccontextmanager
+async def _app_lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Ensure bucket CORS at startup and periodically sweep stale jobs/orphan artifacts."""
+    settings = get_settings()
+    storage = get_storage_service()
+    try:
+        await asyncio.to_thread(storage.ensure_bucket_exists)
+    except (StorageServiceError, OSError) as exc:
+        logger.warning("RustFS bucket/CORS startup check deferred: %s", exc)
+
+    stop_event = asyncio.Event()
+
+    async def _sweeper_loop() -> None:
+        session_factory = get_session_factory()
+        interval = max(2, settings.job_sweeper_interval_seconds)
+        while not stop_event.is_set():
+            try:
+                async with session_factory() as db:
+                    await sweep_stale_jobs_and_workers(
+                        db,
+                        storage,
+                        heartbeat_timeout_seconds=settings.worker_heartbeat_timeout_seconds,
+                        worker_lost_grace_seconds=settings.worker_lost_grace_seconds,
+                        approved_offline_grace_seconds=settings.approved_offline_grace_seconds,
+                        abandoned_upload_ttl_seconds=settings.abandoned_upload_ttl_seconds,
+                    )
+            except (SQLAlchemyError, StorageServiceError, OSError) as exc:
+                logger.warning("Background job staleness sweep failed: %s", exc)
+
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=interval)
+            except TimeoutError:
+                continue
+
+    sweeper_task = asyncio.create_task(_sweeper_loop(), name="aether-job-staleness-sweeper")
+    try:
+        yield
+    finally:
+        stop_event.set()
+        sweeper_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await sweeper_task
 
 
 def create_app() -> FastAPI:
@@ -18,6 +73,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title=settings.app_name,
         version="0.1.0",
+        lifespan=_app_lifespan,
     )
 
     app.add_middleware(

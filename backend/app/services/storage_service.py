@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
 import hashlib
 from typing import Any
 
@@ -69,6 +70,7 @@ class StorageService:
         self.endpoint_url = endpoint_url
         self.bucket_name = bucket_name
         self.region_name = region_name
+        self._ensured_buckets: set[str] = set()
         self.client: BaseClient = client or boto3.client(
             "s3",
             endpoint_url=endpoint_url,
@@ -106,12 +108,42 @@ class StorageService:
             )
         return cleaned
 
-    def ensure_bucket_exists(self, bucket: str | None = None) -> str:
-        """Create the target S3 bucket idempotently if it does not already exist."""
+    def ensure_bucket_cors(self, bucket: str | None = None) -> None:
+        """Configure bucket CORS so Vite/Electron can PUT/GET/HEAD presigned URLs directly."""
         target = self._target_bucket(bucket)
+        cors_configuration = {
+            "CORSRules": [
+                {
+                    "AllowedHeaders": ["*"],
+                    "AllowedMethods": ["GET", "PUT", "HEAD"],
+                    "AllowedOrigins": ["*"],
+                    "ExposeHeaders": ["ETag"],
+                    "MaxAgeSeconds": 3600,
+                }
+            ]
+        }
+        try:
+            self.client.put_bucket_cors(Bucket=target, CORSConfiguration=cors_configuration)
+        except (ClientError, BotoCoreError) as exc:
+            raise StorageServiceError(
+                status_code=502,
+                message=f"Unable to configure CORS on S3 bucket '{target}': {exc}",
+                code="STORAGE_BUCKET_CORS_FAILED",
+            ) from exc
+
+    def ensure_bucket_exists(
+        self,
+        bucket: str | None = None,
+        *,
+        force: bool = False,
+    ) -> str:
+        """Create the target S3 bucket idempotently and apply browser/Electron CORS rules."""
+        target = self._target_bucket(bucket)
+        if not force and target in self._ensured_buckets:
+            return target
+        bucket_missing = False
         try:
             self.client.head_bucket(Bucket=target)
-            return target
         except ClientError as exc:
             code = _error_code(exc)
             http_status = int(exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0))
@@ -121,6 +153,7 @@ class StorageService:
                     message=f"Unable to inspect S3 bucket '{target}': {exc}",
                     code="STORAGE_BUCKET_CHECK_FAILED",
                 ) from exc
+            bucket_missing = True
         except BotoCoreError as exc:
             raise StorageServiceError(
                 status_code=502,
@@ -128,28 +161,32 @@ class StorageService:
                 code="STORAGE_CONNECTION_ERROR",
             ) from exc
 
-        create_kwargs: dict[str, Any] = {"Bucket": target}
-        if self.region_name and self.region_name != "us-east-1":
-            create_kwargs["CreateBucketConfiguration"] = {
-                "LocationConstraint": self.region_name
-            }
+        if bucket_missing:
+            create_kwargs: dict[str, Any] = {"Bucket": target}
+            if self.region_name and self.region_name != "us-east-1":
+                create_kwargs["CreateBucketConfiguration"] = {
+                    "LocationConstraint": self.region_name
+                }
 
-        try:
-            self.client.create_bucket(**create_kwargs)
-        except ClientError as exc:
-            code = _error_code(exc)
-            if code not in {"BucketAlreadyOwnedByYou", "BucketAlreadyExists"}:
+            try:
+                self.client.create_bucket(**create_kwargs)
+            except ClientError as exc:
+                code = _error_code(exc)
+                if code not in {"BucketAlreadyOwnedByYou", "BucketAlreadyExists"}:
+                    raise StorageServiceError(
+                        status_code=502,
+                        message=f"Unable to create S3 bucket '{target}': {exc}",
+                        code="STORAGE_BUCKET_CREATE_FAILED",
+                    ) from exc
+            except BotoCoreError as exc:
                 raise StorageServiceError(
                     status_code=502,
-                    message=f"Unable to create S3 bucket '{target}': {exc}",
-                    code="STORAGE_BUCKET_CREATE_FAILED",
+                    message=f"S3 connection failure creating bucket '{target}': {exc}",
+                    code="STORAGE_CONNECTION_ERROR",
                 ) from exc
-        except BotoCoreError as exc:
-            raise StorageServiceError(
-                status_code=502,
-                message=f"S3 connection failure creating bucket '{target}': {exc}",
-                code="STORAGE_CONNECTION_ERROR",
-            ) from exc
+
+        self.ensure_bucket_cors(target)
+        self._ensured_buckets.add(target)
         return target
 
     def generate_presigned_put_url(
@@ -268,17 +305,84 @@ class StorageService:
                 code="STORAGE_DELETE_FAILED",
             ) from exc
 
+    def delete_prefix(
+        self,
+        prefix: str,
+        *,
+        bucket: str | None = None,
+    ) -> int:
+        """Delete all S3 objects matching a prefix cleanly using paginated batch deletes."""
+        target = self._target_bucket(bucket)
+        cleaned_prefix = self._clean_key(prefix)
+        deleted_count = 0
+        continuation_token: str | None = None
+
+        while True:
+            list_kwargs: dict[str, Any] = {
+                "Bucket": target,
+                "Prefix": cleaned_prefix,
+                "MaxKeys": 1000,
+            }
+            if continuation_token is not None:
+                list_kwargs["ContinuationToken"] = continuation_token
+            try:
+                page = self.client.list_objects_v2(**list_kwargs)
+            except (ClientError, BotoCoreError) as exc:
+                raise StorageServiceError(
+                    status_code=502,
+                    message=f"Failed to list objects under '{cleaned_prefix}' in '{target}': {exc}",
+                    code="STORAGE_LIST_FAILED",
+                ) from exc
+
+            contents = page.get("Contents") or []
+            if contents:
+                keys = [{"Key": str(item["Key"])} for item in contents if item.get("Key")]
+                if keys:
+                    try:
+                        self.client.delete_objects(
+                            Bucket=target,
+                            Delete={"Objects": keys, "Quiet": True},
+                        )
+                    except (ClientError, BotoCoreError) as exc:
+                        raise StorageServiceError(
+                            status_code=502,
+                            message=f"Failed to delete objects under '{cleaned_prefix}' in '{target}': {exc}",
+                            code="STORAGE_DELETE_FAILED",
+                        ) from exc
+                    deleted_count += len(keys)
+
+            if not page.get("IsTruncated"):
+                break
+            next_token = page.get("NextContinuationToken")
+            if not next_token:
+                break
+            continuation_token = str(next_token)
+
+        return deleted_count
+
     def verify_object_sha256(
         self,
         key: str,
         expected_sha256: str,
         *,
+        max_size_bytes: int | None = None,
         bucket: str | None = None,
     ) -> Sha256VerificationResult:
-        """Stream an S3 object in chunks and verify its SHA-256 digest matches expected_sha256."""
+        """Verify metadata bounds via HEAD and stream the object to compute SHA-256."""
         target = self._target_bucket(bucket)
         cleaned_key = self._clean_key(key)
         normalized_expected = expected_sha256.strip().lower()
+
+        meta = self.get_object_metadata(cleaned_key, bucket=target)
+        if max_size_bytes is not None and meta.size_bytes > max_size_bytes:
+            raise StorageServiceError(
+                status_code=413,
+                message=(
+                    f"Artifact '{cleaned_key}' ({meta.size_bytes} bytes) exceeds maximum allowed "
+                    f"size ({max_size_bytes} bytes)."
+                ),
+                code="ARTIFACT_TOO_LARGE",
+            )
 
         try:
             response = self.client.get_object(Bucket=target, Key=cleaned_key)
@@ -322,6 +426,7 @@ class StorageService:
         )
 
 
+@lru_cache(maxsize=1)
 def get_storage_service() -> StorageService:
-    """Return a StorageService configured from active Settings."""
+    """Return a cached StorageService configured from active Settings."""
     return StorageService.from_settings()

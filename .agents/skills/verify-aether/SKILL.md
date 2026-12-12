@@ -82,8 +82,8 @@ node .agents/skills/verify-aether/scripts/aether-ctl.mjs db-query --run <id> --s
 Proof standards:
 - Exercise the real Electron user flow; never fabricate UI state via internal setters.
 - Capture before/action/after state (`snapshot` + `screenshot`), not only a terminal screenshot.
-- Verify persisted PostgreSQL side effects (`users`, `revoked_tokens`, `friendships`, `workers`, `gpu_devices`) via `db-query` (or a reload round-trip) for every mutating flow.
-- Current mock boundary: auth (`/api/v1/auth/*`), friends (`/api/v1/friends/*`), local worker NVML telemetry + GPU sharing kill-switch (`/api/v1/workers/*`), and live friend GPU availability (`/api/v1/gpus/available`) hit real FastAPI + PostgreSQL + `worker/agent.py`. Only `Recent Training Jobs` (`New Training Job` / job dispatch) remains an empty placeholder until Phase 2B/3 ships.
+- Verify persisted PostgreSQL side effects (`users`, `revoked_tokens`, `friendships`, `workers`, `gpu_devices`, `jobs`, `job_events`, `artifacts`) via `db-query` (or a reload round-trip) for every mutating flow.
+- Current mock boundary: Auth (`/api/v1/auth/*`), Friends (`/api/v1/friends/*`), local worker NVML telemetry + GPU sharing kill-switch (`/api/v1/workers/*`), friend GPU availability (`/api/v1/gpus/available`), and Single-GPU Jobs + RustFS S3 transfers + WebSocket log streaming (`/api/v1/jobs/*`) all hit real FastAPI + PostgreSQL + RustFS + Docker + `worker/agent.py`. Only `Settings` remains a `Soon` navigation stub; multi-GPU DDP training arrives in Phase 5.
 
 ## Cleanup
 
@@ -104,6 +104,8 @@ node .agents/skills/verify-aether/scripts/aether-ctl.mjs cleanup --run <id>
   - `screenshot --run <id> --path <file>`
   - `click --run <id> [--role <role>] --name "<name>" [--exact]`
   - `fill --run <id> [--role textbox] --name "<name>" --value "<text>" [--exact] [--blur]`
+  - `upload-file --run <id> [--selector "<css>"] --path "<file>"`
+  - `select-option --run <id> [--role combobox] --name "<name>" --value "<val>" [--exact]`
   - `wait-for --run <id> (--text "<substr>" | [--role <role>] --name "<name>") [--timeout-ms 10000]`
   - `reload --run <id>`
   - `db-query --run <id> --sql "SELECT ..."`

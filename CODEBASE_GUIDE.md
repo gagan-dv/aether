@@ -1,27 +1,28 @@
 # Aether Codebase Guide
 
-A concise, plain-English map of the Aether codebase as implemented through Phase 3A (Auth, Friends & Exact Aether ID Discovery, Live NVML GPU Telemetry, Sharing Kill-Switch, Hardened Docker GPU Sandbox, RustFS S3 Object Storage, and Single-GPU Job Orchestration + Live Worker Execution).
+A concise, plain-English map of the Aether codebase as implemented through Phase 3B (Auth, Friends & Exact Aether ID Discovery, Live NVML GPU Telemetry, Sharing Kill-Switch, Hardened Docker GPU Sandbox, RustFS S3 Object Storage with direct browser CORS, Single-GPU Job Orchestration, Live Worker Execution, and the Electron Jobs Workbench).
 
 ---
 
 ## 1. System Map
 
-Aether is split into four top-level directories: an **Electron + React UI** (`desktop/`) that talks over HTTP with Bearer JWTs to a **FastAPI control plane** (`backend/`), which persists state in **PostgreSQL** (`infra/`) and signs S3 presigned artifact URLs for **RustFS** (`infra/`). A standalone **Python worker daemon & runner** (`worker/`) reads live GPU telemetry via `pynvml`, streams heartbeats to `backend/`, claims approved single-GPU jobs, downloads and validates input bundles, executes training inside locked-down **Docker** containers (`aether-trainer:latest`), streams logs over HTTP to `/events` (`WS /api/v1/jobs/{id}/ws`), and uploads checkpoint artifacts back to RustFS. The Desktop UI currently exposes Auth, Friends, and Home telemetry/kill-switch (Phase 3B adds the Electron `Jobs` UI).
+Aether is split into four top-level directories: an **Electron + React UI** (`desktop/`) that talks over HTTP and WebSockets with Bearer JWTs to a **FastAPI control plane** (`backend/`) and transfers job archives/checkpoints directly via **RustFS** (`infra/`) presigned S3 URLs. **backend/** persists state in **PostgreSQL** (`infra/`) and signs S3v4 presigned URLs (configuring bucket CORS inside `ensure_bucket_exists`). A standalone **Python worker daemon & runner** (`worker/`) reads live GPU telemetry via `pynvml`, streams heartbeats to `backend/`, claims approved single-GPU jobs, downloads and validates input bundles, executes training inside locked-down **Docker** containers (`aether-trainer:latest`), streams logs over HTTP to `/events` (pushed live to Electron over `WS /api/v1/jobs/{id}/ws`), and uploads checkpoint artifacts back to RustFS.
 
 ```text
-+--------------------------+        HTTP + Bearer JWT         +-----------------------------+
++--------------------------+     HTTP + WS + Bearer JWT       +-----------------------------+
 |  desktop/ (Electron UI)  |  <---------------------------->  |   backend/ (FastAPI API)    |
 |  React + TypeScript      |    /api/v1/auth, friends,        |   port 8000 (uvicorn)       |
-|  Vite + Electron Shell   |    workers, gpus (jobs in 3B)   |   jobs API + WS + S3v4 URLs |
-+--------------------------+                                  +--------------+--------------+
-                                                                     ^       |
-                                    HTTP + Bearer JWT                |       | asyncpg / S3v4
-                                    heartbeat, claim, events,        |       v
-+--------------------------+        presign, complete         +-----------------------------+
-|  worker/ (Daemon +       | -------------------------------->+      infra/ (Docker)        |
-|  pynvml + Docker Runner) |                                  |  Postgres 18 (:5432)        |
-|  -> aether-trainer GPU   | <---- RustFS Presigned S3 -----> |  RustFS (:9000 / :9001)     |
-+--------------------------+                                  +-----------------------------+
+|  Vite + Jobs Workbench   |    workers, gpus, jobs & /ws     |   jobs API + WS + S3v4 CORS |
++-------------+------------+                                  +--------------+--------------+
+              |                                                      ^       |
+              | RustFS Presigned PUT / GET (.zip & .pt)              |       | asyncpg / S3v4
+              +---------------------------+                          |       v
+                                          v                          |  +----+----------------------+
++--------------------------+        HTTP + Bearer JWT                |  |      infra/ (Docker)        |
+|  worker/ (Daemon +       | ----------------------------------------+  |  Postgres 18 (:5432)        |
+|  pynvml + Docker Runner) | <---- RustFS Presigned S3 -------------->  |  RustFS (:9000 / :9001)     |
+|  -> aether-trainer GPU   |                                            +-----------------------------+
++--------------------------+
 ```
 
 ---
@@ -33,21 +34,24 @@ Only human-written source files inside `desktop/src/`, `backend/app/`, `worker/`
 ```text
 desktop/src/
 ├── main.tsx                             # Mounts React <App /> and imports the CSS font, token, and layout stylesheets.
-├── App.tsx                              # Top-level screen router restoring JWT sessions and switching between Login, Register, Home, and Peers.
+├── App.tsx                              # Top-level screen router restoring JWT sessions, syncing pending-approval counts, and switching between Login, Register, Home, Peers, and Jobs.
 ├── vite-env.d.ts                        # Declares Vite env variables (VITE_API_BASE_URL) and window.aetherDesktop typings.
-├── types/aether.ts                      # Shared TypeScript interfaces for users, friends, local worker telemetry, peer GPUs, and jobs.
-├── services/api.ts                      # Single HTTP + JWT client talking to FastAPI endpoints and normalizing responses for the UI.
-├── utils/format.ts                      # Pure formatters for VRAM MB/GB strings, 24-segment meter counts, and relative timestamps.
+├── types/aether.ts                      # Shared TypeScript interfaces for users, friends, local worker telemetry, peer GPUs, jobs, events, timings, and artifacts.
+├── services/api.ts                      # Single HTTP + WebSocket + S3 transfer client talking to FastAPI endpoints and presigned RustFS URLs.
+├── utils/format.ts                      # Pure formatters for VRAM MB/GB, byte sizes, SHA-256 truncation/hashing, 24-segment meter counts, status metadata, and relative timestamps.
 ├── components/
 │   ├── BrandMark.tsx                    # Renders the inline SVG Aether logo icon used in auth plates and the sidebar.
 │   ├── CopyIdControl.tsx                # Copy-to-clipboard button/pill for AETH-XXXX-XXXX IDs with timed "Copied" confirmation.
 │   ├── LoginView.tsx                    # Email/password login form with field validation and API error mapping.
 │   ├── RegisterView.tsx                 # Node registration form and post-signup "Aether ID Issued" confirmation card.
-│   ├── Sidebar.tsx                      # Persistent left navigation rail, copyable user Aether ID pill, Coming-Soon stubs, and Logout button.
-│   ├── HomeView.tsx                     # Home workspace polling /workers/me and /gpus/available every 5s and coordinating sharing toggles.
+│   ├── Sidebar.tsx                      # Persistent left navigation rail, copyable user Aether ID pill, Jobs approval-count badge, Coming-Soon Settings stub, and Logout button.
+│   ├── HomeView.tsx                     # Home workspace polling /workers/me, /gpus/available, and /jobs every 5s and coordinating sharing toggles.
 │   ├── ProviderInterlockCard.tsx        # Displays local NVIDIA GPU telemetry, 24-segment Used/Free VRAM bar, and the sharing kill-switch.
-│   ├── PeerGpusPanel.tsx                # Table showing accepted friends' online sharing-enabled GPUs (or empty state).
-│   └── RecentJobsPanel.tsx              # Empty-state placeholder card for training jobs and disabled New Training Job button (Phase 2B/3).
+│   ├── PeerGpusPanel.tsx                # Table showing accepted friends' online sharing-enabled GPUs with one-click Submit Job dispatch.
+│   ├── RecentJobsPanel.tsx              # Live recent training jobs ledger with direct click-through to job detail and enabled + New Training Job action.
+│   ├── JobsView.tsx                     # Jobs workbench hosting the Needs Approval provider inbox, filterable job ledger, and live job detail coordination.
+│   ├── JobDetailPanel.tsx               # Right-hand inspector showing job status, diagnostic banners, phase timings, auto-scrolling WebSocket console, and downloadable artifacts.
+│   └── SubmitJobModal.tsx               # Three-step submission modal computing client-side SHA-256, uploading project bundles to RustFS, and verifying upload completion.
 └── styles/
     ├── fonts.css                        # Loads local Inter and JetBrains Mono .woff2 fonts from src/assets/fonts/.
     ├── tokens.css                       # Defines CSS design variables for dark-mode surfaces, signals (amber/sage/crimson), typography, and radii.
@@ -114,7 +118,7 @@ Read these **12 files in order** to understand the application backbone and trac
 - **Flow 2 (Search Aether ID & Friendship):** `2 -> 3 -> 6 -> 7`
 - **Flow 3 (NVML Probe -> Heartbeat -> Home & Kill-Switch):** `8 -> 9 -> 10 -> 2 -> 11 -> 12`
 
-1. [`desktop/src/App.tsx`](file:///home/gagan/Documents/Projects/Aether/desktop/src/App.tsx) — **Start here.** On boot it calls `api.getSession()`, restores an authenticated user straight into the shell, or renders `LoginView` / `RegisterView`; inside the shell it switches cleanly between `HomeView` and `PeersView`.
+1. [`desktop/src/App.tsx`](file:///home/gagan/Documents/Projects/Aether/desktop/src/App.tsx) — **Start here.** On boot it calls `api.getSession()`, restores an authenticated user straight into the shell, syncs the sidebar pending-approval badge, and switches cleanly between `HomeView`, `PeersView`, and `JobsView`.
 2. [`desktop/src/services/api.ts`](file:///home/gagan/Documents/Projects/Aether/desktop/src/services/api.ts) — Every backend HTTP call lives here: stores the Bearer JWT in `localStorage`, attaches `Authorization: Bearer <token>`, normalizes errors into `ApiError`, and maps FastAPI payloads into UI types.
 3. [`backend/app/main.py`](file:///home/gagan/Documents/Projects/Aether/backend/app/main.py) — Entry point for `uvicorn`: wires CORS for Electron/Vite, translates `AppServiceError` into structured `{ detail, code, field }` JSON, and mounts the auth, friends, workers, and GPUs routers.
 4. [`backend/app/routers/auth.py`](file:///home/gagan/Documents/Projects/Aether/backend/app/routers/auth.py) — **Flow 1 HTTP layer.** Exposes `/api/v1/auth/register`, `/login`, `/logout`, and `/me`, and defines `require_auth` (`HTTPBearer`) which every protected endpoint uses to extract `(user, claims)`.
@@ -127,7 +131,7 @@ Read these **12 files in order** to understand the application backbone and trac
 11. [`desktop/src/components/HomeView.tsx`](file:///home/gagan/Documents/Projects/Aether/desktop/src/components/HomeView.tsx) — **Flow 3 polling loop.** Fetches `/api/v1/workers/me` and `/api/v1/gpus/available` every 5 seconds (ignoring stale polls during active toggle requests) and passes state down to `ProviderInterlockCard`, `PeerGpusPanel`, and `RecentJobsPanel`.
 12. [`desktop/src/components/ProviderInterlockCard.tsx`](file:///home/gagan/Documents/Projects/Aether/desktop/src/components/ProviderInterlockCard.tsx) — **Flow 3 UI & kill-switch.** Renders live GPU specs, utilization/temp, worker liveness, the 24-segment Used/Free VRAM bar, and the immediate `Enable GPU Sharing` / `Disable GPU Sharing` kill-switch button.
 
-> **Phase 3A Job Orchestration & Live Execution Path:** To trace end-to-end single-GPU job execution across RustFS and Docker, read [`backend/app/routers/jobs.py`](file:///home/gagan/Documents/Projects/Aether/backend/app/routers/jobs.py) -> [`backend/app/services/job_service.py`](file:///home/gagan/Documents/Projects/Aether/backend/app/services/job_service.py) -> [`backend/app/services/storage_service.py`](file:///home/gagan/Documents/Projects/Aether/backend/app/services/storage_service.py) -> [`worker/agent.py`](file:///home/gagan/Documents/Projects/Aether/worker/agent.py) -> [`worker/safety.py`](file:///home/gagan/Documents/Projects/Aether/worker/safety.py) -> [`worker/runner.py`](file:///home/gagan/Documents/Projects/Aether/worker/runner.py) -> [`worker/Dockerfile.trainer`](file:///home/gagan/Documents/Projects/Aether/worker/Dockerfile.trainer). (Phase 3B wires the Desktop `Jobs` UI onto `/api/v1/jobs`.)
+> **Flow 4 — Phase 3A/3B Single-GPU Job Submission, Approval, Live Streaming & Execution Path:** Start in the UI with [`desktop/src/components/JobsView.tsx`](file:///home/gagan/Documents/Projects/Aether/desktop/src/components/JobsView.tsx) -> [`desktop/src/components/SubmitJobModal.tsx`](file:///home/gagan/Documents/Projects/Aether/desktop/src/components/SubmitJobModal.tsx) -> [`desktop/src/components/JobDetailPanel.tsx`](file:///home/gagan/Documents/Projects/Aether/desktop/src/components/JobDetailPanel.tsx) -> [`desktop/src/services/api.ts`](file:///home/gagan/Documents/Projects/Aether/desktop/src/services/api.ts), then follow the backend & worker pipeline through [`backend/app/routers/jobs.py`](file:///home/gagan/Documents/Projects/Aether/backend/app/routers/jobs.py) -> [`backend/app/services/job_service.py`](file:///home/gagan/Documents/Projects/Aether/backend/app/services/job_service.py) -> [`backend/app/services/storage_service.py`](file:///home/gagan/Documents/Projects/Aether/backend/app/services/storage_service.py) -> [`worker/agent.py`](file:///home/gagan/Documents/Projects/Aether/worker/agent.py) -> [`worker/safety.py`](file:///home/gagan/Documents/Projects/Aether/worker/safety.py) -> [`worker/runner.py`](file:///home/gagan/Documents/Projects/Aether/worker/runner.py) -> [`worker/Dockerfile.trainer`](file:///home/gagan/Documents/Projects/Aether/worker/Dockerfile.trainer).
 
 ---
 

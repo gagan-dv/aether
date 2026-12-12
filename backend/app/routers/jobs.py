@@ -1,16 +1,20 @@
 import asyncio
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, WebSocket, WebSocketDisconnect, status
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
-from app.core.database import get_db
+from app.core.database import get_db, get_session_factory
 from app.core.security import TokenClaims
 from app.models.job import Job
 from app.models.job_approval import JobApproval
 from app.models.job_event import JobEvent
+from app.models.job_worker import JobWorker
 from app.models.user import User
 from app.routers.auth import require_auth
 from app.schemas.jobs import (
@@ -105,10 +109,19 @@ async def respond_job(
     payload: JobRespondRequest,
     auth: tuple[User, TokenClaims] = Depends(require_auth),
     db: AsyncSession = Depends(get_db),
+    storage: StorageService = Depends(get_storage_service),
 ) -> JobDetailResponse:
     """Approve or reject a pending job on behalf of the target worker owner."""
     user, _claims = auth
-    return await respond_to_job_approval(db, user, job_id, payload.decision)
+    timeout = get_settings().worker_heartbeat_timeout_seconds
+    return await respond_to_job_approval(
+        db,
+        user,
+        job_id,
+        payload.decision,
+        timeout_seconds=timeout,
+        storage=storage,
+    )
 
 
 @router.post("/{job_id}/stop", response_model=JobDetailResponse)
@@ -116,10 +129,11 @@ async def stop_training_job(
     job_id: UUID,
     auth: tuple[User, TokenClaims] = Depends(require_auth),
     db: AsyncSession = Depends(get_db),
+    storage: StorageService = Depends(get_storage_service),
 ) -> JobDetailResponse:
     """Stop a pending, approved, or running job from either sender or approver."""
     user, _claims = auth
-    return await stop_job(db, user, job_id)
+    return await stop_job(db, user, job_id, storage=storage)
 
 
 @router.post("/{job_id}/events", response_model=JobEventsBatchResponse)
@@ -179,98 +193,153 @@ async def get_job_events(
     )
 
 
+@asynccontextmanager
+async def _scoped_ws_db(websocket: WebSocket) -> AsyncGenerator[AsyncSession, None]:
+    """Open a short-lived DB session per query batch without holding pooled connections across sleeps."""
+    override = websocket.app.dependency_overrides.get(get_db)
+    if override is not None:
+        dep_gen = override()
+        session = await anext(dep_gen)
+        try:
+            yield session
+        finally:
+            await dep_gen.aclose()
+        return
+
+    session_factory = get_session_factory()
+    async with session_factory() as session:
+        yield session
+
+
 @router.websocket("/{job_id}/ws")
 async def stream_job_ws(
     websocket: WebSocket,
     job_id: UUID,
     token: str | None = Query(default=None),
-    db: AsyncSession = Depends(get_db),
 ) -> None:
     """Stream existing and live job_events and status updates over an authenticated WebSocket."""
     if not token:
         await websocket.close(code=4401, reason="Missing token")
         return
 
-    try:
-        user, _claims = await authenticate_token(db, token)
-    except AuthServiceError:
-        await websocket.close(code=4401, reason="Invalid or revoked token")
-        return
+    async with _scoped_ws_db(websocket) as db:
+        try:
+            user, _claims = await authenticate_token(db, token)
+        except AuthServiceError:
+            await websocket.close(code=4401, reason="Invalid or revoked token")
+            return
 
-    job = await db.scalar(select(Job).where(Job.job_id == job_id))
-    if job is None:
-        await websocket.close(code=4404, reason="Job not found")
-        return
+        job = await db.scalar(select(Job).where(Job.job_id == job_id))
+        if job is None:
+            await websocket.close(code=4404, reason="Job not found")
+            return
 
-    approval = await db.scalar(select(JobApproval).where(JobApproval.job_id == job_id))
-    is_participant = job.sender_user_id == user.user_id or (
-        approval is not None and approval.approver_user_id == user.user_id
-    )
-    if not is_participant:
-        await websocket.close(code=4403, reason="Forbidden")
-        return
+        approval = await db.scalar(select(JobApproval).where(JobApproval.job_id == job_id))
+        is_participant = job.sender_user_id == user.user_id or (
+            approval is not None and approval.approver_user_id == user.user_id
+        )
+        if not is_participant:
+            await websocket.close(code=4403, reason="Forbidden")
+            return
 
     await websocket.accept()
     last_seq = 0
     last_status: str | None = None
+    tick_count = 0
+    stop_wait_ticks = 0
 
     try:
         while True:
-            # End any implicit read transaction so PostgreSQL READ COMMITTED sees fresh commits.
-            await db.rollback()
+            tick_count += 1
+            job_status: str | None = None
+            job_completed_at_iso: str | None = None
+            job_worker_finished = True
+            event_payloads: list[dict[str, object]] = []
+            has_more_events = False
 
-            current_job = await db.scalar(select(Job).where(Job.job_id == job_id))
-            if current_job is None:
-                await websocket.close(code=4404, reason="Job removed")
-                return
+            async with _scoped_ws_db(websocket) as db:
+                if tick_count % 20 == 0:
+                    try:
+                        await authenticate_token(db, token)
+                    except AuthServiceError:
+                        await websocket.close(code=4401, reason="Token expired or revoked")
+                        return
 
-            events = list(
-                (
-                    await db.scalars(
-                        select(JobEvent)
-                        .where(JobEvent.job_id == job_id, JobEvent.seq > last_seq)
-                        .order_by(JobEvent.seq.asc())
-                        .limit(500)
-                    )
-                ).all()
-            )
-            for ev in events:
-                last_seq = ev.seq
-                await websocket.send_json(
-                    {
-                        "type": "event",
-                        "job_id": str(job_id),
-                        "event_id": str(ev.event_id),
-                        "seq": ev.seq,
-                        "worker_id": str(ev.worker_id) if ev.worker_id is not None else None,
-                        "event_type": ev.event_type,
-                        "message": ev.message,
-                        "created_at": ev.created_at.isoformat(),
-                    }
+                current_job = await db.scalar(select(Job).where(Job.job_id == job_id))
+                if current_job is None:
+                    await websocket.close(code=4404, reason="Job removed")
+                    return
+
+                job_status = current_job.status
+                job_completed_at_iso = (
+                    current_job.completed_at.isoformat()
+                    if current_job.completed_at is not None
+                    else None
                 )
+                rows = list(
+                    (
+                        await db.scalars(
+                            select(JobEvent)
+                            .where(JobEvent.job_id == job_id, JobEvent.seq > last_seq)
+                            .order_by(JobEvent.seq.asc())
+                            .limit(501)
+                        )
+                    ).all()
+                )
+                has_more_events = len(rows) > 500
+                for ev in rows[:500]:
+                    event_payloads.append(
+                        {
+                            "type": "event",
+                            "job_id": str(job_id),
+                            "event_id": str(ev.event_id),
+                            "seq": ev.seq,
+                            "worker_id": str(ev.worker_id) if ev.worker_id is not None else None,
+                            "event_type": ev.event_type,
+                            "message": ev.message,
+                            "created_at": ev.created_at.isoformat(),
+                        }
+                    )
+                if job_status == "stopped":
+                    jw = await db.scalar(select(JobWorker).where(JobWorker.job_id == job_id))
+                    job_worker_finished = jw is None or jw.finished_at is not None
 
-            if current_job.status != last_status:
-                last_status = current_job.status
+            for payload in event_payloads:
+                last_seq = int(payload["seq"])  # type: ignore[arg-type]
+                await websocket.send_json(payload)
+
+            if job_status != last_status:
+                last_status = job_status
                 await websocket.send_json(
                     {
                         "type": "status",
                         "job_id": str(job_id),
-                        "status": current_job.status,
-                        "terminal": current_job.status in TERMINAL_JOB_STATUSES,
-                        "completed_at": (
-                            current_job.completed_at.isoformat()
-                            if current_job.completed_at is not None
-                            else None
-                        ),
+                        "status": job_status,
+                        "terminal": job_status in TERMINAL_JOB_STATUSES,
+                        "completed_at": job_completed_at_iso,
                     }
                 )
 
-            if current_job.status in TERMINAL_JOB_STATUSES and len(events) < 500:
+            if job_status == "stopped" and not job_worker_finished:
+                stop_wait_ticks += 1
+            else:
+                stop_wait_ticks = 0
+
+            ready_to_close = (
+                not has_more_events
+                and job_status in TERMINAL_JOB_STATUSES
+                and (job_worker_finished or stop_wait_ticks >= 20)
+            )
+            if ready_to_close:
                 await websocket.close(code=1000)
                 return
 
-            await asyncio.sleep(0.25)
-    except WebSocketDisconnect:
+            await asyncio.sleep(0.05 if has_more_events else 0.25)
+    except (WebSocketDisconnect, RuntimeError, OSError):
         return
-    finally:
-        await db.rollback()
+    except SQLAlchemyError:
+        try:
+            await websocket.close(code=1011, reason="Database error")
+        except (WebSocketDisconnect, RuntimeError, OSError):
+            pass
+        return

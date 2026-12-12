@@ -24,6 +24,11 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 60 * 24 * 7
     worker_heartbeat_timeout_seconds: int = 30
+    worker_lost_grace_seconds: int = 15
+    job_sweeper_interval_seconds: int = 10
+    abandoned_upload_ttl_seconds: int = 3600
+    approved_offline_grace_seconds: int = 120
+    max_archive_size_bytes: int = 512 * 1024 * 1024
     s3_endpoint_url: str = "http://127.0.0.1:9000"
     s3_access_key: str = "aether_rustfs_access"
     s3_secret_key: str = "aether_rustfs_secret"

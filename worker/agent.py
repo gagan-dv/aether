@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 import hashlib
 import logging
 from pathlib import Path
-import shutil
 import signal
 import socket
+import tarfile
 import tempfile
 import threading
 import time
 from types import FrameType
-from typing import Sequence
+import zipfile
+import zlib
 
+from docker.errors import DockerException
 import httpx
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -27,12 +30,16 @@ from runner import (
     RunnerConfig,
     RunnerError,
     UnsafeArchiveError,
+    cleanup_orphan_containers,
     safe_extract_archive,
 )
 from safety import scan_directory
 
 logger = logging.getLogger("aether.worker")
 _CHUNK_SIZE = 64 * 1024
+_MAX_EVENT_BUFFER = 5_000
+_MAX_ERROR_MESSAGE_LEN = 1_900
+_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
 
 class WorkerSettings(BaseSettings):
@@ -70,6 +77,7 @@ class WorkerConfig:
     once: bool
     enable_job_execution: bool = True
     event_flush_interval_seconds: float = 0.6
+    shutdown_grace_seconds: float = 45.0
     runner_config: RunnerConfig = field(default_factory=RunnerConfig)
 
 
@@ -119,24 +127,90 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
     )
 
 
-def _resolve_access_token(client: httpx.Client, config: WorkerConfig) -> str:
-    if config.access_token:
-        return config.access_token.strip()
-    if not config.email or not config.password:
-        raise ValueError(
-            "Provide either --token / AETHER_ACCESS_TOKEN or both --email and --password."
-        )
+def _truncate_error(message: str | None) -> str | None:
+    if message is None:
+        return None
+    cleaned = message.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) <= _MAX_ERROR_MESSAGE_LEN:
+        return cleaned
+    return cleaned[: _MAX_ERROR_MESSAGE_LEN - 3] + "..."
 
-    response = client.post(
-        "/api/v1/auth/login",
-        json={"email": config.email, "password": config.password},
-    )
-    response.raise_for_status()
-    payload = response.json()
-    token = payload.get("access_token")
-    if not isinstance(token, str) or not token:
-        raise RuntimeError("Login response did not include an access_token.")
-    return token
+
+class _TokenManager:
+    """Thread-safe holder supporting automatic token refresh when email/password are configured."""
+
+    def __init__(self, config: WorkerConfig) -> None:
+        self._config = config
+        self._lock = threading.Lock()
+        self._token: str | None = None
+
+    def resolve_initial(self, client: httpx.Client) -> str:
+        with self._lock:
+            if self._config.access_token:
+                self._token = self._config.access_token.strip()
+                return self._token
+        return self.refresh(client)
+
+    def current(self) -> str:
+        with self._lock:
+            return self._token or ""
+
+    def can_refresh(self) -> bool:
+        return bool(self._config.email and self._config.password)
+
+    def refresh(self, client: httpx.Client) -> str:
+        if not self._config.email or not self._config.password:
+            raise ValueError(
+                "Provide either --token / AETHER_ACCESS_TOKEN or both --email and --password."
+            )
+        response = client.post(
+            "/api/v1/auth/login",
+            json={"email": self._config.email, "password": self._config.password},
+        )
+        response.raise_for_status()
+        payload = response.json()
+        token = payload.get("access_token")
+        if not isinstance(token, str) or not token:
+            raise RuntimeError("Login response did not include an access_token.")
+        with self._lock:
+            self._token = token
+            client.headers["Authorization"] = f"Bearer {token}"
+        return token
+
+
+def _http_with_retry(
+    op: Callable[[], httpx.Response],
+    *,
+    max_attempts: int = 4,
+    base_delay: float = 0.4,
+    on_unauthorized: Callable[[], None] | None = None,
+) -> httpx.Response:
+    """Retry transient network/5xx errors with exponential backoff (and optional 401 refresh)."""
+    refreshed = False
+    last_exc: Exception | None = None
+
+    for attempt in range(max_attempts):
+        try:
+            response = op()
+            if response.status_code == 401 and on_unauthorized is not None and not refreshed:
+                refreshed = True
+                on_unauthorized()
+                continue
+            if response.status_code in _RETRYABLE_STATUS_CODES and attempt < max_attempts - 1:
+                time.sleep(base_delay * (2**attempt))
+                continue
+            response.raise_for_status()
+            return response
+        except (httpx.TransportError, httpx.TimeoutException) as exc:
+            last_exc = exc
+            if attempt >= max_attempts - 1:
+                raise
+            time.sleep(base_delay * (2**attempt))
+
+    assert last_exc is not None
+    raise last_exc
 
 
 def _register_worker(
@@ -144,17 +218,18 @@ def _register_worker(
     config: WorkerConfig,
     probe: GpuProbeResult,
 ) -> tuple[str, bool, list[str]]:
-    response = client.post(
-        "/api/v1/workers/register",
-        json={
-            "worker_name": config.worker_name,
-            "hostname": config.hostname,
-            "cuda_version": probe.cuda_version,
-            "listen_port": config.listen_port,
-            "gpu_devices": [gpu.to_register_payload() for gpu in probe.gpus],
-        },
+    response = _http_with_retry(
+        lambda: client.post(
+            "/api/v1/workers/register",
+            json={
+                "worker_name": config.worker_name,
+                "hostname": config.hostname,
+                "cuda_version": probe.cuda_version,
+                "listen_port": config.listen_port,
+                "gpu_devices": [gpu.to_register_payload() for gpu in probe.gpus],
+            },
+        )
     )
-    response.raise_for_status()
     data = response.json()
     gpu_ids = [str(item["gpu_id"]) for item in data.get("gpus", [])]
     return str(data["worker_id"]), bool(data["sharing_enabled"]), gpu_ids
@@ -168,6 +243,7 @@ def _send_heartbeat(
     *,
     worker_status: str = "online",
     force_gpu_busy: bool = False,
+    token_mgr: _TokenManager | None = None,
 ) -> bool:
     device_payloads: list[dict[str, object]] = []
     for idx, gpu in enumerate(probe.gpus):
@@ -179,62 +255,135 @@ def _send_heartbeat(
             payload["status"] = "busy"
         device_payloads.append(payload)
 
-    response = client.post(
-        f"/api/v1/workers/{worker_id}/heartbeat",
-        json={"gpu_devices": device_payloads, "status": worker_status},
+    def _on_unauth() -> None:
+        if token_mgr is not None and token_mgr.can_refresh():
+            token_mgr.refresh(client)
+
+    response = _http_with_retry(
+        lambda: client.post(
+            f"/api/v1/workers/{worker_id}/heartbeat",
+            json={"gpu_devices": device_payloads, "status": worker_status},
+        ),
+        max_attempts=2,
+        on_unauthorized=_on_unauth if token_mgr and token_mgr.can_refresh() else None,
     )
-    response.raise_for_status()
     data = response.json()
     return bool(data["sharing_enabled"])
 
 
 class _ActiveJobController:
-    """Coordinates active ContainerJobRunner cancellation and execution completion."""
+    """Job-scoped cancellation and lifecycle coordination across heartbeat and executor threads."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self.busy_event = threading.Event()
         self.remote_stop_event = threading.Event()
+        self._active_job_id: str | None = None
         self._runner: ContainerJobRunner | None = None
         self._thread: threading.Thread | None = None
 
-    def set_runner(self, runner: ContainerJobRunner | None) -> None:
+    def begin_job(self, job_id: str) -> None:
         with self._lock:
+            self._active_job_id = job_id
+            self._runner = None
+            self.remote_stop_event.clear()
+            self.busy_event.set()
+
+    def set_runner(self, runner: ContainerJobRunner | None, *, job_id: str | None = None) -> None:
+        with self._lock:
+            if job_id is not None and self._active_job_id != job_id:
+                return
             self._runner = runner
 
-    def request_remote_stop(self) -> None:
-        self.remote_stop_event.set()
+    def finish_job(self, job_id: str) -> None:
         with self._lock:
+            if self._active_job_id == job_id:
+                self._active_job_id = None
+                self._runner = None
+                self.remote_stop_event.clear()
+                self.busy_event.clear()
+
+    def request_remote_stop(self, *, expected_job_id: str | None = None) -> None:
+        with self._lock:
+            if expected_job_id is not None and self._active_job_id != expected_job_id:
+                return
+            self.remote_stop_event.set()
             runner = self._runner
         if runner is not None:
-            runner.cancel()
+            try:
+                runner.cancel()
+            except (RunnerError, DockerException, OSError) as exc:
+                logger.warning("Container cancel raised error for job %s: %s", expected_job_id or "active", exc)
+
+    def request_remote_stop_async(self, *, expected_job_id: str | None = None) -> None:
+        with self._lock:
+            if expected_job_id is not None and self._active_job_id != expected_job_id:
+                return
+            self.remote_stop_event.set()
+            target_job = self._active_job_id
+        if target_job is not None:
+            threading.Thread(
+                target=self.request_remote_stop,
+                kwargs={"expected_job_id": target_job},
+                daemon=True,
+            ).start()
 
     def set_thread(self, thread: threading.Thread | None) -> None:
         with self._lock:
             self._thread = thread
 
-    def wait_current_job(self, timeout: float = 15.0) -> None:
+    def wait_current_job(self, timeout: float = 45.0) -> None:
         with self._lock:
             thread = self._thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=timeout)
 
 
+def _iter_file_chunks(path: Path, chunk_size: int = _CHUNK_SIZE) -> Iterator[bytes]:
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(chunk_size)
+            if not chunk:
+                break
+            yield chunk
+
+
 def _download_and_verify_archive(
     download_url: str,
     expected_sha256: str,
     archive_path: Path,
+    *,
+    stop_check: Callable[[], bool] | None = None,
 ) -> None:
-    hasher = hashlib.sha256()
-    with httpx.Client(timeout=120.0, follow_redirects=True) as s3_client:
-        with s3_client.stream("GET", download_url) as response:
-            response.raise_for_status()
-            with archive_path.open("wb") as handle:
-                for chunk in response.iter_bytes(chunk_size=_CHUNK_SIZE):
-                    if not chunk:
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        if stop_check is not None and stop_check():
+            raise RuntimeError("Job cancelled before archive download finished.")
+        hasher = hashlib.sha256()
+        try:
+            with httpx.Client(timeout=120.0, follow_redirects=True) as s3_client:
+                with s3_client.stream("GET", download_url) as response:
+                    if response.status_code in _RETRYABLE_STATUS_CODES and attempt < 2:
+                        time.sleep(0.5 * (2**attempt))
                         continue
-                    hasher.update(chunk)
-                    handle.write(chunk)
+                    response.raise_for_status()
+                    with archive_path.open("wb") as handle:
+                        for chunk in response.iter_bytes(chunk_size=_CHUNK_SIZE):
+                            if stop_check is not None and stop_check():
+                                raise RuntimeError("Job cancelled during archive download.")
+                            if not chunk:
+                                continue
+                            hasher.update(chunk)
+                            handle.write(chunk)
+            break
+        except (httpx.TransportError, httpx.TimeoutException) as exc:
+            last_exc = exc
+            if attempt >= 2:
+                raise
+            time.sleep(0.5 * (2**attempt))
+    else:
+        assert last_exc is not None
+        raise last_exc
 
     actual_sha256 = hasher.hexdigest()
     if actual_sha256 != expected_sha256.strip().lower():
@@ -243,7 +392,7 @@ def _download_and_verify_archive(
         )
 
 
-def _complete_job_call(
+def _safe_complete_job(
     api_client: httpx.Client,
     job_id: str,
     *,
@@ -255,28 +404,42 @@ def _complete_job_call(
     cuda_oom_detected: bool = False,
     error_message: str | None = None,
     artifacts: list[dict[str, object]] | None = None,
+    token_mgr: _TokenManager | None = None,
 ) -> None:
-    response = api_client.post(
-        f"/api/v1/jobs/{job_id}/complete",
-        json={
-            "status": status,
-            "phase_timings": {
-                "t_download": round(max(0.0, t_download), 4),
-                "t_setup": round(max(0.0, t_setup), 4),
-                "t_train": round(max(0.0, t_train), 4),
-                "t_upload": round(max(0.0, t_upload), 4),
-            },
-            "cuda_oom_detected": cuda_oom_detected,
-            "error_message": error_message,
-            "artifacts": artifacts or [],
+    payload = {
+        "status": status,
+        "phase_timings": {
+            "t_download": round(max(0.0, t_download), 4),
+            "t_setup": round(max(0.0, t_setup), 4),
+            "t_train": round(max(0.0, t_train), 4),
+            "t_upload": round(max(0.0, t_upload), 4),
         },
-    )
-    response.raise_for_status()
+        "cuda_oom_detected": cuda_oom_detected,
+        "error_message": _truncate_error(error_message),
+        "artifacts": artifacts or [],
+    }
+    try:
+        _http_with_retry(
+            lambda: api_client.post(f"/api/v1/jobs/{job_id}/complete", json=payload),
+            max_attempts=4,
+            on_unauthorized=(
+                (lambda: token_mgr.refresh(api_client))
+                if token_mgr is not None and token_mgr.can_refresh()
+                else None
+            ),
+        )
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 409:
+            logger.info("Job %s already finalized on control plane (409).", job_id)
+            return
+        logger.warning("Control plane rejected /complete for job %s: %s", job_id, exc)
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("Failed to report completion for job %s after retries: %s", job_id, exc)
 
 
 def _execute_claimed_job(
     config: WorkerConfig,
-    token: str,
+    token_mgr: _TokenManager,
     claim_data: dict[str, object],
     controller: _ActiveJobController,
     shutdown_event: threading.Event,
@@ -285,7 +448,7 @@ def _execute_claimed_job(
     assert isinstance(job, dict)
     job_id = str(job["job_id"])
     entry_file = str(job["entry_file"])
-    archive_filename = str(claim_data.get("archive_filename") or "input.zip")
+    archive_filename = Path(str(claim_data.get("archive_filename") or "input.zip")).name or "input.zip"
     input_download_url = str(claim_data["input_download_url"])
     input_sha256 = str(claim_data["input_sha256"])
 
@@ -310,59 +473,136 @@ def _execute_claimed_job(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     event_buffer: list[dict[str, str]] = []
+    dropped_log_count = 0
     buf_lock = threading.Lock()
     flush_stop = threading.Event()
+    terminal_on_server = threading.Event()
 
     def enqueue_event(event_type: str, message: str) -> None:
+        nonlocal dropped_log_count
         text = message[:7900] if message else " "
         with buf_lock:
+            if len(event_buffer) >= _MAX_EVENT_BUFFER:
+                if event_type == "log":
+                    dropped_log_count += 1
+                    return
+                event_buffer.pop(0)
+            if dropped_log_count > 0 and event_type != "log":
+                event_buffer.append(
+                    {"event_type": "log", "message": f"[... {dropped_log_count} noisy log lines omitted ...]"}
+                )
+                dropped_log_count = 0
             event_buffer.append({"event_type": event_type, "message": text})
 
     def flush_once(api_client: httpx.Client) -> None:
+        if terminal_on_server.is_set():
+            with buf_lock:
+                event_buffer.clear()
+            return
         with buf_lock:
-            if not event_buffer:
-                batch: list[dict[str, str]] = []
-            else:
-                batch = event_buffer[:200]
-                del event_buffer[:200]
+            batch = list(event_buffer[:200])
 
         if batch:
-            resp = api_client.post(
-                f"/api/v1/jobs/{job_id}/events",
-                json={"events": batch},
-            )
-            resp.raise_for_status()
+            try:
+                resp = api_client.post(
+                    f"/api/v1/jobs/{job_id}/events",
+                    json={"events": batch},
+                )
+                if resp.status_code == 401 and token_mgr.can_refresh():
+                    token_mgr.refresh(api_client)
+                    resp = api_client.post(
+                        f"/api/v1/jobs/{job_id}/events",
+                        json={"events": batch},
+                    )
+                if resp.status_code == 409:
+                    terminal_on_server.set()
+                    with buf_lock:
+                        event_buffer.clear()
+                    return
+                resp.raise_for_status()
+            except httpx.HTTPError:
+                raise
+            with buf_lock:
+                del event_buffer[: len(batch)]
             if resp.json().get("should_stop"):
-                controller.request_remote_stop()
+                controller.request_remote_stop(expected_job_id=job_id)
         else:
-            # Poll stop status even if training script produces no stdout lines.
             feed = api_client.get(f"/api/v1/jobs/{job_id}/events", params={"limit": 1})
             if feed.status_code == 200 and feed.json().get("job_status") == "stopped":
-                controller.request_remote_stop()
+                controller.request_remote_stop(expected_job_id=job_id)
+
+    def drain_events_best_effort(api_client: httpx.Client, max_batches: int = 10) -> None:
+        for _ in range(max_batches):
+            with buf_lock:
+                if not event_buffer:
+                    return
+            try:
+                flush_once(api_client)
+            except (httpx.HTTPError, ValueError) as exc:
+                logger.warning("Final event drain failed for job %s: %s", job_id, exc)
+                return
 
     def flush_loop() -> None:
         with httpx.Client(
             base_url=config.api_url,
-            headers={"Authorization": f"Bearer {token}"},
+            headers={"Authorization": f"Bearer {token_mgr.current()}"},
             timeout=15.0,
         ) as flush_client:
             while not flush_stop.wait(timeout=max(0.2, config.event_flush_interval_seconds)):
                 if shutdown_event.is_set():
-                    controller.request_remote_stop()
+                    controller.request_remote_stop(expected_job_id=job_id)
                 try:
+                    flush_client.headers["Authorization"] = f"Bearer {token_mgr.current()}"
                     flush_once(flush_client)
-                except httpx.HTTPError as exc:
-                    logger.warning("Event stream flush failed for job %s: %s", job_id, exc)
+                except (httpx.HTTPError, ValueError, RunnerError, DockerException, OSError) as exc:
+                    logger.warning("Event stream flush error for job %s: %s", job_id, exc)
 
     t_download = 0.0
     t_setup = 0.0
     t_train = 0.0
     t_upload = 0.0
+    final_status = "failed"
+    final_error: str | None = "Unexpected worker failure."
+    cuda_oom_detected = False
+    uploaded_artifacts: list[dict[str, object]] = []
+    completed_reported = False
+
+    def _finalize_and_complete(
+        api_client: httpx.Client,
+        flusher: threading.Thread,
+        *,
+        status: str,
+        error_message: str | None,
+        oom: bool = False,
+        artifacts: list[dict[str, object]] | None = None,
+        join_timeout: float = 3.0,
+    ) -> None:
+        nonlocal completed_reported
+        if completed_reported:
+            return
+        completed_reported = True
+        flush_stop.set()
+        if flusher.is_alive():
+            flusher.join(timeout=join_timeout)
+        drain_events_best_effort(api_client)
+        _safe_complete_job(
+            api_client,
+            job_id,
+            status=status,
+            t_download=t_download,
+            t_setup=t_setup,
+            t_train=t_train,
+            t_upload=t_upload,
+            cuda_oom_detected=oom,
+            error_message=error_message,
+            artifacts=artifacts,
+            token_mgr=token_mgr,
+        )
 
     with (
         httpx.Client(
             base_url=config.api_url,
-            headers={"Authorization": f"Bearer {token}"},
+            headers={"Authorization": f"Bearer {token_mgr.current()}"},
             timeout=30.0,
         ) as api_client,
         httpx.Client(timeout=120.0, follow_redirects=True) as s3_client,
@@ -374,21 +614,23 @@ def _execute_claimed_job(
             # 1. Download & verify input archive SHA-256
             dl_start = time.monotonic()
             try:
-                _download_and_verify_archive(input_download_url, input_sha256, archive_path)
+                _download_and_verify_archive(
+                    input_download_url,
+                    input_sha256,
+                    archive_path,
+                    stop_check=lambda: controller.remote_stop_event.is_set() or shutdown_event.is_set(),
+                )
             except Exception as exc:
                 t_download = time.monotonic() - dl_start
-                enqueue_event("download_failed", f"Input archive download failed: {exc}")
-                flush_stop.set()
-                flusher.join(timeout=3.0)
-                flush_once(api_client)
-                _complete_job_call(
+                is_cancel = controller.remote_stop_event.is_set() or shutdown_event.is_set()
+                enqueue_event(
+                    "job_stopped" if is_cancel else "download_failed",
+                    f"Input archive download interrupted: {exc}",
+                )
+                _finalize_and_complete(
                     api_client,
-                    job_id,
-                    status="failed",
-                    t_download=t_download,
-                    t_setup=0.0,
-                    t_train=0.0,
-                    t_upload=0.0,
+                    flusher,
+                    status="stopped" if is_cancel else "failed",
                     error_message=str(exc),
                 )
                 return
@@ -398,19 +640,20 @@ def _execute_claimed_job(
             try:
                 safe_extract_archive(archive_path, extract_dir)
                 scan_result = scan_directory(extract_dir)
-            except UnsafeArchiveError as exc:
-                enqueue_event("preflight_failed", f"Unsafe archive rejected: {exc}")
-                flush_stop.set()
-                flusher.join(timeout=3.0)
-                flush_once(api_client)
-                _complete_job_call(
+            except (
+                UnsafeArchiveError,
+                zipfile.BadZipFile,
+                tarfile.TarError,
+                EOFError,
+                zlib.error,
+                OSError,
+                RecursionError,
+            ) as exc:
+                enqueue_event("preflight_failed", f"Invalid or unsafe archive rejected: {exc}")
+                _finalize_and_complete(
                     api_client,
-                    job_id,
+                    flusher,
                     status="failed",
-                    t_download=t_download,
-                    t_setup=0.0,
-                    t_train=0.0,
-                    t_upload=0.0,
                     error_message=str(exc),
                 )
                 return
@@ -421,41 +664,27 @@ def _execute_claimed_job(
                         "preflight_failed",
                         f"{violation.file_path}:{violation.line} [{violation.rule}] {violation.message}",
                     )
-                flush_stop.set()
-                flusher.join(timeout=3.0)
-                flush_once(api_client)
-                _complete_job_call(
+                _finalize_and_complete(
                     api_client,
-                    job_id,
+                    flusher,
                     status="failed",
-                    t_download=t_download,
-                    t_setup=0.0,
-                    t_train=0.0,
-                    t_upload=0.0,
                     error_message=f"Pre-flight AST check flagged {len(scan_result.violations)} violation(s).",
                 )
                 return
 
             if controller.remote_stop_event.is_set() or shutdown_event.is_set():
-                flush_stop.set()
-                flusher.join(timeout=3.0)
-                flush_once(api_client)
-                _complete_job_call(
+                _finalize_and_complete(
                     api_client,
-                    job_id,
+                    flusher,
                     status="stopped",
-                    t_download=t_download,
-                    t_setup=0.0,
-                    t_train=0.0,
-                    t_upload=0.0,
                     error_message="Job stopped before container execution.",
                 )
                 return
 
             # 3. Execute hardened GPU container
-            runner = ContainerJobRunner(config=config.runner_config)
-            controller.set_runner(runner)
             try:
+                runner = ContainerJobRunner(config=config.runner_config)
+                controller.set_runner(runner, job_id=job_id)
                 run_result = runner.run(
                     JobRunConfig(
                         job_id=job_id,
@@ -468,60 +697,64 @@ def _execute_claimed_job(
                     ),
                     on_log=lambda line: enqueue_event("log", line),
                 )
-            except (RunnerError, InsufficientVramError, GpuProbeError) as exc:
-                controller.set_runner(None)
+            except (RunnerError, InsufficientVramError, GpuProbeError, DockerException, OSError) as exc:
+                controller.set_runner(None, job_id=job_id)
                 enqueue_event("runner_error", str(exc))
-                flush_stop.set()
-                flusher.join(timeout=3.0)
-                flush_once(api_client)
-                _complete_job_call(
+                _finalize_and_complete(
                     api_client,
-                    job_id,
-                    status="failed",
-                    t_download=t_download,
-                    t_setup=0.0,
-                    t_train=0.0,
-                    t_upload=0.0,
+                    flusher,
+                    status="stopped" if controller.remote_stop_event.is_set() else "failed",
                     error_message=str(exc),
                 )
                 return
             finally:
-                controller.set_runner(None)
+                controller.set_runner(None, job_id=job_id)
 
             t_setup = run_result.timings.t_setup
             t_train = run_result.timings.t_train
+            cuda_oom_detected = run_result.cuda_oom_detected
 
             # 4. Upload output artifacts if completed and not remotely stopped
-            uploaded_artifacts: list[dict[str, object]] = []
             if controller.remote_stop_event.is_set() or run_result.status == "cancelled":
                 final_status = "stopped"
-                final_error: str | None = "Job cancelled by kill-switch."
+                final_error = "Job cancelled by kill-switch."
             elif run_result.status == "completed":
                 upload_start = time.monotonic()
                 try:
                     for artifact in run_result.artifacts:
-                        if controller.remote_stop_event.is_set():
+                        if controller.remote_stop_event.is_set() or shutdown_event.is_set():
                             break
-                        presign_resp = api_client.post(
-                            f"/api/v1/jobs/{job_id}/artifacts/presign",
-                            json={
-                                "artifact_name": artifact.relative_path,
-                                "content_type": "application/octet-stream",
-                            },
+                        presign_resp = _http_with_retry(
+                            lambda a_name=artifact.relative_path: api_client.post(
+                                f"/api/v1/jobs/{job_id}/artifacts/presign",
+                                json={
+                                    "artifact_name": a_name,
+                                    "content_type": "application/octet-stream",
+                                },
+                            ),
+                            on_unauthorized=(
+                                (lambda: token_mgr.refresh(api_client))
+                                if token_mgr.can_refresh()
+                                else None
+                            ),
                         )
-                        presign_resp.raise_for_status()
                         presign_data = presign_resp.json()
                         storage_key = str(presign_data["storage_key"])
                         upload_url = str(presign_data["upload_url"])
 
                         local_file = output_dir / artifact.relative_path
-                        with local_file.open("rb") as fh:
-                            put_resp = s3_client.put(
-                                upload_url,
-                                content=fh.read(),
-                                headers={"Content-Type": "application/octet-stream"},
-                            )
-                        put_resp.raise_for_status()
+                        file_size = local_file.stat().st_size
+                        _http_with_retry(
+                            lambda url=upload_url, path=local_file, sz=file_size: s3_client.put(
+                                url,
+                                content=_iter_file_chunks(path),
+                                headers={
+                                    "Content-Type": "application/octet-stream",
+                                    "Content-Length": str(sz),
+                                },
+                            ),
+                            max_attempts=3,
+                        )
 
                         uploaded_artifacts.append(
                             {
@@ -539,7 +772,7 @@ def _execute_claimed_job(
                     final_error = str(exc)
                 else:
                     t_upload = time.monotonic() - upload_start
-                    if controller.remote_stop_event.is_set():
+                    if controller.remote_stop_event.is_set() or shutdown_event.is_set():
                         final_status = "stopped"
                         final_error = "Job cancelled during output upload."
                     else:
@@ -549,37 +782,31 @@ def _execute_claimed_job(
                 final_status = "failed"
                 final_error = run_result.error_message
 
-            flush_stop.set()
-            flusher.join(timeout=5.0)
-            while True:
-                with buf_lock:
-                    remaining = len(event_buffer)
-                if remaining == 0:
-                    break
-                flush_once(api_client)
-
-            _complete_job_call(
+            _finalize_and_complete(
                 api_client,
-                job_id,
+                flusher,
                 status=final_status,
-                t_download=t_download,
-                t_setup=t_setup,
-                t_train=t_train,
-                t_upload=t_upload,
-                cuda_oom_detected=run_result.cuda_oom_detected,
                 error_message=final_error,
+                oom=cuda_oom_detected,
                 artifacts=uploaded_artifacts if final_status == "completed" else [],
+                join_timeout=5.0,
             )
             logger.info("Finished job %s with status=%s", job_id, final_status)
         except Exception as exc:
             logger.exception("Unexpected error executing job %s: %s", job_id, exc)
-            flush_stop.set()
+            enqueue_event("runner_error", f"Worker unexpected error: {exc}")
+            _finalize_and_complete(
+                api_client,
+                flusher,
+                status="stopped" if controller.remote_stop_event.is_set() else "failed",
+                error_message=str(exc),
+            )
         finally:
             flush_stop.set()
-            controller.set_runner(None)
-            controller.remote_stop_event.clear()
-            controller.busy_event.clear()
-            shutil.rmtree(stage_root, ignore_errors=True)
+            if flusher.is_alive():
+                flusher.join(timeout=2.0)
+            controller.finish_job(job_id)
+            ContainerJobRunner.remove_tree_safe(stage_root, config.runner_config)
 
 
 def run_agent(
@@ -598,6 +825,10 @@ def run_agent(
         signal.signal(signal.SIGINT, _handle_signal)
         signal.signal(signal.SIGTERM, _handle_signal)
 
+    removed_orphans = cleanup_orphan_containers()
+    if removed_orphans:
+        logger.info("Cleaned %d orphaned trainer container(s) on startup.", removed_orphans)
+
     try:
         initial_probe = probe_gpus()
     except GpuProbeError as exc:
@@ -608,10 +839,11 @@ def run_agent(
     gpu_ids: list[str] = []
     last_probe = initial_probe
     controller = _ActiveJobController()
+    token_mgr = _TokenManager(config)
 
     with httpx.Client(base_url=config.api_url, timeout=10.0) as client:
         try:
-            token = _resolve_access_token(client, config)
+            token = token_mgr.resolve_initial(client)
         except (ValueError, RuntimeError, httpx.HTTPError) as exc:
             logger.error("Authentication failed: %s", exc)
             return 2
@@ -634,7 +866,13 @@ def run_agent(
 
         if config.once:
             try:
-                sharing_enabled = _send_heartbeat(client, worker_id, initial_probe, gpu_ids)
+                sharing_enabled = _send_heartbeat(
+                    client,
+                    worker_id,
+                    initial_probe,
+                    gpu_ids,
+                    token_mgr=token_mgr,
+                )
                 logger.info("Sent single heartbeat; sharing_enabled=%s", sharing_enabled)
                 return 0
             except httpx.HTTPError as exc:
@@ -645,8 +883,7 @@ def run_agent(
             try:
                 last_probe = probe_gpus()
             except GpuProbeError as exc:
-                logger.warning("NVML probe skipped during heartbeat: %s", exc)
-                continue
+                logger.warning("NVML probe skipped during heartbeat; reusing last snapshot: %s", exc)
 
             try:
                 next_sharing = _send_heartbeat(
@@ -655,6 +892,7 @@ def run_agent(
                     last_probe,
                     gpu_ids,
                     force_gpu_busy=controller.busy_event.is_set(),
+                    token_mgr=token_mgr,
                 )
                 if next_sharing != sharing_enabled:
                     sharing_enabled = next_sharing
@@ -666,21 +904,25 @@ def run_agent(
             if not sharing_enabled:
                 if controller.busy_event.is_set():
                     logger.info("Sharing disabled while executing job; firing local kill-switch.")
-                    controller.request_remote_stop()
+                    controller.request_remote_stop_async()
                 continue
 
             if config.enable_job_execution and not controller.busy_event.is_set():
                 try:
                     claim_resp = client.post(f"/api/v1/workers/{worker_id}/jobs/claim")
+                    if claim_resp.status_code == 401 and token_mgr.can_refresh():
+                        token_mgr.refresh(client)
+                        claim_resp = client.post(f"/api/v1/workers/{worker_id}/jobs/claim")
                     claim_resp.raise_for_status()
                     claim_data = claim_resp.json()
-                except httpx.HTTPError as exc:
+                except (httpx.HTTPError, ValueError) as exc:
                     logger.warning("Job claim poll failed: %s", exc)
                     continue
 
-                if claim_data.get("job") is not None:
-                    controller.remote_stop_event.clear()
-                    controller.busy_event.set()
+                claimed_job = claim_data.get("job")
+                if isinstance(claimed_job, dict) and claimed_job.get("job_id"):
+                    job_id = str(claimed_job["job_id"])
+                    controller.begin_job(job_id)
                     try:
                         _send_heartbeat(
                             client,
@@ -688,21 +930,22 @@ def run_agent(
                             last_probe,
                             gpu_ids,
                             force_gpu_busy=True,
+                            token_mgr=token_mgr,
                         )
                     except httpx.HTTPError:
                         pass
 
                     job_thread = threading.Thread(
                         target=_execute_claimed_job,
-                        args=(config, token, claim_data, controller, stop_event),
+                        args=(config, token_mgr, claim_data, controller, stop_event),
                         daemon=True,
                     )
                     controller.set_thread(job_thread)
                     job_thread.start()
 
         if controller.busy_event.is_set():
-            controller.request_remote_stop()
-            controller.wait_current_job(timeout=15.0)
+            controller.request_remote_stop_async()
+            controller.wait_current_job(timeout=config.shutdown_grace_seconds)
 
         try:
             _send_heartbeat(
@@ -711,6 +954,7 @@ def run_agent(
                 last_probe,
                 gpu_ids,
                 worker_status="offline",
+                token_mgr=token_mgr,
             )
             logger.info("Marked worker %s offline cleanly.", worker_id)
         except httpx.HTTPError as exc:

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 import hashlib
+import logging
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -14,22 +15,25 @@ import tarfile
 import tempfile
 import threading
 import time
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 import zipfile
 
 import docker
-from docker.errors import APIError, NotFound
+from docker.errors import APIError, DockerException, NotFound
 from docker.models.containers import Container
 from docker.types import DeviceRequest
+from requests.exceptions import RequestException
 
 from gpu_probe import GpuProbeError, probe_gpus
 from safety import SafetyScanResult, scan_directory
 
+logger = logging.getLogger("aether.runner")
 DEFAULT_IMAGE = "aether-trainer:latest"
 _CHUNK_SIZE = 64 * 1024
 _DEFAULT_MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024
 _DEFAULT_MAX_ARCHIVE_FILES = 10_000
+_MAX_RETAINED_LOGS = 5_000
 _OOM_PATTERN = re.compile(
     r"(?:cuda\s+out\s+of\s+memory|outofmemoryerror|cublas_status_alloc_failed)",
     re.IGNORECASE,
@@ -335,6 +339,37 @@ def _validate_entry_file(input_dir: Path, entry_file: str) -> str:
     return rel.as_posix()
 
 
+def cleanup_orphan_containers(docker_client: docker.DockerClient | None = None) -> int:
+    """Best-effort sweep of lingering aether.managed=true containers on worker startup."""
+    try:
+        client = docker_client or docker.from_env()
+        rows = client.api.containers(
+            all=True,
+            filters={"label": "aether.managed=true"},
+        )
+    except (DockerException, RequestException, OSError) as exc:
+        logger.warning("Unable to sweep orphan Aether containers: %s", exc)
+        return 0
+
+    removed = 0
+    for row in rows:
+        cid = str(row.get("Id") or "")
+        if not cid:
+            continue
+        try:
+            client.api.kill(cid)
+        except (APIError, DockerException, RequestException):
+            pass
+        try:
+            client.api.remove_container(cid, force=True)
+            removed += 1
+        except NotFound:
+            pass
+        except (APIError, DockerException, RequestException) as exc:
+            logger.warning("Failed to remove orphan container %s: %s", cid, exc)
+    return removed
+
+
 class ContainerJobRunner:
     """Runs isolated PyTorch GPU training jobs inside hardened Docker containers."""
 
@@ -344,14 +379,29 @@ class ContainerJobRunner:
         docker_client: docker.DockerClient | None = None,
     ) -> None:
         self.config = config or RunnerConfig()
-        self._client = docker_client or docker.from_env()
+        try:
+            self._client = docker_client or docker.from_env()
+        except (DockerException, RequestException, OSError) as exc:
+            raise RunnerError(f"Docker daemon is unavailable: {exc}") from exc
         self._lock = threading.Lock()
         self._remove_lock = threading.Lock()
+        self._logs_lock = threading.Lock()
         self._cancel_event = threading.Event()
         self._cancel_requested = False
         self._active_container: Container | None = None
         self._active_container_id: str | None = None
         self._active_temp_root: Path | None = None
+        self._active_log_stream: Any = None
+
+    def _close_active_log_stream(self) -> None:
+        with self._lock:
+            stream = self._active_log_stream
+            self._active_log_stream = None
+        if stream is not None and hasattr(stream, "close"):
+            try:
+                stream.close()
+            except Exception:
+                pass
 
     def _check_vram_headroom(self, min_vram_mb: int, gpu_index: int) -> None:
         probe = probe_gpus()
@@ -365,67 +415,124 @@ class ContainerJobRunner:
 
     def _force_kill_and_remove(self, container: Container) -> None:
         container_id = container.id
+        self._close_active_log_stream()
         with self._remove_lock:
             try:
                 container.kill()
-            except APIError:
+            except (APIError, DockerException, RequestException):
                 pass
             try:
                 container.remove(force=True)
             except NotFound:
-                pass
-            except APIError:
+                return
+            except (APIError, DockerException, RequestException):
                 pass
 
-            if container_id:
-                remaining = self._client.containers.list(all=True, filters={"id": container_id})
-                if remaining:
-                    raise RunnerError(f"Orphaned container still exists after cleanup: {container_id}")
+            if not container_id:
+                return
+
+            deadline = time.monotonic() + 3.0
+            while True:
+                try:
+                    info = self._client.api.inspect_container(container_id)
+                except NotFound:
+                    return
+                except (APIError, DockerException, RequestException) as exc:
+                    raise RunnerError(
+                        f"Unable to verify removal of container {container_id}: {exc}"
+                    ) from exc
+
+                state = info.get("State") or {}
+                if time.monotonic() >= deadline:
+                    raise RunnerError(
+                        f"Orphaned container still exists after cleanup: {container_id} "
+                        f"(status={state.get('Status')})"
+                    )
+                if state.get("Status") != "removing":
+                    try:
+                        self._client.api.remove_container(container_id, force=True)
+                    except NotFound:
+                        return
+                    except (APIError, DockerException, RequestException):
+                        pass
+                time.sleep(0.05)
 
     def cancel(self) -> bool:
         """Thread-safe kill-switch immediately killing and removing the running container."""
         with self._lock:
             self._cancel_requested = True
-            self._cancel_event.set()
             container = self._active_container
 
+        self._close_active_log_stream()
         if container is None:
+            self._cancel_event.set()
             return False
 
-        self._force_kill_and_remove(container)
-        with self._lock:
-            self._active_container = None
-            self._active_container_id = None
+        try:
+            self._force_kill_and_remove(container)
+        finally:
+            self._cancel_event.set()
+            with self._lock:
+                if self._active_container is container:
+                    self._active_container = None
+                    self._active_container_id = None
         return True
 
-    def _cleanup_temp_root(self, temp_root: Path | None) -> None:
-        if temp_root is None or not temp_root.exists():
+    @classmethod
+    def remove_tree_safe(
+        cls,
+        target_dir: Path | None,
+        config: RunnerConfig | None = None,
+        docker_client: docker.DockerClient | None = None,
+    ) -> None:
+        """Remove a workspace directory, using a UID-matched helper container if UID 10001 locked subdirs."""
+        if target_dir is None or not target_dir.exists():
             return
         try:
-            shutil.rmtree(temp_root)
+            shutil.rmtree(target_dir)
             return
         except PermissionError:
             pass
+        except OSError:
+            pass
 
-        # Nested subdirectories created by UID 10001 inside /workspace/output may restrict host unlink;
-        # clear temp_root/output using the trainer UID before removing temp_root cleanly.
-        output_subdir = temp_root / "output"
-        if output_subdir.exists():
+        cfg = config or RunnerConfig()
+        cleanup_targets = [target_dir / "output", target_dir]
+        client = docker_client
+        if client is None:
             try:
-                self._client.containers.run(
-                    image=self.config.image,
-                    command=["sh", "-c", "rm -rf /cleanup/* /cleanup/.[!.]* 2>/dev/null || true"],
-                    user=self.config.user,
-                    network_mode="none",
-                    cap_drop=["ALL"],
-                    security_opt=["no-new-privileges:true"],
-                    read_only=True,
-                    volumes={str(output_subdir): {"bind": "/cleanup", "mode": "rw"}},
-                    remove=True,
-                )
-            except APIError:
-                pass
-        shutil.rmtree(temp_root, ignore_errors=True)
+                client = docker.from_env()
+            except (DockerException, RequestException, OSError):
+                client = None
+
+        if client is not None:
+            for candidate in cleanup_targets:
+                if not candidate.exists():
+                    continue
+                try:
+                    client.containers.run(
+                        image=cfg.image,
+                        command=["sh", "-c", "rm -rf /cleanup/* /cleanup/.[!.]* 2>/dev/null || true"],
+                        user=cfg.user,
+                        network_mode="none",
+                        cap_drop=["ALL"],
+                        security_opt=["no-new-privileges:true"],
+                        read_only=True,
+                        volumes={str(candidate): {"bind": "/cleanup", "mode": "rw"}},
+                        remove=True,
+                    )
+                except (APIError, DockerException, RequestException, OSError):
+                    pass
+        shutil.rmtree(target_dir, ignore_errors=True)
+
+    def _cleanup_temp_root(
+        self,
+        temp_root: Path | None,
+        extra_dirs: Sequence[Path] = (),
+    ) -> None:
+        for extra in extra_dirs:
+            self.remove_tree_safe(extra, self.config, self._client)
+        self.remove_tree_safe(temp_root, self.config, self._client)
 
     def _build_container_name(self, job_id: str) -> str:
         safe_id = re.sub(r"[^a-zA-Z0-9_.-]+", "-", job_id).strip("-") or "job"
@@ -439,24 +546,40 @@ class ContainerJobRunner:
         on_log: Callable[[str], None] | None,
     ) -> None:
         pending = ""
+        stream: Any = None
         try:
-            for chunk in container.logs(stream=True, follow=True, stdout=True, stderr=True):
+            stream = container.logs(stream=True, follow=True, stdout=True, stderr=True)
+            with self._lock:
+                self._active_log_stream = stream
+            for chunk in stream:
                 text = chunk.decode("utf-8", errors="replace").replace("\r\n", "\n")
                 pending += text
                 while "\n" in pending:
                     line, pending = pending.split("\n", 1)
-                    if _OOM_PATTERN.search(line):
-                        oom_flag[0] = True
-                    logs.append(line)
+                    with self._logs_lock:
+                        if _OOM_PATTERN.search(line):
+                            oom_flag[0] = True
+                        if len(logs) < _MAX_RETAINED_LOGS:
+                            logs.append(line)
                     if on_log is not None:
                         on_log(line)
-        except APIError:
+        except (APIError, DockerException, RequestException, OSError, ValueError):
             pass
         finally:
+            with self._lock:
+                if self._active_log_stream is stream:
+                    self._active_log_stream = None
+            if stream is not None and hasattr(stream, "close"):
+                try:
+                    stream.close()
+                except Exception:
+                    pass
             if pending:
-                if _OOM_PATTERN.search(pending):
-                    oom_flag[0] = True
-                logs.append(pending)
+                with self._logs_lock:
+                    if _OOM_PATTERN.search(pending):
+                        oom_flag[0] = True
+                    if len(logs) < _MAX_RETAINED_LOGS:
+                        logs.append(pending)
                 if on_log is not None:
                     on_log(pending)
 
@@ -540,28 +663,31 @@ class ContainerJobRunner:
                 else max(0.5, float(job.timeout_seconds))
             )
 
-            container = self._client.containers.create(
-                image=self.config.image,
-                name=container_name,
-                command=["python", entry_rel, *job.command_args],
-                working_dir="/workspace/input",
-                user=self.config.user,
-                environment=env,
-                network_mode="none",
-                cap_drop=["ALL"],
-                security_opt=["no-new-privileges:true"],
-                read_only=True,
-                tmpfs={"/tmp": f"rw,nosuid,nodev,size={self.config.tmpfs_size}"},
-                volumes={
-                    str(input_dir): {"bind": "/workspace/input", "mode": "ro"},
-                    str(output_dir): {"bind": "/workspace/output", "mode": "rw"},
-                },
-                device_requests=[DeviceRequest(count=1, capabilities=[["gpu"]])],
-                mem_limit=self.config.mem_limit,
-                pids_limit=self.config.pids_limit,
-                shm_size=self.config.shm_size,
-                labels={"aether.managed": "true", "aether.job_id": job.job_id},
-            )
+            try:
+                container = self._client.containers.create(
+                    image=self.config.image,
+                    name=container_name,
+                    command=["python", entry_rel, *job.command_args],
+                    working_dir="/workspace/input",
+                    user=self.config.user,
+                    environment=env,
+                    network_mode="none",
+                    cap_drop=["ALL"],
+                    security_opt=["no-new-privileges:true"],
+                    read_only=True,
+                    tmpfs={"/tmp": f"rw,nosuid,nodev,size={self.config.tmpfs_size}"},
+                    volumes={
+                        str(input_dir): {"bind": "/workspace/input", "mode": "ro"},
+                        str(output_dir): {"bind": "/workspace/output", "mode": "rw"},
+                    },
+                    device_requests=[DeviceRequest(device_ids=[str(gpu_index)], capabilities=[["gpu"]])],
+                    mem_limit=self.config.mem_limit,
+                    pids_limit=self.config.pids_limit,
+                    shm_size=self.config.shm_size,
+                    labels={"aether.managed": "true", "aether.job_id": job.job_id},
+                )
+            except (DockerException, RequestException, OSError) as exc:
+                raise RunnerError(f"Failed to create Docker trainer container: {exc}") from exc
 
             with self._lock:
                 if self._cancel_requested:
@@ -582,7 +708,27 @@ class ContainerJobRunner:
                 self._active_container = container
                 self._active_container_id = container.id
 
-            container.start()
+            try:
+                container.start()
+            except NotFound:
+                if self._cancel_requested or self._cancel_event.is_set():
+                    container = None
+                    t_setup = round(time.monotonic() - setup_start, 4)
+                    return JobRunResult(
+                        job_id=job.job_id,
+                        status="cancelled",
+                        exit_code=None,
+                        container_name=container_name,
+                        logs=[],
+                        cuda_oom_detected=False,
+                        artifacts=[],
+                        timings=PhaseTimings(t_download, t_setup, 0.0, 0.0),
+                        error_message="Job cancelled before container start.",
+                    )
+                raise RunnerError(f"Container vanished before start: {container_name}")
+            except (DockerException, RequestException, OSError) as exc:
+                raise RunnerError(f"Failed to start Docker trainer container: {exc}") from exc
+
             t_setup = round(time.monotonic() - setup_start, 4)
 
             train_start = time.monotonic()
@@ -600,7 +746,7 @@ class ContainerJobRunner:
                 try:
                     assert container is not None
                     wait_result["res"] = container.wait()
-                except APIError as exc:
+                except (APIError, DockerException, RequestException) as exc:
                     wait_result["err"] = exc
                 finally:
                     wait_done.set()
@@ -613,19 +759,27 @@ class ContainerJobRunner:
             cancelled = False
 
             while not wait_done.wait(timeout=0.1):
-                if self._cancel_event.is_set():
+                if self._cancel_event.is_set() or self._cancel_requested:
                     cancelled = True
                     break
                 if time.monotonic() >= deadline:
                     timed_out = True
-                    self._force_kill_and_remove(container)
+                    try:
+                        self._force_kill_and_remove(container)
+                    except RunnerError:
+                        pass
                     break
 
             wait_thread.join(timeout=5.0)
+            self._close_active_log_stream()
             log_thread.join(timeout=5.0)
             t_train = round(time.monotonic() - train_start, 4)
 
-            if cancelled or self._cancel_event.is_set():
+            with self._logs_lock:
+                logs_snapshot = list(logs)
+                oom_detected = oom_flag[0]
+
+            if cancelled or self._cancel_requested or self._cancel_event.is_set():
                 status: Literal["completed", "failed", "cancelled", "timed_out"] = "cancelled"
                 exit_code = None
                 err_msg: str | None = "Job terminated by kill-switch."
@@ -633,6 +787,10 @@ class ContainerJobRunner:
                 status = "timed_out"
                 exit_code = None
                 err_msg = f"Job exceeded execution timeout ({timeout_seconds:.1f}s)."
+            elif wait_result.get("err") is not None:
+                status = "failed"
+                exit_code = None
+                err_msg = f"Docker daemon error while waiting for container: {wait_result['err']}"
             else:
                 res_payload = wait_result.get("res")
                 exit_code = int(res_payload.get("StatusCode", -1)) if isinstance(res_payload, dict) else -1
@@ -643,7 +801,7 @@ class ContainerJobRunner:
                     status = "failed"
                     err_msg = (
                         "CUDA out of memory inside trainer container."
-                        if oom_flag[0]
+                        if oom_detected
                         else f"Container exited with status code {exit_code}."
                     )
 
@@ -662,8 +820,8 @@ class ContainerJobRunner:
                 status=status,
                 exit_code=exit_code,
                 container_name=container_name,
-                logs=logs,
-                cuda_oom_detected=oom_flag[0],
+                logs=logs_snapshot,
+                cuda_oom_detected=oom_detected,
                 artifacts=artifacts,
                 timings=PhaseTimings(t_download, t_setup, t_train, t_upload),
                 error_message=err_msg,
@@ -672,14 +830,16 @@ class ContainerJobRunner:
             if container is not None:
                 try:
                     self._force_kill_and_remove(container)
-                except RunnerError:
+                except (RunnerError, DockerException, RequestException, OSError):
                     pass
             with self._lock:
                 self._active_container = None
                 self._active_container_id = None
                 self._active_temp_root = None
-            if not caller_owns_output or self._cancel_event.is_set():
-                # Always remove runner-managed temporary workspace; if caller owns output_dir and didn't cancel, preserve it.
-                if caller_owns_output and self._cancel_event.is_set() and output_dir.exists():
-                    shutil.rmtree(output_dir, ignore_errors=True)
-            self._cleanup_temp_root(temp_root)
+            should_remove_owned_output = caller_owns_output and (
+                self._cancel_requested or self._cancel_event.is_set()
+            )
+            self._cleanup_temp_root(
+                temp_root,
+                extra_dirs=[output_dir] if should_remove_owned_output else (),
+            )

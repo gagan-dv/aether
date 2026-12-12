@@ -2,6 +2,7 @@ import { useState, type FormEvent } from 'react';
 import { AlertCircle, ArrowRight, CheckCircle2, Loader2 } from 'lucide-react';
 import { ApiError, api } from '../services/api';
 import type { AuthResponse } from '../types/aether';
+import { trackCardSpotlight } from '../utils/spotlight';
 import { BrandMark } from './BrandMark';
 import { CopyIdControl } from './CopyIdControl';
 
@@ -135,7 +136,11 @@ export function RegisterView({
 
   return (
     <main className="auth-stage">
-      <section className="auth-plate" aria-label="Node registration">
+      <section
+        className="auth-plate"
+        onMouseMove={trackCardSpotlight}
+        aria-label="Node registration"
+      >
         <div className="auth-brand-row">
           <div className="brand-lockup">
             <BrandMark />

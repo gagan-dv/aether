@@ -122,8 +122,8 @@ def _live_backend_server():
             proc.wait(timeout=5.0)
 
 
-def _list_managed_containers() -> list[object]:
-    return docker.from_env().containers.list(all=True, filters={"label": ["aether.managed=true"]})
+def _list_managed_containers() -> list[dict[str, object]]:
+    return docker.from_env().api.containers(all=True, filters={"label": ["aether.managed=true"]})
 
 
 def _cleanup_s3_keys(keys: list[str]) -> None:
@@ -458,6 +458,54 @@ for i in range(300):
             assert j2_detail["status"] == "stopped"
             assert j2_detail["worker_assignment"]["finished_at"] is not None
             assert _list_managed_containers() == []
+        finally:
+            stop_event.set()
+            agent_thread.join(timeout=15.0)
+            _cleanup_s3_keys(s3_keys)
+
+
+def test_agent_corrupt_archive_reports_failed_and_cleans_stage() -> None:
+    s3_keys: list[str] = []
+    with _live_backend_server() as api_url, httpx.Client(base_url=api_url, timeout=15.0) as client:
+        alice, bob, worker_id, stop_event, agent_thread = _setup_friends_and_worker(client, api_url)
+        alice_h = {"Authorization": f"Bearer {alice['access_token']}"}
+        bob_h = {"Authorization": f"Bearer {bob['access_token']}"}
+
+        try:
+            corrupt_bytes = b"not-a-valid-zip-archive-payload"
+            corrupt_sha = hashlib.sha256(corrupt_bytes).hexdigest()
+            created = client.post(
+                "/api/v1/jobs",
+                json={
+                    "job_name": "e2e-corrupt-zip",
+                    "target_worker_id": worker_id,
+                    "entry_file": "train.py",
+                    "configuration": {"timeout_seconds": 30},
+                    "archive_filename": "corrupt.zip",
+                    "archive_sha256": corrupt_sha,
+                    "archive_size_bytes": len(corrupt_bytes),
+                },
+                headers=bob_h,
+            ).json()
+            job_id = created["job"]["job_id"]
+            s3_keys.append(created["storage_key"])
+
+            assert httpx.put(created["upload_url"], content=corrupt_bytes, timeout=15.0).status_code in {200, 204}
+            assert client.post(f"/api/v1/jobs/{job_id}/upload-complete", headers=bob_h).status_code == 200
+            assert client.post(f"/api/v1/jobs/{job_id}/respond", json={"decision": "approved"}, headers=alice_h).status_code == 200
+
+            deadline = time.monotonic() + 20.0
+            detail: dict[str, object] = {}
+            while time.monotonic() < deadline:
+                detail = client.get(f"/api/v1/jobs/{job_id}", headers=bob_h).json()
+                if detail["status"] == "failed":
+                    break
+                time.sleep(0.2)
+
+            assert detail.get("status") == "failed", f"Expected failed status for corrupt zip, got: {detail}"
+            assert detail.get("worker_assignment", {}).get("finished_at") is not None
+            events = client.get(f"/api/v1/jobs/{job_id}/events", headers=bob_h).json()["events"]
+            assert any(ev["event_type"] == "preflight_failed" for ev in events)
         finally:
             stop_event.set()
             agent_thread.join(timeout=15.0)

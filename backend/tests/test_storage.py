@@ -27,6 +27,20 @@ def test_rustfs_presigned_put_get_and_sha256_roundtrip() -> None:
             expires_in=300,
             content_type="application/octet-stream",
         )
+        preflight = httpx.options(
+            put_url,
+            headers={
+                "Origin": "http://localhost:5173",
+                "Access-Control-Request-Method": "PUT",
+                "Access-Control-Request-Headers": "content-type",
+            },
+            timeout=10.0,
+        )
+        assert preflight.status_code in {200, 204}, preflight.text
+        assert preflight.headers.get("access-control-allow-origin") in {
+            "*",
+            "http://localhost:5173",
+        }
         put_resp = httpx.put(
             put_url,
             content=payload,

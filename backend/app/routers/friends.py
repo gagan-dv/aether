@@ -22,6 +22,8 @@ from app.services.friend_service import (
     send_friend_request,
 )
 
+from app.services.storage_service import StorageService, get_storage_service
+
 router = APIRouter(prefix="/api/v1/friends", tags=["friends"])
 
 
@@ -86,8 +88,9 @@ async def delete_friendship(
     friendship_id: UUID,
     auth: tuple[User, TokenClaims] = Depends(require_auth),
     db: AsyncSession = Depends(get_db),
+    storage: StorageService = Depends(get_storage_service),
 ) -> dict[str, str]:
     """Unfriend an accepted peer or cancel an outgoing pending request."""
     user, _claims = auth
-    detail = await remove_friend_or_cancel_request(db, user, friendship_id)
+    detail = await remove_friend_or_cancel_request(db, user, friendship_id, storage=storage)
     return {"detail": detail}

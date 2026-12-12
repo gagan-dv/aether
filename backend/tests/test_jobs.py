@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 import hashlib
 import io
 import zipfile
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -12,7 +13,10 @@ from starlette.websockets import WebSocketDisconnect
 
 from app.core.database import get_db
 from app.main import create_app
-from app.services.storage_service import StorageService
+from app.models.job import Job
+from app.models.worker import Worker
+from app.services.job_lifecycle import sweep_stale_jobs_and_workers
+from app.services.storage_service import StorageService, StorageServiceError
 from tests.conftest import TEST_DATABASE_URL, auth_headers, register_user
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
@@ -542,3 +546,336 @@ def test_job_websocket_auth_and_terminal_stream() -> None:
         for key in keys_to_clean:
             storage.delete_object(key)
         asyncio.run(engine.dispose())
+
+
+@pytest.mark.asyncio
+async def test_stale_running_approved_and_abandoned_job_sweeper(
+    client: httpx.AsyncClient,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    alice = await register_user(client, "Alice Sweeper", "sweep-a@aether.dev")
+    bob = await register_user(client, "Bob Sweeper", "sweep-b@aether.dev")
+    alice_h = auth_headers(alice["token"])
+    bob_h = auth_headers(bob["token"])
+
+    alice_worker_id = await _register_worker(client, alice_h, sharing_enabled=True)
+    await _become_friends(client, bob_h, alice["aether_id"], alice_h)
+    zip_bytes, zip_sha256 = _build_zip_bytes({"train.py": "print('sweeper')\n"})
+    storage = StorageService.from_settings()
+    s3_keys: list[str] = []
+
+    try:
+        # 1. Running job whose worker silently crashes (last_seen older than timeout + grace)
+        j_run = (
+            await client.post(
+                "/api/v1/jobs",
+                json={
+                    "job_name": "stale-running-job",
+                    "target_worker_id": alice_worker_id,
+                    "entry_file": "train.py",
+                    "configuration": {},
+                    "archive_filename": "run.zip",
+                    "archive_sha256": zip_sha256,
+                    "archive_size_bytes": len(zip_bytes),
+                },
+                headers=bob_h,
+            )
+        ).json()
+        run_job_id = j_run["job"]["job_id"]
+        s3_keys.append(j_run["storage_key"])
+        assert httpx.put(j_run["upload_url"], content=zip_bytes, timeout=10.0).status_code in {200, 204}
+        assert (await client.post(f"/api/v1/jobs/{run_job_id}/upload-complete", headers=bob_h)).status_code == 200
+        assert (await client.post(f"/api/v1/jobs/{run_job_id}/respond", json={"decision": "approved"}, headers=alice_h)).status_code == 200
+        assert (await client.post(f"/api/v1/workers/{alice_worker_id}/jobs/claim", headers=alice_h)).status_code == 200
+
+        # Also stage a partial output object that should be wiped when worker_lost triggers
+        out_presign = (
+            await client.post(
+                f"/api/v1/jobs/{run_job_id}/artifacts/presign",
+                json={"artifact_name": "partial.pt", "content_type": "application/octet-stream"},
+                headers=alice_h,
+            )
+        ).json()
+        s3_keys.append(out_presign["storage_key"])
+        assert (
+            httpx.put(
+                out_presign["upload_url"],
+                content=b"partial-bytes",
+                headers={"Content-Type": "application/octet-stream"},
+                timeout=10.0,
+            ).status_code
+            in {200, 204}
+        )
+
+        # 2. Approved job waiting on worker + 3. Abandoned unverified pending upload
+        j_app = (
+            await client.post(
+                "/api/v1/jobs",
+                json={
+                    "job_name": "stale-approved-job",
+                    "target_worker_id": alice_worker_id,
+                    "entry_file": "train.py",
+                    "configuration": {},
+                    "archive_filename": "app.zip",
+                    "archive_sha256": zip_sha256,
+                    "archive_size_bytes": len(zip_bytes),
+                },
+                headers=bob_h,
+            )
+        ).json()
+        app_job_id = j_app["job"]["job_id"]
+        s3_keys.append(j_app["storage_key"])
+        assert httpx.put(j_app["upload_url"], content=zip_bytes, timeout=10.0).status_code in {200, 204}
+        assert (await client.post(f"/api/v1/jobs/{app_job_id}/upload-complete", headers=bob_h)).status_code == 200
+        assert (await client.post(f"/api/v1/jobs/{app_job_id}/respond", json={"decision": "approved"}, headers=alice_h)).status_code == 200
+
+        j_abandoned = (
+            await client.post(
+                "/api/v1/jobs",
+                json={
+                    "job_name": "abandoned-upload-job",
+                    "target_worker_id": alice_worker_id,
+                    "entry_file": "train.py",
+                    "configuration": {},
+                    "archive_filename": "ghost.zip",
+                    "archive_sha256": zip_sha256,
+                    "archive_size_bytes": len(zip_bytes),
+                },
+                headers=bob_h,
+            )
+        ).json()
+        abandoned_job_id = j_abandoned["job"]["job_id"]
+        s3_keys.append(j_abandoned["storage_key"])
+        assert httpx.put(j_abandoned["upload_url"], content=zip_bytes, timeout=10.0).status_code in {200, 204}
+
+        past = datetime.now(UTC) - timedelta(hours=2)
+        async with db_session_factory() as db:
+            from sqlalchemy import select
+            w = await db.scalar(select(Worker).where(Worker.worker_id == UUID(alice_worker_id)))
+            assert w is not None
+            w.last_seen = past
+            ab_job = await db.scalar(select(Job).where(Job.job_id == UUID(abandoned_job_id)))
+            assert ab_job is not None
+            ab_job.created_at = past
+            await db.commit()
+
+        async with db_session_factory() as db:
+            swept = await sweep_stale_jobs_and_workers(
+                db,
+                storage,
+                heartbeat_timeout_seconds=30,
+                worker_lost_grace_seconds=15,
+                approved_offline_grace_seconds=120,
+                abandoned_upload_ttl_seconds=3600,
+            )
+            assert swept == 3
+
+        run_detail = (await client.get(f"/api/v1/jobs/{run_job_id}", headers=bob_h)).json()
+        assert run_detail["status"] == "failed"
+        assert run_detail["completed_at"] is not None
+        assert "heartbeat timeout" in (run_detail["error_message"] or "").lower()
+        assert run_detail["worker_assignment"]["status"] == "failed"
+        assert run_detail["worker_assignment"]["finished_at"] is not None
+        run_events = (await client.get(f"/api/v1/jobs/{run_job_id}/events", headers=bob_h)).json()["events"]
+        assert any(ev["event_type"] == "worker_lost" for ev in run_events)
+
+        app_detail = (await client.get(f"/api/v1/jobs/{app_job_id}", headers=bob_h)).json()
+        assert app_detail["status"] == "failed"
+        assert app_detail["worker_assignment"]["status"] == "failed"
+
+        ab_detail = (await client.get(f"/api/v1/jobs/{abandoned_job_id}", headers=bob_h)).json()
+        assert ab_detail["status"] == "failed"
+        assert ab_detail["approval"]["decision"] == "rejected"
+
+        # Orphan input & partial output RustFS objects are gone
+        for key in s3_keys:
+            with pytest.raises(StorageServiceError) as err:
+                storage.get_object_metadata(key)
+            assert err.value.status_code == 404
+    finally:
+        for key in s3_keys:
+            storage.delete_object(key)
+
+
+@pytest.mark.asyncio
+async def test_concurrency_guards_s3_cleanup_and_output_verification(
+    client: httpx.AsyncClient,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    alice = await register_user(client, "Alice Concur", "concur-a@aether.dev")
+    bob = await register_user(client, "Bob Concur", "concur-b@aether.dev")
+    alice_h = auth_headers(alice["token"])
+    bob_h = auth_headers(bob["token"])
+
+    alice_worker_id = await _register_worker(client, alice_h, sharing_enabled=True)
+    await _become_friends(client, bob_h, alice["aether_id"], alice_h)
+    zip_bytes, zip_sha256 = _build_zip_bytes({"train.py": "print('race')\n"})
+    storage = StorageService.from_settings()
+    s3_keys: list[str] = []
+
+    try:
+        # 1. Rejection deletes uploaded input archive from RustFS
+        c_rej = (
+            await client.post(
+                "/api/v1/jobs",
+                json={
+                    "job_name": "reject-clean",
+                    "target_worker_id": alice_worker_id,
+                    "entry_file": "train.py",
+                    "configuration": {},
+                    "archive_filename": "rej.zip",
+                    "archive_sha256": zip_sha256,
+                    "archive_size_bytes": len(zip_bytes),
+                },
+                headers=bob_h,
+            )
+        ).json()
+        s3_keys.append(c_rej["storage_key"])
+        assert httpx.put(c_rej["upload_url"], content=zip_bytes, timeout=10.0).status_code in {200, 204}
+        assert (await client.post(f"/api/v1/jobs/{c_rej['job']['job_id']}/upload-complete", headers=bob_h)).status_code == 200
+        assert (await client.post(f"/api/v1/jobs/{c_rej['job']['job_id']}/respond", json={"decision": "rejected"}, headers=alice_h)).status_code == 200
+        with pytest.raises(StorageServiceError) as err:
+            storage.get_object_metadata(c_rej["storage_key"])
+        assert err.value.status_code == 404
+
+        # 2. Stopping a pending job cleans S3 object & pre-claim /complete is rejected with 409
+        c_stop = (
+            await client.post(
+                "/api/v1/jobs",
+                json={
+                    "job_name": "stop-before-claim",
+                    "target_worker_id": alice_worker_id,
+                    "entry_file": "train.py",
+                    "configuration": {},
+                    "archive_filename": "stop.zip",
+                    "archive_sha256": zip_sha256,
+                    "archive_size_bytes": len(zip_bytes),
+                },
+                headers=bob_h,
+            )
+        ).json()
+        stop_jid = c_stop["job"]["job_id"]
+        s3_keys.append(c_stop["storage_key"])
+        assert httpx.put(c_stop["upload_url"], content=zip_bytes, timeout=10.0).status_code in {200, 204}
+        assert (await client.post(f"/api/v1/jobs/{stop_jid}/stop", headers=bob_h)).status_code == 200
+        with pytest.raises(StorageServiceError) as err2:
+            storage.get_object_metadata(c_stop["storage_key"])
+        assert err2.value.status_code == 404
+        pre_claim_complete = await client.post(
+            f"/api/v1/jobs/{stop_jid}/complete",
+            json={"status": "stopped", "phase_timings": {"t_download": 0, "t_setup": 0, "t_train": 0, "t_upload": 0}},
+            headers=alice_h,
+        )
+        assert pre_claim_complete.status_code == 409
+        assert pre_claim_complete.json()["code"] == "JOB_ALREADY_TERMINAL"
+
+        # 3. Missing declared output artifact on /complete rejected (409); duplicate /complete rejected (409)
+        c_run = (
+            await client.post(
+                "/api/v1/jobs",
+                json={
+                    "job_name": "duplicate-complete-guard",
+                    "target_worker_id": alice_worker_id,
+                    "entry_file": "train.py",
+                    "configuration": {},
+                    "archive_filename": "dup.zip",
+                    "archive_sha256": zip_sha256,
+                    "archive_size_bytes": len(zip_bytes),
+                },
+                headers=bob_h,
+            )
+        ).json()
+        run_jid = c_run["job"]["job_id"]
+        s3_keys.append(c_run["storage_key"])
+        assert httpx.put(c_run["upload_url"], content=zip_bytes, timeout=10.0).status_code in {200, 204}
+        assert (await client.post(f"/api/v1/jobs/{run_jid}/upload-complete", headers=bob_h)).status_code == 200
+        assert (await client.post(f"/api/v1/jobs/{run_jid}/respond", json={"decision": "approved"}, headers=alice_h)).status_code == 200
+        assert (await client.post(f"/api/v1/workers/{alice_worker_id}/jobs/claim", headers=alice_h)).status_code == 200
+
+        fake_complete = await client.post(
+            f"/api/v1/jobs/{run_jid}/complete",
+            json={
+                "status": "completed",
+                "phase_timings": {"t_download": 0.1, "t_setup": 0.1, "t_train": 0.1, "t_upload": 0.1},
+                "artifacts": [
+                    {
+                        "artifact_name": "missing.pt",
+                        "artifact_type": "output_artifact",
+                        "storage_key": f"jobs/{run_jid}/output/missing.pt",
+                        "file_hash": "a" * 64,
+                        "size_bytes": 123,
+                    }
+                ],
+            },
+            headers=alice_h,
+        )
+        assert fake_complete.status_code == 409
+        assert fake_complete.json()["code"] == "OUTPUT_ARTIFACT_MISSING"
+
+        # Now stop mid-run -> first /complete succeeds, duplicate /complete fails with 409
+        assert (await client.post(f"/api/v1/jobs/{run_jid}/stop", headers=bob_h)).status_code == 200
+        first_comp = await client.post(
+            f"/api/v1/jobs/{run_jid}/complete",
+            json={
+                "status": "stopped",
+                "phase_timings": {"t_download": 0.1, "t_setup": 0.1, "t_train": 0.5, "t_upload": 0.0},
+                "error_message": "First cleanup report",
+            },
+            headers=alice_h,
+        )
+        assert first_comp.status_code == 200
+        dup_comp = await client.post(
+            f"/api/v1/jobs/{run_jid}/complete",
+            json={
+                "status": "stopped",
+                "phase_timings": {"t_download": 9.9, "t_setup": 9.9, "t_train": 9.9, "t_upload": 9.9},
+                "error_message": "Duplicate overwrite",
+            },
+            headers=alice_h,
+        )
+        assert dup_comp.status_code == 409
+        assert dup_comp.json()["code"] == "JOB_ALREADY_TERMINAL"
+        detail_after = (await client.get(f"/api/v1/jobs/{run_jid}", headers=bob_h)).json()
+        assert detail_after["phase_timings"]["t_train"] == pytest.approx(0.5)
+        assert detail_after["error_message"] == "First cleanup report"
+
+        # 4. Worker offline approval check + re-register reconciles running orphan job
+        c_live = (
+            await client.post(
+                "/api/v1/jobs",
+                json={
+                    "job_name": "reconcile-on-register",
+                    "target_worker_id": alice_worker_id,
+                    "entry_file": "train.py",
+                    "configuration": {},
+                    "archive_filename": "live.zip",
+                    "archive_sha256": zip_sha256,
+                    "archive_size_bytes": len(zip_bytes),
+                },
+                headers=bob_h,
+            )
+        ).json()
+        live_jid = c_live["job"]["job_id"]
+        s3_keys.append(c_live["storage_key"])
+        assert httpx.put(c_live["upload_url"], content=zip_bytes, timeout=10.0).status_code in {200, 204}
+        assert (await client.post(f"/api/v1/jobs/{live_jid}/upload-complete", headers=bob_h)).status_code == 200
+        assert (await client.post(f"/api/v1/jobs/{live_jid}/respond", json={"decision": "approved"}, headers=alice_h)).status_code == 200
+        assert (await client.post(f"/api/v1/workers/{alice_worker_id}/jobs/claim", headers=alice_h)).status_code == 200
+
+        # Worker process restarts cleanly -> re-register marks crashed running job as worker_lost
+        re_reg = await client.post(
+            "/api/v1/workers/register",
+            json={
+                "worker_name": "provider-gpu-01",
+                "hostname": "test-node.local",
+                "gpu_devices": [],
+            },
+            headers=alice_h,
+        )
+        assert re_reg.status_code == 200
+        reconciled = (await client.get(f"/api/v1/jobs/{live_jid}", headers=bob_h)).json()
+        assert reconciled["status"] == "failed"
+        assert reconciled["worker_assignment"]["status"] == "failed"
+    finally:
+        for key in s3_keys:
+            storage.delete_object(key)

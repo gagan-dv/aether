@@ -1,3 +1,21 @@
+import type { JobStatus } from '../types/aether';
+
+export const JOB_STATUS_META: Record<
+  JobStatus,
+  {
+    label: string;
+    tone: 'is-sage' | 'is-indigo' | 'is-amber' | 'is-crimson' | 'is-neutral';
+  }
+> = {
+  pending: { label: 'Pending Approval', tone: 'is-amber' },
+  approved: { label: 'Approved', tone: 'is-sage' },
+  running: { label: 'Running', tone: 'is-indigo' },
+  completed: { label: 'Completed', tone: 'is-neutral' },
+  failed: { label: 'Failed', tone: 'is-crimson' },
+  rejected: { label: 'Rejected', tone: 'is-crimson' },
+  stopped: { label: 'Stopped', tone: 'is-amber' },
+};
+
 export function formatVramMb(mb: number): string {
   return `${mb.toLocaleString('en-US')} MB`;
 }
@@ -48,4 +66,44 @@ export function formatRelativeTime(isoTimestamp: string): string {
     month: 'short',
     day: 'numeric',
   });
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let value = bytes / 1024;
+  let idx = 0;
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024;
+    idx += 1;
+  }
+  return `${value >= 100 ? value.toFixed(0) : value.toFixed(1)} ${units[idx]}`;
+}
+
+export function formatSeconds(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return '--';
+  if (seconds < 10) return `${seconds.toFixed(2)}s`;
+  return `${seconds.toFixed(1)}s`;
+}
+
+export function truncateSha256(hash: string): string {
+  const clean = hash.trim();
+  if (clean.length <= 16) return clean;
+  return `${clean.slice(0, 8)}...${clean.slice(-8)}`;
+}
+
+export function formatCompactGpuName(gpuName: string): string {
+  return gpuName
+    .replace(/^NVIDIA\s+GeForce\s+/i, '')
+    .replace(/^NVIDIA\s+/i, '')
+    .replace(/^AMD\s+Radeon\s+/i, '')
+    .trim();
+}
+
+export async function computeBlobSha256(blob: Blob): Promise<string> {
+  const buffer = await blob.arrayBuffer();
+  const digest = await crypto.subtle.digest('SHA-256', buffer);
+  const bytes = new Uint8Array(digest);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }

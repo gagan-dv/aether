@@ -8,11 +8,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import AppServiceError
 from app.models.friendship import Friendship
-from app.models.job import Job
-from app.models.job_approval import JobApproval
-from app.models.job_worker import JobWorker
 from app.models.user import User
-from app.models.worker import Worker
+from app.services.job_lifecycle import (
+    cancel_unclaimed_jobs_between_users,
+    cleanup_job_prefixes,
+)
+from app.services.storage_service import StorageService
 from app.schemas.friends import (
     FriendActionResponse,
     FriendRelationshipStatus,
@@ -377,97 +378,14 @@ async def respond_to_friend_request(
     return _to_friend_action(updated, requester)
 
 
-async def _find_job_ids_between_users(
-    db: AsyncSession,
-    user_a: UUID,
-    user_b: UUID,
-) -> set[UUID]:
-    approval_jobs = (
-        await db.scalars(
-            select(Job.job_id)
-            .join(JobApproval, JobApproval.job_id == Job.job_id)
-            .join(Worker, Worker.worker_id == JobApproval.worker_id)
-            .where(
-                or_(
-                    and_(
-                        Job.sender_user_id == user_a,
-                        or_(
-                            JobApproval.approver_user_id == user_b,
-                            Worker.owner_user_id == user_b,
-                        ),
-                    ),
-                    and_(
-                        Job.sender_user_id == user_b,
-                        or_(
-                            JobApproval.approver_user_id == user_a,
-                            Worker.owner_user_id == user_a,
-                        ),
-                    ),
-                )
-            )
-        )
-    ).all()
-
-    worker_jobs = (
-        await db.scalars(
-            select(Job.job_id)
-            .join(JobWorker, JobWorker.job_id == Job.job_id)
-            .join(Worker, Worker.worker_id == JobWorker.worker_id)
-            .where(
-                or_(
-                    and_(Job.sender_user_id == user_a, Worker.owner_user_id == user_b),
-                    and_(Job.sender_user_id == user_b, Worker.owner_user_id == user_a),
-                )
-            )
-        )
-    ).all()
-
-    return set(approval_jobs) | set(worker_jobs)
-
-
-async def _reject_pending_jobs_between_users(
-    db: AsyncSession,
-    user_a: UUID,
-    user_b: UUID,
-) -> None:
-    affected_job_ids = await _find_job_ids_between_users(db, user_a, user_b)
-    if not affected_job_ids:
-        return
-
-    now = datetime.now(UTC)
-    pair_worker_ids = select(Worker.worker_id).where(
-        Worker.owner_user_id.in_((user_a, user_b))
-    )
-
-    await db.execute(
-        update(JobApproval)
-        .where(
-            JobApproval.job_id.in_(affected_job_ids),
-            JobApproval.decision == "pending",
-            or_(
-                JobApproval.approver_user_id.in_((user_a, user_b)),
-                JobApproval.worker_id.in_(pair_worker_ids),
-            ),
-        )
-        .values(decision="rejected", decided_at=now)
-    )
-
-    await db.execute(
-        update(Job)
-        .where(
-            Job.job_id.in_(affected_job_ids),
-            Job.status == "pending",
-        )
-        .values(status="rejected", completed_at=now)
-    )
-
-
 async def remove_friend_or_cancel_request(
     db: AsyncSession,
     current_user: User,
     friendship_id: UUID,
+    *,
+    storage: StorageService | None = None,
 ) -> str:
-    """Unfriend an accepted peer (rejecting pending jobs/approvals) or cancel outgoing request."""
+    """Unfriend an accepted peer (rejecting unclaimed jobs) or cancel outgoing request."""
     friendship = await db.scalar(
         select(Friendship)
         .where(Friendship.friendship_id == friendship_id)
@@ -501,13 +419,14 @@ async def remove_friend_or_cancel_request(
         return "Friend request cancelled"
 
     if friendship.status == "accepted":
-        await _reject_pending_jobs_between_users(
+        prefixes_to_clean = await cancel_unclaimed_jobs_between_users(
             db,
             friendship.requester_id,
             friendship.receiver_id,
         )
         await db.delete(friendship)
         await db.commit()
+        await cleanup_job_prefixes(storage, prefixes_to_clean)
         return "Friend removed"
 
     raise FriendServiceError(

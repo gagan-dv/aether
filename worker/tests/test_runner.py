@@ -6,17 +6,21 @@ import tarfile
 import tempfile
 import threading
 import time
+from unittest.mock import MagicMock
 import zipfile
 
 import docker
+from docker.errors import APIError, NotFound
 import pytest
 
 from runner import (
     ContainerJobRunner,
     InsufficientVramError,
     JobRunConfig,
+    RunnerError,
     SafetyViolationError,
     UnsafeArchiveError,
+    cleanup_orphan_containers,
     safe_extract_archive,
 )
 from safety import scan_directory
@@ -415,3 +419,79 @@ _ = torch.empty((1024, 1024, 2048), dtype=torch.float32, device="cuda")
     assert result.status == "failed"
     assert result.cuda_oom_detected is True
     assert _list_aether_containers("oom-01") == []
+
+
+def test_uid_10001_nested_output_dir_cleanup(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    out_dir = tmp_path / "stage_root" / "output"
+    out_dir.mkdir(parents=True)
+    (src / "train.py").write_text(
+        """
+from pathlib import Path
+sub = Path("/workspace/output/checkpoints/epoch_1")
+sub.mkdir(parents=True, exist_ok=True)
+(sub / "model.pt").write_bytes(b"ok")
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    runner = ContainerJobRunner()
+    res = runner.run(
+        JobRunConfig(
+            job_id="nested-uid-cleanup",
+            entry_file="train.py",
+            source_dir=src,
+            output_dir=out_dir,
+            timeout_seconds=30.0,
+        )
+    )
+    assert res.status == "completed"
+    assert (out_dir / "checkpoints/epoch_1/model.pt").is_file()
+
+    # Worker agent cleans up caller-owned stage_root even with UID 10001 read-only parent dirs.
+    ContainerJobRunner.remove_tree_safe(tmp_path / "stage_root")
+    assert not (tmp_path / "stage_root").exists()
+
+
+def test_daemon_wait_error_and_prestart_cancel_not_found(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "train.py").write_text("print('hi')\n", encoding="utf-8")
+
+    # 1. Docker APIError from container.wait() preserves explicit error message
+    mock_container = MagicMock()
+    mock_container.id = "deadbeef1234"
+    mock_container.wait.side_effect = APIError("daemon connection reset")
+    mock_container.logs.return_value = iter(())
+
+    mock_client = MagicMock()
+    mock_client.containers.create.return_value = mock_container
+    mock_client.api.inspect_container.side_effect = NotFound("gone")
+
+    runner = ContainerJobRunner(docker_client=mock_client)
+    runner._check_vram_headroom = lambda *_args: None  # type: ignore[method-assign]
+    res = runner.run(JobRunConfig(job_id="wait-err-01", entry_file="train.py", source_dir=src))
+    assert res.status == "failed"
+    assert "Docker daemon error" in (res.error_message or "")
+
+    # 2. Pre-start NotFound when cancel_requested is set returns cancelled cleanly
+    cancel_container = MagicMock()
+    cancel_container.id = "prestart1234"
+
+    runner2 = ContainerJobRunner(docker_client=mock_client)
+    runner2._check_vram_headroom = lambda *_args: None  # type: ignore[method-assign]
+
+    def _simulate_cancel_during_start() -> None:
+        runner2._cancel_requested = True
+        raise NotFound("removed concurrently")
+
+    cancel_container.start.side_effect = _simulate_cancel_during_start
+    mock_client.containers.create.return_value = cancel_container
+    res2 = runner2.run(JobRunConfig(job_id="prestart-cancel-01", entry_file="train.py", source_dir=src))
+    assert res2.status == "cancelled"
+
+    # 3. Orphan container cleanup helper kills and removes dangling managed containers
+    mock_client.api.containers.return_value = [{"Id": "orphan1"}, {"Id": "orphan2"}]
+    assert cleanup_orphan_containers(mock_client) == 2

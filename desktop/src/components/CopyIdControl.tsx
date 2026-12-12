@@ -5,6 +5,7 @@ interface CopyIdControlProps {
   value: string;
   variant?: 'button' | 'pill';
   idleLabel?: string;
+  labelPrefix?: string;
 }
 
 function copyTextFallback(text: string): boolean {
@@ -29,6 +30,7 @@ export function CopyIdControl({
   value,
   variant = 'button',
   idleLabel = 'Copy ID',
+  labelPrefix = 'Copy Aether ID',
 }: CopyIdControlProps) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | null>(null);
@@ -75,7 +77,7 @@ export function CopyIdControl({
       type="button"
       onClick={() => void handleCopy()}
       className={className}
-      aria-label={copied ? `Copied ${value}` : `Copy Aether ID ${value}`}
+      aria-label={copied ? `Copied ${value}` : `${labelPrefix} ${value}`}
     >
       {copied ? <Check size={13} strokeWidth={2} aria-hidden="true" /> : <Copy size={13} strokeWidth={1.75} aria-hidden="true" />}
       <span>{copied ? 'Copied' : idleLabel}</span>

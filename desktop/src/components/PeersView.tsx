@@ -15,10 +15,16 @@ import {
 import { ApiError, api } from '../services/api';
 import type {
   FriendsSnapshot,
+  PeerGpu,
   PeerLookupResult,
   User,
 } from '../types/aether';
-import { formatRelativeTime } from '../utils/format';
+import {
+  formatCompactGpuName,
+  formatRelativeTime,
+  formatVramMb,
+} from '../utils/format';
+import { trackCardSpotlight } from '../utils/spotlight';
 
 interface PeersViewProps {
   user: User;
@@ -40,6 +46,7 @@ function clearLookupFriendship(prev: PeerLookupResult): PeerLookupResult {
 
 export function PeersView({ user }: PeersViewProps) {
   const [snapshot, setSnapshot] = useState<FriendsSnapshot | null>(null);
+  const [peerGpus, setPeerGpus] = useState<PeerGpu[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -57,6 +64,7 @@ export function PeersView({ user }: PeersViewProps) {
 
   const loadSeqRef = useRef(0);
   const lookupSeqRef = useRef(0);
+  const lookupBusyRef = useRef(false);
   const inFlightIdsRef = useRef<Set<string>>(new Set());
 
   const loadFriends = useCallback(async (showSkeleton = false) => {
@@ -66,9 +74,14 @@ export function PeersView({ user }: PeersViewProps) {
     }
     setLoadError(null);
     try {
-      const data = await api.getFriendsSnapshot();
+      const [data, livePeerGpus] = await Promise.all([
+        api.getFriendsSnapshot(),
+        api.getAvailablePeerGpus().catch(() => [] as PeerGpu[]),
+      ]);
       if (seq !== loadSeqRef.current) return;
       setSnapshot(data);
+      setPeerGpus(livePeerGpus);
+      setActionError(null);
     } catch (error) {
       if (seq !== loadSeqRef.current) return;
       setLoadError(getErrorMessage(error, 'Unable to load peers right now.'));
@@ -145,8 +158,10 @@ export function PeersView({ user }: PeersViewProps) {
   }
 
   async function handleLookupSendRequest() {
-    if (!lookupResult || lookupActionBusy || isSearching) return;
+    if (!lookupResult || lookupBusyRef.current || isSearching) return;
+    lookupBusyRef.current = true;
     const targetAetherId = lookupResult.peer.aether_id;
+    setActionError(null);
     setLookupActionError(null);
     setLookupActionBusy(true);
     try {
@@ -166,6 +181,7 @@ export function PeersView({ user }: PeersViewProps) {
         getErrorMessage(error, 'Unable to send friend request.'),
       );
     } finally {
+      lookupBusyRef.current = false;
       setLookupActionBusy(false);
     }
   }
@@ -175,14 +191,16 @@ export function PeersView({ user }: PeersViewProps) {
     if (
       !lookupResult ||
       !targetFriendshipId ||
-      lookupActionBusy ||
+      lookupBusyRef.current ||
       isSearching ||
       inFlightIdsRef.current.has(targetFriendshipId)
     ) {
       return;
     }
 
+    lookupBusyRef.current = true;
     const targetAetherId = lookupResult.peer.aether_id;
+    setActionError(null);
     setLookupActionError(null);
     setLookupActionBusy(true);
     setItemBusy(targetFriendshipId, true);
@@ -201,6 +219,7 @@ export function PeersView({ user }: PeersViewProps) {
         getErrorMessage(error, 'Unable to accept incoming request.'),
       );
     } finally {
+      lookupBusyRef.current = false;
       setItemBusy(targetFriendshipId, false);
       setLookupActionBusy(false);
     }
@@ -275,6 +294,13 @@ export function PeersView({ user }: PeersViewProps) {
   const inlineBannerError = actionError ?? (snapshot ? loadError : null);
   const lookupErrorMessage = lookupError ?? lookupActionError ?? '';
   const lookupErrorId = 'peer-lookup-error';
+
+  const peerGpuByAetherId = new Map<string, PeerGpu>();
+  for (const gpu of peerGpus) {
+    if (!peerGpuByAetherId.has(gpu.owner_aether_id)) {
+      peerGpuByAetherId.set(gpu.owner_aether_id, gpu);
+    }
+  }
 
   let metaDotClass = 'meta-dot is-paused';
   if (isInitialLoadError) {
@@ -354,7 +380,7 @@ export function PeersView({ user }: PeersViewProps) {
   }
 
   return (
-    <main className="main-workspace">
+    <main className="main-workspace view-enter">
       <header className="workspace-header">
         <h1 className="workspace-title">Peers &amp; GPUs</h1>
         <div className="workspace-meta">
@@ -364,10 +390,13 @@ export function PeersView({ user }: PeersViewProps) {
       </header>
 
       <div className="peers-lookup-section">
-        <section className="lookup-card" aria-label="Exact Aether ID lookup">
+        <section
+          className="lookup-card bento-card"
+          onMouseMove={trackCardSpotlight}
+          aria-label="Exact Aether ID lookup"
+        >
           <div className="lookup-header">
             <h2 className="panel-title">Add Trusted Peer</h2>
-            <span className="lookup-format-hint mono-data">AETH-XXXX-XXXX</span>
           </div>
 
           <form
@@ -375,19 +404,32 @@ export function PeersView({ user }: PeersViewProps) {
             onSubmit={(e) => void handleLookupSubmit(e)}
             noValidate
           >
-            <input
-              type="text"
-              value={lookupInput}
-              onChange={(e) => handleLookupChange(e.target.value)}
-              placeholder="AETH-XXXX-XXXX"
-              aria-label="Lookup peer by Aether ID"
-              aria-invalid={Boolean(lookupError)}
-              aria-describedby={lookupErrorMessage ? lookupErrorId : undefined}
-              disabled={isSearching || lookupActionBusy}
-              className={`field-input mono-data lookup-input${
-                lookupError ? ' has-error' : ''
+            <div
+              className={`lookup-command-shell${
+                lookupError || lookupActionError ? ' has-error' : ''
               }`}
-            />
+            >
+              <Search
+                size={15}
+                strokeWidth={1.75}
+                className="lookup-command-icon"
+                aria-hidden="true"
+              />
+              <input
+                type="text"
+                value={lookupInput}
+                onChange={(e) => handleLookupChange(e.target.value)}
+                placeholder="Enter friend's exact Aether ID (AETH-XXXX-XXXX)"
+                aria-label="Lookup peer by Aether ID"
+                aria-invalid={Boolean(lookupError)}
+                aria-describedby={lookupErrorMessage ? lookupErrorId : undefined}
+                disabled={isSearching || lookupActionBusy}
+                className="lookup-command-input mono-data"
+              />
+              <span className="lookup-format-chip mono-data" aria-hidden="true">
+                AETH-XXXX-XXXX
+              </span>
+            </div>
             <button
               type="submit"
               className="btn-primary lookup-submit-btn"
@@ -429,14 +471,12 @@ export function PeersView({ user }: PeersViewProps) {
           ) : null}
         </section>
 
-        <div className="form-alert-slot" aria-live="polite">
-          {inlineBannerError ? (
-            <div className="form-alert" role="alert">
-              <AlertCircle size={15} strokeWidth={1.75} aria-hidden="true" />
-              <span>{inlineBannerError}</span>
-            </div>
-          ) : null}
-        </div>
+        {inlineBannerError ? (
+          <div className="form-alert" role="alert">
+            <AlertCircle size={15} strokeWidth={1.75} aria-hidden="true" />
+            <span>{inlineBannerError}</span>
+          </div>
+        ) : null}
       </div>
 
       {isLoading && !snapshot ? (
@@ -458,7 +498,11 @@ export function PeersView({ user }: PeersViewProps) {
           </div>
         </div>
       ) : isInitialLoadError ? (
-        <section className="panel-card peers-error-panel" aria-label="Peer load error">
+        <section
+          className="panel-card bento-card peers-error-panel"
+          onMouseMove={trackCardSpotlight}
+          aria-label="Peer load error"
+        >
           <div className="empty-state">
             <div className="empty-icon-frame">
               <AlertCircle size={17} strokeWidth={1.75} aria-hidden="true" />
@@ -476,8 +520,16 @@ export function PeersView({ user }: PeersViewProps) {
           </div>
         </section>
       ) : (
-        <div className="peers-panels">
-          <section className="panel-card" aria-label="Trusted friends">
+        <div className="peers-panels bento-matrix-shell">
+          <span className="bento-crosshair is-top-left" aria-hidden="true" />
+          <span className="bento-crosshair is-top-right" aria-hidden="true" />
+          <span className="bento-crosshair is-bottom-left" aria-hidden="true" />
+          <span className="bento-crosshair is-bottom-right" aria-hidden="true" />
+          <section
+            className="panel-card bento-card"
+            onMouseMove={trackCardSpotlight}
+            aria-label="Trusted friends"
+          >
             <div className="panel-header">
               <div className="panel-title-group">
                 <h2 className="panel-title">Trusted Friends</h2>
@@ -502,6 +554,9 @@ export function PeersView({ user }: PeersViewProps) {
                   {friends.map((friend) => {
                     const isBusy = Boolean(busyIds[friend.friendship_id]);
                     const isArmed = confirmUnfriendId === friend.friendship_id;
+                    const liveGpu = peerGpuByAetherId.get(friend.aether_id);
+                    const isOnlineShared =
+                      liveGpu?.availability === 'available';
 
                     return (
                       <div key={friend.friendship_id} className="peer-list-row">
@@ -512,9 +567,26 @@ export function PeersView({ user }: PeersViewProps) {
                               {friend.aether_id}
                             </span>
                           </div>
-                          <span className="status-badge is-neutral telemetry-placeholder-badge">
-                            Worker offline · GPU telemetry coming in Phase 2
-                          </span>
+                          {liveGpu ? (
+                            <div className="peer-live-meta">
+                              <span
+                                className={`status-badge ${
+                                  isOnlineShared ? 'is-sage' : 'is-amber'
+                                }`}
+                              >
+                                {isOnlineShared ? 'Online · Shared' : 'In Use'}
+                              </span>
+                              <span className="peer-live-hardware mono-data">
+                                {liveGpu.worker_name} ·{' '}
+                                {formatCompactGpuName(liveGpu.gpu_name)} ·{' '}
+                                {formatVramMb(liveGpu.free_vram_mb)} free
+                              </span>
+                            </div>
+                          ) : (
+                            <span className="status-badge is-neutral telemetry-placeholder-badge">
+                              Worker offline
+                            </span>
+                          )}
                         </div>
 
                         <div className="peer-row-actions-fixed">
@@ -561,7 +633,13 @@ export function PeersView({ user }: PeersViewProps) {
           </section>
 
           <div className="peers-side-column">
-            <section className="panel-card" aria-label="Incoming friend requests">
+            <section
+              className={`panel-card bento-card${
+                incoming.length > 0 ? ' is-wash-amber' : ''
+              }`}
+              onMouseMove={trackCardSpotlight}
+              aria-label="Incoming friend requests"
+            >
               <div className="panel-header">
                 <div className="panel-title-group">
                   <h2 className="panel-title">Incoming Requests</h2>
@@ -631,7 +709,8 @@ export function PeersView({ user }: PeersViewProps) {
             </section>
 
             <section
-              className="panel-card outgoing-card"
+              className="panel-card bento-card outgoing-card"
+              onMouseMove={trackCardSpotlight}
               aria-label="Outgoing pending requests"
             >
               <h2 className="outgoing-heading">

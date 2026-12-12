@@ -8,11 +8,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.exceptions import AppServiceError
 from app.models.friendship import Friendship
 from app.models.gpu_device import GpuDevice
-from app.models.job import Job
-from app.models.job_event import JobEvent
-from app.models.job_worker import JobWorker
 from app.models.user import User
 from app.models.worker import Worker
+from app.services.job_lifecycle import (
+    cleanup_job_prefixes,
+    reconcile_worker_jobs_on_lifecycle,
+    stop_active_jobs_for_worker,
+)
+from app.services.storage_service import StorageService
 from app.schemas.workers import (
     AvailablePeerGpuResponse,
     AvailablePeerGpusResponse,
@@ -95,14 +98,18 @@ async def _load_worker_gpus(db: AsyncSession, worker_id: UUID) -> list[GpuDevice
     )
 
 
-async def _get_owned_worker(
+async def get_owned_worker(
     db: AsyncSession,
     worker_id: UUID,
     owner_user_id: UUID,
+    *,
+    for_update: bool = True,
 ) -> Worker:
-    worker = await db.scalar(
-        select(Worker).where(Worker.worker_id == worker_id).with_for_update()
-    )
+    """Load an owned worker row, optionally locking it FOR UPDATE."""
+    stmt = select(Worker).where(Worker.worker_id == worker_id)
+    if for_update:
+        stmt = stmt.with_for_update()
+    worker = await db.scalar(stmt)
     if worker is None:
         raise WorkerServiceError(
             status_code=404,
@@ -168,6 +175,8 @@ async def register_worker(
     current_user: User,
     payload: WorkerRegisterRequest,
     timeout_seconds: int,
+    *,
+    storage: StorageService | None = None,
 ) -> WorkerResponse:
     """Idempotently register or refresh a worker and its attached GPU devices."""
     worker_name = payload.worker_name.strip()
@@ -199,7 +208,14 @@ async def register_worker(
             if payload.listen_port is not None:
                 existing.listen_port = payload.listen_port
             gpus = await _sync_registered_gpus(db, existing, payload)
+            prefixes_to_clean = await reconcile_worker_jobs_on_lifecycle(
+                db,
+                existing,
+                now=now,
+                reason="Worker re-registered before previous job finished.",
+            )
             await db.commit()
+            await cleanup_job_prefixes(storage, prefixes_to_clean)
             await db.refresh(existing)
             for gpu in gpus:
                 await db.refresh(gpu)
@@ -252,9 +268,11 @@ async def record_worker_heartbeat(
     worker_id: UUID,
     payload: WorkerHeartbeatRequest,
     timeout_seconds: int,
+    *,
+    storage: StorageService | None = None,
 ) -> WorkerHeartbeatResponse:
     """Update worker last_seen + GPU telemetry and return authoritative sharing_enabled."""
-    worker = await _get_owned_worker(db, worker_id, current_user.user_id)
+    worker = await get_owned_worker(db, worker_id, current_user.user_id, for_update=True)
     now = datetime.now(UTC)
 
     worker.last_seen = now
@@ -281,7 +299,17 @@ async def record_worker_heartbeat(
         if update_item.temperature_c is not None:
             target_gpu.temperature_c = update_item.temperature_c
 
+    prefixes_to_clean: list[str] = []
+    if payload.status == "offline":
+        prefixes_to_clean = await reconcile_worker_jobs_on_lifecycle(
+            db,
+            worker,
+            now=now,
+            reason="Worker disconnected cleanly while job execution was incomplete.",
+        )
+
     await db.commit()
+    await cleanup_job_prefixes(storage, prefixes_to_clean)
     await db.refresh(worker)
     online = is_worker_online(worker, datetime.now(UTC), timeout_seconds)
 
@@ -294,54 +322,24 @@ async def record_worker_heartbeat(
     )
 
 
-async def _stop_active_jobs_for_worker(
-    db: AsyncSession,
-    worker: Worker,
-    now: datetime,
-) -> None:
-    rows = (
-        await db.execute(
-            select(Job, JobWorker)
-            .join(JobWorker, JobWorker.job_id == Job.job_id)
-            .where(
-                JobWorker.worker_id == worker.worker_id,
-                Job.status.in_(("approved", "running")),
-            )
-            .with_for_update(of=Job)
-        )
-    ).all()
-
-    for job, job_worker in rows:
-        job.status = "stopped"
-        if job.completed_at is None:
-            job.completed_at = now
-        job_worker.status = "stopped"
-        if job_worker.finished_at is None:
-            job_worker.finished_at = now
-        db.add(
-            JobEvent(
-                job_id=job.job_id,
-                worker_id=worker.worker_id,
-                event_type="kill_switch_stopped",
-                message=f"Provider disabled sharing on worker '{worker.worker_name}'; job stopped.",
-            )
-        )
-
-
 async def set_worker_sharing(
     db: AsyncSession,
     current_user: User,
     worker_id: UUID,
     sharing_enabled: bool,
     timeout_seconds: int,
+    *,
+    storage: StorageService | None = None,
 ) -> WorkerResponse:
     """Persist sharing_enabled toggle and stop active/approved jobs if disabled."""
-    worker = await _get_owned_worker(db, worker_id, current_user.user_id)
+    worker = await get_owned_worker(db, worker_id, current_user.user_id, for_update=True)
     now = datetime.now(UTC)
     worker.sharing_enabled = sharing_enabled
+    prefixes_to_clean: list[str] = []
     if not sharing_enabled:
-        await _stop_active_jobs_for_worker(db, worker, now)
+        prefixes_to_clean = await stop_active_jobs_for_worker(db, worker, now)
     await db.commit()
+    await cleanup_job_prefixes(storage, prefixes_to_clean)
     await db.refresh(worker)
     gpus = await _load_worker_gpus(db, worker.worker_id)
     return _to_worker_response(
