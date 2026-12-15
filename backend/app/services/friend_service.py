@@ -1,5 +1,5 @@
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import and_, or_, select, update
@@ -8,7 +8,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import AppServiceError
 from app.models.friendship import Friendship
+from app.models.job import Job
+from app.models.job_worker import JobWorker
 from app.models.user import User
+from app.models.worker import Worker
 from app.services.job_lifecycle import (
     cancel_unclaimed_jobs_between_users,
     cleanup_job_prefixes,
@@ -25,6 +28,7 @@ from app.schemas.friends import (
 )
 
 AETHER_ID_PATTERN = re.compile(r"^AETH-[A-Z0-9]{4}-[A-Z0-9]{4}$")
+_ACTIVE_JOB_STATUSES: tuple[str, ...] = ("pending", "pending_approval", "approved", "running")
 
 
 class FriendServiceError(AppServiceError):
@@ -73,13 +77,20 @@ def _map_relationship_status(
     return "pending_incoming", str(friendship.friendship_id)
 
 
-def _to_friend_summary(friendship: Friendship, peer: User) -> FriendSummaryResponse:
+def _to_friend_summary(
+    friendship: Friendship,
+    peer: User,
+    *,
+    active_jobs_count: int = 0,
+) -> FriendSummaryResponse:
     return FriendSummaryResponse(
         user_id=str(peer.user_id),
         name=peer.name,
         aether_id=peer.aether_id,
         friendship_id=str(friendship.friendship_id),
         created_at=friendship.created_at,
+        active_jobs_count=active_jobs_count,
+        has_active_job=active_jobs_count > 0,
     )
 
 
@@ -293,6 +304,38 @@ async def list_friends(
         ).all()
         users_by_id = {u.user_id: u for u in peer_users}
 
+    accepted_peer_ids = {
+        row.receiver_id if row.requester_id == current_user.user_id else row.requester_id
+        for row in rows
+        if row.status == "accepted"
+    }
+    active_job_ids_by_peer: dict[UUID, set[UUID]] = {pid: set() for pid in accepted_peer_ids}
+    if accepted_peer_ids:
+        sender_rows = (
+            await db.execute(
+                select(Job.sender_user_id, Job.job_id).where(
+                    Job.sender_user_id.in_(accepted_peer_ids),
+                    Job.status.in_(_ACTIVE_JOB_STATUSES),
+                )
+            )
+        ).all()
+        for uid, jid in sender_rows:
+            active_job_ids_by_peer[uid].add(jid)
+
+        owner_rows = (
+            await db.execute(
+                select(Worker.owner_user_id, JobWorker.job_id)
+                .join(JobWorker, JobWorker.worker_id == Worker.worker_id)
+                .join(Job, Job.job_id == JobWorker.job_id)
+                .where(
+                    Worker.owner_user_id.in_(accepted_peer_ids),
+                    Job.status.in_(_ACTIVE_JOB_STATUSES),
+                )
+            )
+        ).all()
+        for uid, jid in owner_rows:
+            active_job_ids_by_peer[uid].add(jid)
+
     friends: list[FriendSummaryResponse] = []
     incoming_requests: list[FriendSummaryResponse] = []
     outgoing_requests: list[FriendSummaryResponse] = []
@@ -304,13 +347,18 @@ async def list_friends(
         if peer is None:
             continue
 
-        item = _to_friend_summary(row, peer)
         if row.status == "accepted":
-            friends.append(item)
+            friends.append(
+                _to_friend_summary(
+                    row,
+                    peer,
+                    active_jobs_count=len(active_job_ids_by_peer.get(peer_id, ())),
+                )
+            )
         elif is_requester:
-            outgoing_requests.append(item)
+            outgoing_requests.append(_to_friend_summary(row, peer))
         else:
-            incoming_requests.append(item)
+            incoming_requests.append(_to_friend_summary(row, peer))
 
     friends.sort(key=lambda item: item.name.lower())
     incoming_requests.sort(key=lambda item: item.created_at, reverse=True)
@@ -434,3 +482,35 @@ async def remove_friend_or_cancel_request(
         message="Rejected friend requests cannot be removed.",
         code="REQUEST_NOT_PENDING",
     )
+
+
+async def expire_stale_friend_requests(
+    db: AsyncSession,
+    *,
+    ttl_hours: int = 72,
+    now: datetime | None = None,
+    commit: bool = True,
+) -> int:
+    """Automatically reject pending friend requests older than ttl_hours."""
+    ref_now = now or datetime.now(UTC)
+    cutoff = ref_now - timedelta(hours=max(1, ttl_hours))
+    expired_rows = list(
+        (
+            await db.scalars(
+                select(Friendship)
+                .where(
+                    Friendship.status == "pending",
+                    Friendship.created_at < cutoff,
+                )
+                .with_for_update(skip_locked=True)
+            )
+        ).all()
+    )
+    for edge in expired_rows:
+        edge.status = "rejected"
+    if commit:
+        if expired_rows:
+            await db.commit()
+        else:
+            await db.rollback()
+    return len(expired_rows)

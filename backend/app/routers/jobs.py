@@ -119,6 +119,8 @@ async def respond_job(
         user,
         job_id,
         payload.decision,
+        approval_id=payload.approval_id,
+        worker_id=payload.worker_id,
         timeout_seconds=timeout,
         storage=storage,
     )

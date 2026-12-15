@@ -381,9 +381,10 @@ async def sweep_stale_jobs_and_workers(
     worker_lost_grace_seconds: int = 15,
     approved_offline_grace_seconds: int = 120,
     abandoned_upload_ttl_seconds: int = 3600,
+    job_approval_ttl_minutes: int = 30,
     now: datetime | None = None,
 ) -> int:
-    """Reclaim orphaned running/approved/unverified jobs and clean orphan S3 objects."""
+    """Reclaim orphaned running/approved/unverified/unapproved jobs and clean orphan S3 objects."""
     ref_now = now or datetime.now(UTC)
     stale_cutoff = ref_now - timedelta(
         seconds=max(1, heartbeat_timeout_seconds + worker_lost_grace_seconds)
@@ -392,6 +393,7 @@ async def sweep_stale_jobs_and_workers(
         seconds=max(1, heartbeat_timeout_seconds + approved_offline_grace_seconds)
     )
     abandoned_cutoff = ref_now - timedelta(seconds=max(1, abandoned_upload_ttl_seconds))
+    approval_cutoff = ref_now - timedelta(minutes=max(1, job_approval_ttl_minutes))
 
     prefixes_to_clean: list[str] = []
     handled_job_ids: set[UUID] = set()
@@ -562,6 +564,56 @@ async def sweep_stale_jobs_and_workers(
             approval.decided_at = ref_now
         if job_worker is not None and job_worker.finished_at is None:
             job_worker.status = "failed"
+            job_worker.finished_at = ref_now
+
+    # 3b. Auto-reject verified pending / pending_approval jobs whose approval TTL expired.
+    expired_approval_rows = (
+        await db.execute(
+            select(Job, JobApproval, JobWorker)
+            .outerjoin(JobApproval, JobApproval.job_id == Job.job_id)
+            .outerjoin(JobWorker, JobWorker.job_id == Job.job_id)
+            .where(
+                Job.status.in_(_PRE_APPROVAL_JOB_STATUSES),
+                Job.created_at < approval_cutoff,
+            )
+            .order_by(Job.created_at.asc(), JobWorker.worker_rank.asc())
+            .with_for_update(of=(Job,), skip_locked=True)
+        )
+    ).all()
+
+    seen_expired_approvals: set[UUID] = set()
+    for job, approval, job_worker in expired_approval_rows:
+        if job.job_id in handled_job_ids and job.job_id not in seen_expired_approvals:
+            continue
+        meta = dict(job.runtime_metadata or {})
+        if not bool(meta.get("upload_verified", False)):
+            continue
+        if job.job_id not in seen_expired_approvals:
+            if job.status not in _PRE_APPROVAL_JOB_STATUSES:
+                continue
+            seen_expired_approvals.add(job.job_id)
+            reason = f"Job approval expired after {max(1, job_approval_ttl_minutes)} minute(s) without approval."
+            meta["execution_finalized"] = True
+            meta["error_message"] = reason
+            job.status = "rejected"
+            job.completed_at = ref_now
+            job.runtime_metadata = meta
+            prefixes_to_clean.append(f"jobs/{job.job_id}/")
+            db.add(
+                JobEvent(
+                    job_id=job.job_id,
+                    worker_id=job_worker.worker_id if job_worker is not None else None,
+                    event_type="approval_expired",
+                    message=reason,
+                )
+            )
+            handled_job_ids.add(job.job_id)
+            updated_jobs += 1
+        if approval is not None and approval.decision == "pending":
+            approval.decision = "rejected"
+            approval.decided_at = approval.decided_at or ref_now
+        if job_worker is not None and job_worker.finished_at is None:
+            job_worker.status = "rejected"
             job_worker.finished_at = ref_now
 
     # 4. Also flip remaining stale workers offline so persisted DB status reflects liveness.

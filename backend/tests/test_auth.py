@@ -249,3 +249,41 @@ async def test_configurable_cors_origins_and_regex(
         monkeypatch.delenv("CORS_ORIGINS", raising=False)
         monkeypatch.delenv("CORS_ORIGIN_REGEX", raising=False)
         get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_patch_auth_me_updates_display_name() -> None:
+    fake_db = InMemoryAuthSession()
+    app = create_app()
+
+    async def override_get_db():
+        yield fake_db
+
+    app.dependency_overrides[get_db] = override_get_db
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8000") as client:
+        assert (await client.patch("/api/v1/auth/me", json={"name": "Ada"})).status_code == 401
+
+        reg = await client.post(
+            "/api/v1/auth/register",
+            json={"name": "Maya Lin", "email": "maya@aether.dev", "password": "securepassword1"},
+        )
+        assert reg.status_code == 201
+        headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+        assert (await client.patch("/api/v1/auth/me", json={"name": "   "}, headers=headers)).status_code == 422
+        assert (await client.patch("/api/v1/auth/me", json={"name": "x" * 121}, headers=headers)).status_code == 422
+
+        updated = await client.patch(
+            "/api/v1/auth/me",
+            json={"name": "  Ada Lovelace  "},
+            headers=headers,
+        )
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["name"] == "Ada Lovelace"
+        assert updated.json()["node_label"] == "ada-lovelace-node"
+
+        me_res = await client.get("/api/v1/auth/me", headers=headers)
+        assert me_res.status_code == 200
+        assert me_res.json()["name"] == "Ada Lovelace"
+        assert me_res.json()["node_label"] == "ada-lovelace-node"

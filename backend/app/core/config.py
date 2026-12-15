@@ -30,6 +30,8 @@ class Settings(BaseSettings):
     job_sweeper_interval_seconds: int = 10
     abandoned_upload_ttl_seconds: int = 3600
     approved_offline_grace_seconds: int = 120
+    friend_request_ttl_hours: int = 72
+    job_approval_ttl_minutes: int = 30
     max_archive_size_bytes: int = 512 * 1024 * 1024
     s3_endpoint_url: str = "http://127.0.0.1:9000"
     s3_public_endpoint_url: str | None = None

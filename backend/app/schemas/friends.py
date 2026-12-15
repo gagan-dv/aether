@@ -47,13 +47,18 @@ class FriendRequestRespond(BaseModel):
 
 
 class FriendSummaryResponse(BaseModel):
-    """Serialized peer friendship or pending request item."""
+    """Serialized peer friendship or pending request item with live activity status."""
 
     user_id: str
     name: str
     aether_id: str
     friendship_id: str
     created_at: datetime
+    active_jobs_count: int = 0
+    has_active_job: bool = False
+
+
+FriendItemResponse = FriendSummaryResponse
 
 
 class FriendActionResponse(BaseModel):

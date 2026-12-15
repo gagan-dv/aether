@@ -1492,3 +1492,132 @@ async def test_distributed_validation_and_port_collision_avoidance(
     finally:
         for key in s3_keys:
             storage.delete_object(key)
+
+
+@pytest.mark.asyncio
+async def test_same_owner_multi_gpu_ddp_approval_and_approval_ttl_expiry(
+    client: httpx.AsyncClient,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    alice = await register_user(client, "Alice MultiGPU", "ddp-same-owner-a@aether.dev")
+    bob = await register_user(client, "Bob Requester", "ddp-same-owner-b@aether.dev")
+    alice_h = auth_headers(alice["token"])
+    bob_h = auth_headers(bob["token"])
+
+    w0_id = await _register_worker(client, alice_h, worker_name="alice-gpu-0", advertised_host="100.64.5.10")
+    w1_id = await _register_worker(client, alice_h, worker_name="alice-gpu-1", advertised_host="100.64.5.11")
+    await _become_friends(client, bob_h, alice["aether_id"], alice_h)
+
+    zip_bytes, zip_sha256 = _build_zip_bytes({"train.py": "print('same owner multi gpu')\n"})
+    storage = StorageService.from_settings()
+    s3_keys: list[str] = []
+
+    try:
+        # 1. Single respond call from Alice approves all owned workers on a 2-rank DDP job without deadlock.
+        created1 = (
+            await client.post(
+                "/api/v1/jobs",
+                json={
+                    "job_name": "same-owner-bulk-approve",
+                    "target_worker_ids": [w0_id, w1_id],
+                    "training_mode": "distributed",
+                    "ddp_backend": "nccl",
+                    "entry_file": "train.py",
+                    "archive_filename": "same1.zip",
+                    "archive_sha256": zip_sha256,
+                    "archive_size_bytes": len(zip_bytes),
+                },
+                headers=bob_h,
+            )
+        ).json()
+        jid1 = created1["job"]["job_id"]
+        s3_keys.append(created1["storage_key"])
+        assert httpx.put(created1["upload_url"], content=zip_bytes, timeout=10.0).status_code in {200, 204}
+        assert (await client.post(f"/api/v1/jobs/{jid1}/upload-complete", headers=bob_h)).status_code == 200
+
+        bulk_approve = await client.post(
+            f"/api/v1/jobs/{jid1}/respond",
+            json={"decision": "approved"},
+            headers=alice_h,
+        )
+        assert bulk_approve.status_code == 200, bulk_approve.text
+        bulk_body = bulk_approve.json()
+        assert bulk_body["status"] == "approved"
+        assert bulk_body["master_addr"] == "100.64.5.10"
+        assert isinstance(bulk_body["master_port"], int)
+        assert [a["decision"] for a in bulk_body["approvals"]] == ["approved", "approved"]
+        assert [w["status"] for w in bulk_body["workers"]] == ["assigned", "assigned"]
+
+        # 2. Scoped approval by worker_id -> pending_approval -> approval TTL expiry auto-rejects job + S3.
+        created2 = (
+            await client.post(
+                "/api/v1/jobs",
+                json={
+                    "job_name": "same-owner-partial-expire",
+                    "target_worker_ids": [w0_id, w1_id],
+                    "training_mode": "distributed",
+                    "ddp_backend": "gloo",
+                    "entry_file": "train.py",
+                    "archive_filename": "same2.zip",
+                    "archive_sha256": zip_sha256,
+                    "archive_size_bytes": len(zip_bytes),
+                },
+                headers=bob_h,
+            )
+        ).json()
+        jid2 = created2["job"]["job_id"]
+        s3_keys.append(created2["storage_key"])
+        assert httpx.put(created2["upload_url"], content=zip_bytes, timeout=10.0).status_code in {200, 204}
+        assert (await client.post(f"/api/v1/jobs/{jid2}/upload-complete", headers=bob_h)).status_code == 200
+
+        partial_approve = await client.post(
+            f"/api/v1/jobs/{jid2}/respond",
+            json={"decision": "approved", "worker_id": w0_id},
+            headers=alice_h,
+        )
+        assert partial_approve.status_code == 200, partial_approve.text
+        assert partial_approve.json()["status"] == "pending_approval"
+        assert [a["decision"] for a in partial_approve.json()["approvals"]] == ["approved", "pending"]
+
+        # Fresh job within TTL stays pending_approval during sweep
+        async with db_session_factory() as db:
+            swept_fresh = await sweep_stale_jobs_and_workers(
+                db,
+                storage,
+                heartbeat_timeout_seconds=30,
+                job_approval_ttl_minutes=30,
+            )
+            assert swept_fresh == 0
+
+        # Backdate jid2 past 30-min approval TTL -> sweep auto-rejects job, remaining approval, and JobWorkers + wipes S3
+        async with db_session_factory() as db:
+            from sqlalchemy import select
+            job2_row = await db.scalar(select(Job).where(Job.job_id == UUID(jid2)))
+            assert job2_row is not None
+            job2_row.created_at = datetime.now(UTC) - timedelta(minutes=35)
+            await db.commit()
+
+        async with db_session_factory() as db:
+            swept_expired = await sweep_stale_jobs_and_workers(
+                db,
+                storage,
+                heartbeat_timeout_seconds=30,
+                job_approval_ttl_minutes=30,
+            )
+            assert swept_expired == 1
+
+        expired_detail = (await client.get(f"/api/v1/jobs/{jid2}", headers=bob_h)).json()
+        assert expired_detail["status"] == "rejected"
+        assert [a["decision"] for a in expired_detail["approvals"]] == ["approved", "rejected"]
+        assert [w["status"] for w in expired_detail["workers"]] == ["rejected", "rejected"]
+        ev_types = [
+            ev["event_type"]
+            for ev in (await client.get(f"/api/v1/jobs/{jid2}/events", headers=bob_h)).json()["events"]
+        ]
+        assert "approval_expired" in ev_types
+        with pytest.raises(StorageServiceError) as s3_err:
+            storage.get_object_metadata(created2["storage_key"])
+        assert s3_err.value.status_code == 404
+    finally:
+        for key in s3_keys:
+            storage.delete_object(key)

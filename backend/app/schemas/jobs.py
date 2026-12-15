@@ -38,9 +38,14 @@ class JobCreateRequest(BaseModel):
 
 
 class JobRespondRequest(BaseModel):
-    """Provider decision on a pending training job."""
+    """Provider decision on a pending training job or specific owned worker approval."""
 
     decision: RespondDecision
+    approval_id: UUID | None = None
+    worker_id: UUID | None = None
+
+
+JobApprovalDecisionRequest = JobRespondRequest
 
 
 class PhaseTimingsPayload(BaseModel):

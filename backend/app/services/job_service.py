@@ -318,10 +318,12 @@ async def respond_to_job_approval(
     job_id: UUID,
     decision: RespondDecision,
     *,
+    approval_id: UUID | None = None,
+    worker_id: UUID | None = None,
     timeout_seconds: int | None = None,
     storage: StorageService | None = None,
 ) -> JobDetailResponse:
-    """Approve or reject a pending job, enforcing all-peer DDP quorum and rendezvous allocation."""
+    """Approve or reject pending owned approvals on a job, enforcing all-peer DDP quorum."""
     caller_user_id = current_user.user_id
     caller_name = current_user.name
 
@@ -401,8 +403,34 @@ async def respond_to_job_approval(
             message="Only the target worker owner may approve or reject this job.",
             code="FORBIDDEN",
         )
-    caller_approval = next((a for a in caller_approvals if a.decision == "pending"), None)
-    if job.status not in PENDING_APPROVAL_JOB_STATUSES or caller_approval is None:
+
+    if approval_id is not None or worker_id is not None:
+        matched: JobApproval | None = None
+        for item in approvals:
+            if approval_id is not None and item.approval_id != approval_id:
+                continue
+            if worker_id is not None and item.worker_id != worker_id:
+                continue
+            matched = item
+            break
+        if matched is None:
+            raise JobServiceError(
+                status_code=404,
+                message="Matching approval record not found for this job.",
+                code="APPROVAL_NOT_FOUND",
+            )
+        if matched.approver_user_id != caller_user_id:
+            raise JobServiceError(
+                status_code=403,
+                message="Only the target worker owner may respond to that approval.",
+                code="FORBIDDEN",
+            )
+        scoped_approvals = [matched]
+    else:
+        scoped_approvals = caller_approvals
+
+    pending_targets = [a for a in scoped_approvals if a.decision == "pending"]
+    if job.status not in PENDING_APPROVAL_JOB_STATUSES or not pending_targets:
         raise JobServiceError(
             status_code=409,
             message="This job has already been decided or cancelled.",
@@ -434,7 +462,7 @@ async def respond_to_job_approval(
         db.add(
             JobEvent(
                 job_id=job.job_id,
-                worker_id=caller_approval.worker_id,
+                worker_id=pending_targets[0].worker_id,
                 event_type="job_rejected",
                 message=reason,
             )
@@ -451,22 +479,25 @@ async def respond_to_job_approval(
             if timeout_seconds is not None
             else get_settings().worker_heartbeat_timeout_seconds
         )
-        caller_worker = worker_by_id.get(caller_approval.worker_id)
-        if caller_worker is None or not caller_worker.sharing_enabled:
-            raise JobServiceError(
-                status_code=409,
-                message="Worker must have GPU sharing enabled before approving a job.",
-                code="SHARING_DISABLED",
-            )
-        if not is_worker_online(caller_worker, now, effective_timeout):
-            raise JobServiceError(
-                status_code=409,
-                message="Target worker is currently offline.",
-                code="WORKER_UNAVAILABLE",
-            )
+        for target_approval in pending_targets:
+            caller_worker = worker_by_id.get(target_approval.worker_id)
+            if caller_worker is None or not caller_worker.sharing_enabled:
+                raise JobServiceError(
+                    status_code=409,
+                    message="Worker must have GPU sharing enabled before approving a job.",
+                    code="SHARING_DISABLED",
+                )
+            if not is_worker_online(caller_worker, now, effective_timeout):
+                raise JobServiceError(
+                    status_code=409,
+                    message="Target worker is currently offline.",
+                    code="WORKER_UNAVAILABLE",
+                )
 
-        caller_approval.decision = "approved"
-        caller_approval.decided_at = now
+        for target_approval in pending_targets:
+            target_approval.decision = "approved"
+            target_approval.decided_at = now
+
         approved_count = sum(1 for item in approvals if item.decision == "approved")
         total_count = len(approvals)
 
@@ -475,7 +506,7 @@ async def respond_to_job_approval(
             db.add(
                 JobEvent(
                     job_id=job.job_id,
-                    worker_id=caller_approval.worker_id,
+                    worker_id=pending_targets[0].worker_id,
                     event_type="peer_approved",
                     message=(
                         f"Peer approved ({approved_count}/{total_count}) — "
@@ -520,7 +551,7 @@ async def respond_to_job_approval(
             db.add(
                 JobEvent(
                     job_id=job.job_id,
-                    worker_id=caller_approval.worker_id,
+                    worker_id=pending_targets[0].worker_id,
                     event_type="job_approved",
                     message=event_msg,
                 )

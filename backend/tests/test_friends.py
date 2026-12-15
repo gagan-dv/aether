@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import httpx
@@ -9,7 +10,8 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.models import Friendship, Job, JobApproval, Worker
+from app.models import Friendship, Job, JobApproval, JobWorker, Worker
+from app.services.friend_service import expire_stale_friend_requests
 from tests.conftest import auth_headers, register_user
 
 
@@ -457,3 +459,123 @@ async def test_postgres_friendship_constraints_enforced(
         with pytest.raises(IntegrityError):
             await db.commit()
         await db.rollback()
+
+
+@pytest.mark.asyncio
+async def test_friends_active_jobs_indicator_and_request_expiry(
+    client: httpx.AsyncClient,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    alice = await register_user(client, "Alice Chen", "alice-act@aether.dev")
+    bob = await register_user(client, "Bob Verma", "bob-act@aether.dev")
+    charlie = await register_user(client, "Charlie Rao", "charlie-act@aether.dev")
+
+    alice_h = auth_headers(alice["token"])
+    bob_h = auth_headers(bob["token"])
+
+    # Accept Alice <-> Bob; keep Charlie -> Alice as pending incoming.
+    req_ab = (
+        await client.post("/api/v1/friends/requests", json={"aether_id": bob["aether_id"]}, headers=alice_h)
+    ).json()
+    await client.post(
+        f"/api/v1/friends/requests/{req_ab['friendship_id']}/respond",
+        json={"decision": "accepted"},
+        headers=bob_h,
+    )
+    req_ca = (
+        await client.post(
+            "/api/v1/friends/requests",
+            json={"aether_id": alice["aether_id"]},
+            headers=auth_headers(charlie["token"]),
+        )
+    ).json()
+    expired_fid = UUID(req_ca["friendship_id"])
+
+    bob_uid = UUID(bob["user_id"])
+    charlie_uid = UUID(charlie["user_id"])
+
+    async with db_session_factory() as db:
+        bob_w1 = Worker(
+            owner_user_id=bob_uid,
+            worker_name="bob-gpu-1",
+            hostname="bob.local",
+            status="online",
+            sharing_enabled=True,
+        )
+        bob_w2 = Worker(
+            owner_user_id=bob_uid,
+            worker_name="bob-gpu-2",
+            hostname="bob-2.local",
+            status="online",
+            sharing_enabled=True,
+        )
+        charlie_w = Worker(
+            owner_user_id=charlie_uid,
+            worker_name="charlie-gpu",
+            hostname="charlie.local",
+            status="online",
+            sharing_enabled=True,
+        )
+        db.add_all([bob_w1, bob_w2, charlie_w])
+        await db.flush()
+
+        j_hosted = Job(
+            sender_user_id=charlie_uid,
+            job_name="bob-hosted-ddp",
+            entry_file="train.py",
+            training_mode="distributed",
+            world_size=2,
+            status="running",
+        )
+        j_sent = Job(
+            sender_user_id=bob_uid,
+            job_name="bob-sent-pending",
+            entry_file="train.py",
+            training_mode="single",
+            world_size=1,
+            status="pending_approval",
+        )
+        j_done = Job(
+            sender_user_id=bob_uid,
+            job_name="bob-completed",
+            entry_file="train.py",
+            training_mode="single",
+            world_size=1,
+            status="completed",
+        )
+        db.add_all([j_hosted, j_sent, j_done])
+        await db.flush()
+
+        # Bob owns both workers in j_hosted (should count once, not twice)
+        db.add_all(
+            [
+                JobWorker(job_id=j_hosted.job_id, worker_id=bob_w1.worker_id, worker_rank=0, status="running"),
+                JobWorker(job_id=j_hosted.job_id, worker_id=bob_w2.worker_id, worker_rank=1, status="running"),
+                JobWorker(job_id=j_sent.job_id, worker_id=charlie_w.worker_id, worker_rank=0, status="pending"),
+                JobWorker(job_id=j_done.job_id, worker_id=charlie_w.worker_id, worker_rank=0, status="completed"),
+            ]
+        )
+        await db.commit()
+
+    roster = (await client.get("/api/v1/friends", headers=alice_h)).json()
+    assert len(roster["friends"]) == 1
+    assert roster["friends"][0]["active_jobs_count"] == 2
+    assert roster["friends"][0]["has_active_job"] is True
+    assert len(roster["incoming_requests"]) == 1
+    assert roster["incoming_requests"][0]["active_jobs_count"] == 0
+    assert roster["incoming_requests"][0]["has_active_job"] is False
+
+    # Backdate pending request from Charlie beyond 72h -> auto-rejected; accepted Bob friendship stays accepted.
+    async with db_session_factory() as db:
+        edge = await db.scalar(select(Friendship).where(Friendship.friendship_id == expired_fid))
+        assert edge is not None
+        edge.created_at = datetime.now(UTC) - timedelta(hours=73)
+        await db.commit()
+
+    async with db_session_factory() as db:
+        expired_count = await expire_stale_friend_requests(db, ttl_hours=72)
+        assert expired_count == 1
+
+    after = (await client.get("/api/v1/friends", headers=alice_h)).json()
+    assert len(after["friends"]) == 1
+    assert after["incoming_requests"] == []

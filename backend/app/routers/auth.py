@@ -9,6 +9,7 @@ from app.schemas.auth import (
     AuthTokenResponse,
     LoginRequest,
     RegisterRequest,
+    UpdateProfileRequest,
     UserResponse,
 )
 from app.services.auth_service import (
@@ -18,6 +19,7 @@ from app.services.auth_service import (
     register_user,
     revoke_token,
     to_user_response,
+    update_user_profile,
 )
 
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
@@ -78,3 +80,14 @@ async def me(
     """Return the currently authenticated user profile."""
     user, _claims = auth
     return to_user_response(user)
+
+
+@router.patch("/me", response_model=UserResponse)
+async def update_me(
+    payload: UpdateProfileRequest,
+    auth: tuple[User, TokenClaims] = Depends(require_auth),
+    db: AsyncSession = Depends(get_db),
+) -> UserResponse:
+    """Update the authenticated operator's display name."""
+    user, _claims = auth
+    return await update_user_profile(db, user, payload)

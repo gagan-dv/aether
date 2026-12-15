@@ -16,6 +16,7 @@ from app.routers.friends import router as friends_router
 from app.routers.jobs import router as jobs_router
 from app.routers.workers import gpus_router, workers_router
 from app.schemas.auth import HealthResponse
+from app.services.friend_service import expire_stale_friend_requests
 from app.services.job_lifecycle import sweep_stale_jobs_and_workers
 from app.services.storage_service import StorageServiceError, get_storage_service
 
@@ -47,6 +48,11 @@ async def _app_lifespan(_app: FastAPI) -> AsyncIterator[None]:
                         worker_lost_grace_seconds=settings.worker_lost_grace_seconds,
                         approved_offline_grace_seconds=settings.approved_offline_grace_seconds,
                         abandoned_upload_ttl_seconds=settings.abandoned_upload_ttl_seconds,
+                        job_approval_ttl_minutes=settings.job_approval_ttl_minutes,
+                    )
+                    await expire_stale_friend_requests(
+                        db,
+                        ttl_hours=settings.friend_request_ttl_hours,
                     )
             except (SQLAlchemyError, StorageServiceError, OSError) as exc:
                 logger.warning("Background job staleness sweep failed: %s", exc)

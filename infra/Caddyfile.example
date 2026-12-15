@@ -1,0 +1,32 @@
+# Copy to infra/Caddyfile and replace domain names (or export AETHER_API_DOMAIN / AETHER_S3_DOMAIN).
+{
+	email {$AETHER_ACME_EMAIL:ops@aether.example.com}
+}
+
+{$AETHER_API_DOMAIN:api.aether.example.com} {
+	encode zstd gzip
+
+	# Route FastAPI REST API, WebSocket live job streams (/api/v1/jobs/{id}/ws & /ws/*), and healthcheck
+	@control_plane path /api/* /ws/* /health
+	handle @control_plane {
+		reverse_proxy backend:8000 {
+			header_up Host {host}
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+
+	handle {
+		respond "Not Found" 404
+	}
+}
+
+{$AETHER_S3_DOMAIN:s3.aether.example.com} {
+	# Preserve the exact public Host header so AWS SigV4 presigned URLs verify against RustFS
+	reverse_proxy rustfs:9000 {
+		header_up Host {host}
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		flush_interval -1
+	}
+}

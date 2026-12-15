@@ -16,7 +16,13 @@ from app.core.security import (
 )
 from app.models.revoked_token import RevokedToken
 from app.models.user import User
-from app.schemas.auth import AuthTokenResponse, LoginRequest, RegisterRequest, UserResponse
+from app.schemas.auth import (
+    AuthTokenResponse,
+    LoginRequest,
+    RegisterRequest,
+    UpdateProfileRequest,
+    UserResponse,
+)
 
 AETHER_ID_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 
@@ -190,6 +196,18 @@ async def authenticate_token(
         )
 
     return user, claims
+
+
+async def update_user_profile(
+    db: AsyncSession,
+    current_user: User,
+    payload: UpdateProfileRequest,
+) -> UserResponse:
+    """Update the authenticated operator's display name and persist it."""
+    current_user.name = payload.name
+    await db.commit()
+    await db.refresh(current_user)
+    return to_user_response(current_user)
 
 
 async def revoke_token(db: AsyncSession, claims: TokenClaims) -> None:
