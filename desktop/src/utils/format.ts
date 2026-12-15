@@ -8,7 +8,7 @@ export const JOB_STATUS_META: Record<
   }
 > = {
   pending: { label: 'Pending Approval', tone: 'is-amber' },
-  pending_approval: { label: 'Pending Quorum', tone: 'is-amber' },
+  pending_approval: { label: 'Pending Approval', tone: 'is-amber' },
   approved: { label: 'Approved', tone: 'is-sage' },
   running: { label: 'Running', tone: 'is-indigo' },
   completed: { label: 'Completed', tone: 'is-neutral' },
@@ -16,6 +16,10 @@ export const JOB_STATUS_META: Record<
   rejected: { label: 'Rejected', tone: 'is-crimson' },
   stopped: { label: 'Stopped', tone: 'is-amber' },
 };
+
+export function isPendingJobStatus(status: JobStatus): boolean {
+  return status === 'pending' || status === 'pending_approval';
+}
 
 export function formatVramMb(mb: number): string {
   return `${mb.toLocaleString('en-US')} MB`;

@@ -20,6 +20,7 @@ from app.routers.auth import require_auth
 from app.schemas.jobs import (
     ArtifactPresignRequest,
     ArtifactPresignResponse,
+    JobArchivePreviewResponse,
     JobCompleteRequest,
     JobCreateRequest,
     JobCreateResponse,
@@ -31,6 +32,7 @@ from app.schemas.jobs import (
     JobsListResponse,
 )
 from app.services.auth_service import AuthServiceError, authenticate_token
+from app.services.job_preview import preview_job_archive
 from app.services.job_service import (
     TERMINAL_JOB_STATUSES,
     append_worker_events,
@@ -82,6 +84,18 @@ async def get_jobs(
     """List sent and received jobs for the authenticated user, newest first."""
     user, _claims = auth
     return await list_jobs_for_user(db, user)
+
+
+@router.get("/{job_id}/preview", response_model=JobArchivePreviewResponse)
+async def get_job_preview(
+    job_id: UUID,
+    auth: tuple[User, TokenClaims] = Depends(require_auth),
+    db: AsyncSession = Depends(get_db),
+    storage: StorageService = Depends(get_storage_service),
+) -> JobArchivePreviewResponse:
+    """Return archive file listing, bounded text previews, and AST safety findings before approval."""
+    user, _claims = auth
+    return await preview_job_archive(db, user, job_id, storage=storage)
 
 
 @router.get("/{job_id}", response_model=JobDetailResponse)

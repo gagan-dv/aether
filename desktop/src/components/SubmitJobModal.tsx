@@ -67,6 +67,7 @@ export function SubmitJobModal({
   const [jobName, setJobName] = useState('');
   const [entryFile, setEntryFile] = useState('train.py');
   const [requirementsFile, setRequirementsFile] = useState('');
+  const [datasetReference, setDatasetReference] = useState('');
   const [minVramMb, setMinVramMb] = useState('512');
   const [timeoutSeconds, setTimeoutSeconds] = useState('300');
 
@@ -97,6 +98,7 @@ export function SubmitJobModal({
     setJobName('');
     setEntryFile('train.py');
     setRequirementsFile('');
+    setDatasetReference('');
     setMinVramMb('512');
     setTimeoutSeconds('300');
     setArchiveFile(null);
@@ -267,11 +269,12 @@ export function SubmitJobModal({
       }
 
       const cleanReqs = requirementsFile.trim();
+      const cleanDatasetRef = datasetReference.trim();
       const targetKey =
         trainingMode === 'single'
           ? targetWorkerId
           : selectedWorkerIds.join(',');
-      const draftSignature = `${trainingMode}|${ddpBackend}|${targetKey}|${cleanName}|${cleanEntry}|${cleanReqs}|${parsedVram}|${parsedTimeout}|${archiveFile.name}|${sha256}|${archiveFile.size}`;
+      const draftSignature = `${trainingMode}|${ddpBackend}|${targetKey}|${cleanName}|${cleanEntry}|${cleanReqs}|${cleanDatasetRef}|${parsedVram}|${parsedTimeout}|${archiveFile.name}|${sha256}|${archiveFile.size}`;
 
       let created =
         draftJobRef.current?.signature === draftSignature
@@ -280,6 +283,11 @@ export function SubmitJobModal({
 
       if (!created) {
         setStage('creating');
+        const configPayload: Record<string, unknown> = {
+          min_vram_mb: parsedVram,
+          timeout_seconds: parsedTimeout,
+          ...(cleanDatasetRef ? { dataset_reference: cleanDatasetRef } : {}),
+        };
         created = await api.createJob(
           trainingMode === 'single'
             ? {
@@ -289,10 +297,8 @@ export function SubmitJobModal({
                 ddp_backend: 'auto',
                 entry_file: cleanEntry,
                 requirements_file: cleanReqs || null,
-                configuration: {
-                  min_vram_mb: parsedVram,
-                  timeout_seconds: parsedTimeout,
-                },
+                ...(cleanDatasetRef ? { dataset_reference: cleanDatasetRef } : {}),
+                configuration: configPayload,
                 archive_filename: archiveFile.name,
                 archive_sha256: sha256,
                 archive_size_bytes: archiveFile.size,
@@ -304,10 +310,8 @@ export function SubmitJobModal({
                 ddp_backend: ddpBackend,
                 entry_file: cleanEntry,
                 requirements_file: cleanReqs || null,
-                configuration: {
-                  min_vram_mb: parsedVram,
-                  timeout_seconds: parsedTimeout,
-                },
+                ...(cleanDatasetRef ? { dataset_reference: cleanDatasetRef } : {}),
+                configuration: configPayload,
                 archive_filename: archiveFile.name,
                 archive_sha256: sha256,
                 archive_size_bytes: archiveFile.size,
@@ -555,6 +559,7 @@ export function SubmitJobModal({
                             {formatCompactGpuName(gpu.gpu_name)} ·{' '}
                             {formatVramMb(gpu.free_vram_mb)} free ·{' '}
                             {gpu.owner_name}
+                            {gpu.advertised_host ? ` · ${gpu.advertised_host}` : ''}
                           </span>
                         </span>
                         {isChecked ? (
@@ -663,6 +668,21 @@ export function SubmitJobModal({
                 required
               />
             </div>
+          </div>
+
+          <div className="field-group">
+            <label className="field-label" htmlFor="submit-dataset-ref">
+              Dataset Reference
+            </label>
+            <input
+              id="submit-dataset-ref"
+              type="text"
+              className="field-input mono-data"
+              placeholder="Optional (e.g. s3://datasets/cifar10 or hf://user/ds)"
+              value={datasetReference}
+              disabled={isBusy}
+              onChange={(e) => setDatasetReference(e.target.value)}
+            />
           </div>
 
           <div className="field-group">

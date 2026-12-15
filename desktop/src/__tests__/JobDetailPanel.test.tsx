@@ -1,0 +1,212 @@
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { JobDetailPanel } from '../components/JobDetailPanel';
+import type { JobArchivePreview, JobDetail } from '../types/aether';
+
+afterEach(() => {
+  cleanup();
+});
+
+function buildJob(overrides: Partial<JobDetail> = {}): JobDetail {
+  return {
+    job_id: 'job-123',
+    job_name: 'mnist-ddp-run',
+    entry_file: 'train.py',
+    training_mode: 'single',
+    world_size: 1,
+    ddp_backend: 'auto',
+    master_addr: null,
+    master_port: null,
+    status: 'pending',
+    sender_user_id: 'user-sender',
+    sender_name: 'Bob',
+    sender_aether_id: 'AETH-BOB1-1111',
+    approver_user_id: 'user-provider',
+    approver_name: 'Alice',
+    approver_aether_id: 'AETH-ALIC-2222',
+    target_worker_id: 'worker-1',
+    target_worker_name: 'alice-rtx3050',
+    target_gpu_name: 'NVIDIA GeForce RTX 3050 Laptop GPU',
+    approval_decision: 'pending',
+    upload_verified: true,
+    created_at: '2026-12-16T00:00:00Z',
+    completed_at: null,
+    requirements_file: 'requirements.txt',
+    configuration: { epochs: 2 },
+    runtime_metadata: { upload_verified: true },
+    phase_timings: null,
+    cuda_oom_detected: false,
+    error_message: null,
+    worker_rank: 0,
+    approval: {
+      approval_id: 'appr-1',
+      worker_id: 'worker-1',
+      worker_name: 'alice-rtx3050',
+      approver_user_id: 'user-provider',
+      approver_name: 'Alice',
+      approver_aether_id: 'AETH-ALIC-2222',
+      decision: 'pending',
+      decided_at: null,
+    },
+    approvals: [
+      {
+        approval_id: 'appr-1',
+        worker_id: 'worker-1',
+        worker_name: 'alice-rtx3050',
+        approver_user_id: 'user-provider',
+        approver_name: 'Alice',
+        approver_aether_id: 'AETH-ALIC-2222',
+        decision: 'pending',
+        decided_at: null,
+      },
+    ],
+    worker_assignment: null,
+    workers: [],
+    artifacts: [],
+    ...overrides,
+  };
+}
+
+describe('JobDetailPanel pre-approval Code & Files inspector', () => {
+  it('loads archive preview automatically for pending approval, displays AST Clean, switches files, and renders Approve/Reject below inspector', async () => {
+    const cleanPreview: JobArchivePreview = {
+      job_id: 'job-123',
+      archive_filename: 'bundle.zip',
+      total_files: 3,
+      files: [
+        { path: 'train.py', size_bytes: 512, is_text: true, is_entry_file: true },
+        { path: 'requirements.txt', size_bytes: 32, is_text: true, is_entry_file: false },
+        { path: 'weights.pt', size_bytes: 4096, is_text: false, is_entry_file: false },
+      ],
+      previews: {
+        'train.py': "import torch\nprint('training started')\n",
+        'requirements.txt': 'torch==2.6.0\ntorchvision\n',
+      },
+      truncated_files: [],
+      safety_warnings: [],
+    };
+
+    const loadPreview = vi.fn().mockResolvedValue(cleanPreview);
+    const onApprove = vi.fn();
+
+    render(
+      <JobDetailPanel
+        currentUserId="user-provider"
+        job={buildJob()}
+        events={[]}
+        streamState="closed"
+        isLoading={false}
+        actionBusy={false}
+        actionError={null}
+        onApprove={onApprove}
+        onReject={vi.fn()}
+        onStop={vi.fn()}
+        onDownloadArtifact={vi.fn().mockResolvedValue(undefined)}
+        loadPreview={loadPreview}
+      />,
+    );
+
+    expect(loadPreview).toHaveBeenCalledWith('job-123', expect.any(AbortSignal));
+
+    await waitFor(() => {
+      expect(screen.getByText('AST Clean')).toBeTruthy();
+    });
+
+    expect(screen.getByText('import torch')).toBeTruthy();
+    expect(screen.getByText("print('training started')")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('tab', { name: /requirements\.txt/i }));
+    expect(screen.getByText('torch==2.6.0')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('tab', { name: /weights\.pt/i }));
+    expect(screen.getByText(/Binary or non-UTF-8 file/i)).toBeTruthy();
+
+    const inspector = screen.getByLabelText('Pre-approval Code and Files Inspector');
+    const approveBtn = screen.getByRole('button', { name: 'Approve' });
+    const rejectBtn = screen.getByRole('button', { name: 'Reject' });
+    expect(
+      inspector.compareDocumentPosition(approveBtn) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(rejectBtn).toBeTruthy();
+
+    fireEvent.click(approveBtn);
+    expect(onApprove).toHaveBeenCalledWith('job-123', 'appr-1');
+  });
+
+  it('displays amber Warning count and findings when AST warnings are detected', async () => {
+    const warnedPreview: JobArchivePreview = {
+      job_id: 'job-123',
+      archive_filename: 'risk.zip',
+      total_files: 1,
+      files: [{ path: 'train.py', size_bytes: 120, is_text: true, is_entry_file: true }],
+      previews: { 'train.py': 'import subprocess\neval("1+1")\n' },
+      truncated_files: [],
+      safety_warnings: [
+        "train.py:1: Import of 'subprocess' is blocked by pre-flight policy.",
+        "train.py:2: Dynamic execution builtin 'eval()' is blocked by pre-flight policy.",
+      ],
+    };
+
+    render(
+      <JobDetailPanel
+        currentUserId="user-provider"
+        job={buildJob()}
+        events={[]}
+        streamState="closed"
+        isLoading={false}
+        actionBusy={false}
+        actionError={null}
+        onApprove={vi.fn()}
+        onReject={vi.fn()}
+        onStop={vi.fn()}
+        onDownloadArtifact={vi.fn().mockResolvedValue(undefined)}
+        loadPreview={vi.fn().mockResolvedValue(warnedPreview)}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('2 Warnings')).toBeTruthy();
+    });
+    expect(
+      screen.getByText("train.py:1: Import of 'subprocess' is blocked by pre-flight policy."),
+    ).toBeTruthy();
+    expect(screen.getByText('import subprocess')).toBeTruthy();
+  });
+
+  it('allows sender to open Code & Files inspector on demand via Inspect Code button', async () => {
+    const loadPreview = vi.fn().mockResolvedValue({
+      job_id: 'job-456',
+      archive_filename: 'src.zip',
+      total_files: 1,
+      files: [{ path: 'train.py', size_bytes: 64, is_text: true, is_entry_file: true }],
+      previews: { 'train.py': "print('sender inspect')\n" },
+      truncated_files: [],
+      safety_warnings: [],
+    } satisfies JobArchivePreview);
+
+    render(
+      <JobDetailPanel
+        currentUserId="user-sender"
+        job={buildJob({ job_id: 'job-456', status: 'running' })}
+        events={[]}
+        streamState="connected"
+        isLoading={false}
+        actionBusy={false}
+        actionError={null}
+        onApprove={vi.fn()}
+        onReject={vi.fn()}
+        onStop={vi.fn()}
+        onDownloadArtifact={vi.fn().mockResolvedValue(undefined)}
+        loadPreview={loadPreview}
+      />,
+    );
+
+    expect(loadPreview).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Inspect Code' }));
+
+    await waitFor(() => {
+      expect(screen.getByText("print('sender inspect')")).toBeTruthy();
+    });
+    expect(loadPreview).toHaveBeenCalledWith('job-456', expect.any(AbortSignal));
+  });
+});

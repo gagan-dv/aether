@@ -1,6 +1,6 @@
 # Aether Codebase Guide
 
-A concise, plain-English map of the Aether codebase as implemented through Phase 4D (Auth, Friends & Exact Aether ID Discovery, Live NVML GPU Telemetry, Sharing Kill-Switch, Hardened Docker GPU Sandbox, RustFS S3 Object Storage with direct browser CORS, Single-GPU & Multi-Worker PyTorch DDP Job Orchestration, Electron `Settings` + Dynamic Control Plane URL, Per-Rank Log Filtering, and Stale Stream Indicator).
+A concise, plain-English map of the Aether codebase (Auth, Friends & Exact Aether ID Discovery, Live NVML GPU Telemetry, Sharing Kill-Switch, Pre-Approval Archive & AST Code Inspection, Hardened Docker GPU Sandbox, RustFS S3 Object Storage with direct browser CORS, Single-GPU & Multi-Worker PyTorch DDP Job Orchestration, Electron `Settings` + Profile Editing + Dynamic Control Plane URL, Per-Rank Log Filtering, `vitest` / `electron-builder` packaging, Production Docker/Caddy deploy, and GitHub Actions CI).
 
 ---
 
@@ -30,7 +30,7 @@ Aether is split into four top-level directories: an **Electron + React UI** (`de
 
 ## 2. Only the Files That Matter
 
-Only human-written source files inside `desktop/src/`, `backend/app/`, `worker/`, `examples/`, and `infra/` are listed below (every Python `__init__.py` package marker and binary font file is omitted):
+Only human-written source files inside `desktop/src/`, `backend/app/`, `worker/`, `examples/`, `infra/`, and `.github/` are listed below (every Python `__init__.py` package marker and binary font file is omitted):
 
 ```text
 desktop/src/
@@ -58,9 +58,17 @@ desktop/src/
 │   ├── RecentJobsPanel.tsx              # Live recent training jobs ledger with `Single` / `DDP ×N` mode tags, click-through to job detail, and `+ New Job` action.
 │   ├── PeersView.tsx                    # Exact `AETH-XXXX-XXXX` search, incoming/outgoing friend request actions, trusted friends roster, and 2-step inline unfriend.
 │   ├── JobsView.tsx                     # Jobs workbench hosting the Needs Approval provider inbox, filterable job ledger (`DDP ×N` tags), and live job detail coordination.
-│   ├── JobDetailPanel.tsx               # Right-hand inspector showing DDP topology + `Ranks` strip, rank log filter pills, stale WS badge, phase timings, console, and artifacts.
-│   ├── SubmitJobModal.tsx               # Single GPU / Distributed (DDP) submission modal with peer checklist, backend selector (`Auto`/`NCCL`/`Gloo`), SHA-256 hashing, and RustFS upload.
-│   └── SettingsView.tsx                 # 3-card Settings bento view with Control Plane URL Test/Save/Reset, Identity + Local Worker summary, and copyable Worker Launch CLI command.
+│   ├── JobCodePreviewPanel.tsx          # Pre-approval archive inspector displaying `AST Clean` / warning pills, file selector tabs, and static line-numbered monospace source viewer.
+│   ├── JobDetailPanel.tsx               # Right-hand inspector showing pre-approval Code & Files preview (right above Approve/Reject), DDP topology + `Ranks` strip, rank log filter pills, stale WS badge, phase timings, console, and artifacts.
+│   ├── SubmitJobModal.tsx               # Single GPU / Distributed (DDP) submission modal with peer checklist (`advertised_host`), optional `Dataset Reference`, backend selector, SHA-256 hashing, and RustFS upload.
+│   ├── ServerUrlControl.tsx             # Shared Server URL input + `Test` (latency ms pill) + `Save` + `Reset` control reused by `LoginView` and `SettingsView`.
+│   └── SettingsView.tsx                 # 3-card Settings bento view with `ServerUrlControl`, inline display-name editing (`PATCH /api/v1/auth/me`), Local Worker summary, and copyable Worker CLI command.
+├── __tests__/
+│   ├── JobDetailPanel.test.tsx          # React Testing Library specs for pre-approval Code & Files preview rendering, AST pills, file switching, and Inspect Code toggle.
+│   ├── config.test.ts                   # Vitest unit specs for server URL normalization, localStorage persistence, and `/health` probing.
+│   ├── format.test.ts                   # Vitest unit specs for status pill formatting (`pending` / `pending_approval`) and byte/duration formatters.
+│   ├── JobDetailPanel.test.tsx          # React Testing Library specs for automatic pending-approval code preview, AST findings, and file switching.
+│   └── SubmitJobModal.test.tsx          # React Testing Library specs for Single GPU vs. DDP `< 2` / `>= 2` peer gating and `dataset_reference` submission.
 └── styles/
     ├── fonts.css                        # Loads local Inter and JetBrains Mono .woff2 fonts from src/assets/fonts/.
     ├── tokens.css                       # Defines CSS design variables for obsidian/indigo surfaces, signals (indigo/sage/amber/crimson), typography, and radii.
@@ -87,12 +95,12 @@ backend/app/
 ├── schemas/
 │   ├── auth.py                          # Pydantic request/response models for registration, login, user profile, JWTs, and /health.
 │   ├── friends.py                       # Pydantic contracts for Aether ID search, friend requests, accept/reject decisions, and rosters.
-│   ├── jobs.py                          # Pydantic contracts for single/DDP job submission, quorum approvals, ranked workers, claiming, batched events, completion, and WS feeds.
+│   ├── jobs.py                          # Pydantic contracts for single/DDP job submission, archive code previews (`JobArchivePreviewResponse`), quorum approvals, ranked workers, claiming, batched events, completion, and WS feeds.
 │   └── workers.py                       # Pydantic contracts for worker registration/heartbeats (including advertised_host/ddp_interface), sharing toggles, and available peer GPUs.
 ├── routers/
-│   ├── auth.py                          # /api/v1/auth routes (/register, /login, /logout, /me) and the require_auth Bearer JWT guard.
+│   ├── auth.py                          # /api/v1/auth routes (/register, /login, /logout, /me, PATCH /me) and the require_auth Bearer JWT guard.
 │   ├── friends.py                       # /api/v1/friends routes (/search, /requests, /{id}/respond, DELETE /{id}) behind require_auth.
-│   ├── jobs.py                          # /api/v1/jobs routes (submit, upload-complete, list/detail, respond, stop, events, presign, complete, and rank-enriched WS).
+│   ├── jobs.py                          # /api/v1/jobs routes (submit, upload-complete, list/detail, pre-approval /preview, respond, stop, events, presign, complete, and rank-enriched WS).
 │   └── workers.py                       # /api/v1/workers and /api/v1/gpus routes (/register, /heartbeat, /sharing, /me, /{id}/jobs/claim, /gpus/available).
 └── services/
     ├── auth_service.py                  # Implements registration with unique Aether ID allocation, login verification, token validation, and logout.
@@ -101,6 +109,7 @@ backend/app/
     ├── job_hydration.py                 # Batch-hydrates jobs, approvals, ranked JobWorkerSummary lists, and DDP metadata for list/detail responses.
     ├── job_execution.py                 # Implements SKIP LOCKED claiming, ranked event ingestion, Rank-0-only artifact presigning, and DDP completion quorum.
     ├── job_lifecycle.py                 # Cancels sibling DDP ranks, sweeps stale workers/jobs/abandoned uploads, and cleans RustFS prefixes.
+    ├── job_preview.py                   # Fetches uploaded RustFS archives for `GET /api/v1/jobs/{id}/preview`, filters binary/oversized files, and runs static AST/requirements safety scans.
     ├── job_queries.py                   # Validates paths/hashes and serves participant job detail and cursor-paginated `worker_rank`-enriched event feeds.
     ├── job_service.py                   # Orchestrates single/DDP job submission, upload verification, all-peer quorum approval, and stop requests.
     ├── storage_service.py               # Manages RustFS S3 buckets, path-style presigned PUT/GET URLs, object metadata/delete, and SHA-256 verification.
@@ -109,9 +118,14 @@ backend/app/
 worker/
 ├── Dockerfile.trainer                   # Defines the non-root (UID 10001) CUDA 13.2 PyTorch trainer image (`aether-trainer:latest`).
 ├── gpu_probe.py                         # Uses nvidia-ml-py (pynvml) to read GPU name, total/free VRAM, utilization %, temperature, and CUDA version.
-├── agent.py                             # CLI daemon (`--api-url`, `--advertise-host`, `--ddp-interface`) registering GPUs, sending heartbeats, claiming ranked jobs, and streaming logs/outputs.
+├── api_client.py                        # Typed httpx control-plane client for auth, worker register/heartbeat, claiming, batched events, and presigned S3 transfers.
+├── job_executor.py                      # Per-job worker execution pipeline: archive download/verification, AST preflight, container run, and output uploads.
+├── agent.py                             # CLI daemon (`--api-url`, `--advertise-host`, `--ddp-interface`) managing heartbeats, polling, and kill-switch/sibling abort loops.
 ├── safety.py                            # Static AST and requirements.txt pre-flight UX filter flagging blocked imports, calls, and non-PyPI URLs.
-├── runner.py                            # Hardened Docker GPU runner (`ContainerJobRunner`) supporting single-GPU (`network_mode="none"`) and DDP (`network_mode="host"` + `MASTER_ADDR`/`RANK`).
+├── archive_utils.py                     # Safe zip/tar.gz extraction (Zip/Tar Slip + symlink traversal guards), workspace cleanup, and SHA-256 hashing.
+├── deps_staging.py                      # Strict PEP 508 requirements validation and Stage-1 CPU-only wheel staging lifecycle.
+├── docker_launcher.py                   # Hardened Docker container spec/executor builder (`network_mode="none"` vs. `host` + NCCL/Gloo env, GPU passthrough, cgroups).
+├── runner.py                            # High-level `ContainerJobRunner` orchestrator coordinating `archive_utils`, `safety`, `deps_staging`, and `docker_launcher`.
 ├── pyproject.toml                       # Declares worker dependencies (`nvidia-ml-py`, `httpx`, `pydantic-settings`, `docker`) cleanly without host PyTorch.
 └── .env.example                         # Documents optional AETHER_* environment variables for configuring worker/agent.py.
 
@@ -121,7 +135,13 @@ examples/
 
 infra/
 ├── docker-compose.yml                   # Defines the local Postgres 18 (:5432) and RustFS (:9000/:9001) development containers.
+├── docker-compose.prod.yml              # Production stack deploying Postgres 18, RustFS, containerized `backend/Dockerfile`, and Caddy reverse proxy.
+├── Caddyfile.example                    # Automatic TLS reverse-proxy template routing `/api/*`, `/ws/*`, `/health` to FastAPI and `s3.*` (`Host` preserved) to RustFS.
+├── README.md                            # Local Compose setup and Tailscale / VPS Caddy HTTPS deployment instructions.
 └── .env                                 # Holds container database credentials, ports, and RustFS access keys for docker compose.
+
+.github/workflows/
+└── ci.yml                               # GitHub Actions CI running backend Alembic+pytest (Postgres+RustFS), worker CPU/mocked tests, and desktop typecheck+vitest+build.
 ```
 
 *(Outside those source trees, `desktop/electron/main.ts` and `desktop/electron/preload.cts` create the sandboxed Chromium window.)*
@@ -149,7 +169,7 @@ Read these **12 files in order** to understand the application backbone and trac
 11. [`desktop/src/components/HomeView.tsx`](file:///home/gagan/Documents/Projects/Aether/desktop/src/components/HomeView.tsx) — **Flow 3 polling loop.** Fetches `/api/v1/workers/me`, `/api/v1/gpus/available`, `/api/v1/friends`, and `/api/v1/jobs` every 5 seconds (ignoring stale polls during active toggle requests) and passes state down to `ProviderInterlockCard`, `ClusterTopologyCard`, `PeerGpusPanel`, and `RecentJobsPanel`.
 12. [`desktop/src/components/ProviderInterlockCard.tsx`](file:///home/gagan/Documents/Projects/Aether/desktop/src/components/ProviderInterlockCard.tsx) — **Flow 3 UI & kill-switch.** Renders live GPU specs, 240° gauge, utilization/temp, worker liveness, the 24-segment Used/Free VRAM bar, and the immediate `Enable GPU Sharing` / `Disable GPU Sharing` kill-switch button.
 
-> **Flow 4 — Phase 3/4 Single-GPU & Distributed DDP Execution Path:** Start in the UI with [`desktop/src/components/JobsView.tsx`](file:///home/gagan/Documents/Projects/Aether/desktop/src/components/JobsView.tsx) -> [`desktop/src/components/SubmitJobModal.tsx`](file:///home/gagan/Documents/Projects/Aether/desktop/src/components/SubmitJobModal.tsx) -> [`desktop/src/components/JobDetailPanel.tsx`](file:///home/gagan/Documents/Projects/Aether/desktop/src/components/JobDetailPanel.tsx) -> [`desktop/src/services/jobStream.ts`](file:///home/gagan/Documents/Projects/Aether/desktop/src/services/jobStream.ts), then follow the backend & worker pipeline through [`backend/app/routers/jobs.py`](file:///home/gagan/Documents/Projects/Aether/backend/app/routers/jobs.py) -> [`backend/app/services/job_service.py`](file:///home/gagan/Documents/Projects/Aether/backend/app/services/job_service.py) -> [`backend/app/services/job_ddp.py`](file:///home/gagan/Documents/Projects/Aether/backend/app/services/job_ddp.py) -> [`backend/app/services/job_execution.py`](file:///home/gagan/Documents/Projects/Aether/backend/app/services/job_execution.py) -> [`worker/agent.py`](file:///home/gagan/Documents/Projects/Aether/worker/agent.py) -> [`worker/runner.py`](file:///home/gagan/Documents/Projects/Aether/worker/runner.py).
+> **Flow 4 — Phase 3/4 Single-GPU & Distributed DDP Execution Path:** Start in the UI with [`desktop/src/components/JobsView.tsx`](file:///home/gagan/Documents/Projects/Aether/desktop/src/components/JobsView.tsx) -> [`desktop/src/components/SubmitJobModal.tsx`](file:///home/gagan/Documents/Projects/Aether/desktop/src/components/SubmitJobModal.tsx) -> [`desktop/src/components/JobDetailPanel.tsx`](file:///home/gagan/Documents/Projects/Aether/desktop/src/components/JobDetailPanel.tsx) (pre-approval archive & AST inspection via [`desktop/src/components/JobCodePreviewPanel.tsx`](file:///home/gagan/Documents/Projects/Aether/desktop/src/components/JobCodePreviewPanel.tsx)) -> [`desktop/src/services/jobStream.ts`](file:///home/gagan/Documents/Projects/Aether/desktop/src/services/jobStream.ts), then follow the backend & worker pipeline through [`backend/app/routers/jobs.py`](file:///home/gagan/Documents/Projects/Aether/backend/app/routers/jobs.py) (`GET /api/v1/jobs/{job_id}/preview` via [`backend/app/services/job_preview.py`](file:///home/gagan/Documents/Projects/Aether/backend/app/services/job_preview.py)) -> [`backend/app/services/job_service.py`](file:///home/gagan/Documents/Projects/Aether/backend/app/services/job_service.py) -> [`backend/app/services/job_ddp.py`](file:///home/gagan/Documents/Projects/Aether/backend/app/services/job_ddp.py) -> [`backend/app/services/job_execution.py`](file:///home/gagan/Documents/Projects/Aether/backend/app/services/job_execution.py) -> [`worker/agent.py`](file:///home/gagan/Documents/Projects/Aether/worker/agent.py) -> [`worker/runner.py`](file:///home/gagan/Documents/Projects/Aether/worker/runner.py).
 
 ---
 
@@ -161,7 +181,7 @@ You rarely (or never) need to open these generated, dependency, migration, or to
 | --- | --- | --- |
 | `backend/.venv/`, `worker/.venv/` | Python `uv` virtual environments | Auto-managed installed packages (`uv sync`); never edited directly. |
 | `desktop/node_modules/` | Installed Node/Electron/React packages | Auto-managed by `npm install`; source imports come from here. |
-| `desktop/dist/`, `desktop/dist-electron/` | Vite + Electron compiled JS/CSS/HTML output | Regenerated automatically by `npm run build` / `npm run dev`. |
+| `desktop/dist/`, `desktop/dist-electron/`, `desktop/release/` | Vite build, compiled Electron main process, and `electron-builder` packages | Regenerated automatically by `npm run build` / `npm run pack:dir` / `npm run dist:*`. |
 | `backend/alembic/` | Database migration history (`0001`–`0006`) & runner | Only touched when adding or altering PostgreSQL columns/tables. |
 | `.agents/` | Installed coding-agent skills and `verify-aether` automation scripts | Tooling/E2E harness used by AI agents, not shipped inside Aether runtime code. |
 | `.impeccable/` | UI design tokens, reference screenshots, and audit/review caches | Design tooling artifacts generated during frontend visual design work. |

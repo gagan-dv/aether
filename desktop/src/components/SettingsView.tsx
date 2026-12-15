@@ -1,31 +1,29 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import {
-  AlertCircle,
   Check,
   Loader2,
-  RotateCcw,
-  Server,
+  Pencil,
   ShieldCheck,
   Terminal,
+  X,
 } from 'lucide-react';
 import {
-  DEFAULT_API_BASE_URL,
+  ApiError,
+  api,
   getApiBaseUrl,
-  resetApiBaseUrl,
-  setApiBaseUrl,
-  testServerHealth,
   type ServerHealthResult,
 } from '../services/api';
-import { normalizeApiBaseUrl } from '../services/config';
 import type { LocalWorkerSummary, User } from '../types/aether';
 import { trackCardSpotlight } from '../utils/spotlight';
 import { CopyIdControl } from './CopyIdControl';
+import { ServerUrlControl } from './ServerUrlControl';
 
 interface SettingsViewProps {
   user: User;
   localWorker: LocalWorkerSummary | null;
   onRefreshLocalWorker?: () => Promise<void>;
   onSwitchServerUrl: (nextUrl: string | null) => Promise<void>;
+  onUserUpdated?: (user: User) => void;
 }
 
 function formatHostDisplay(url: string): string {
@@ -41,16 +39,24 @@ export function SettingsView({
   localWorker,
   onRefreshLocalWorker,
   onSwitchServerUrl,
+  onUserUpdated,
 }: SettingsViewProps) {
   const [savedUrl, setSavedUrl] = useState(() => getApiBaseUrl());
-  const [serverInput, setServerInput] = useState(() => getApiBaseUrl());
-  const [urlError, setUrlError] = useState<string | null>(null);
-  const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
-  const [isTesting, setIsTesting] = useState(false);
-  const [isSaving, setIsSaving] = useState(false);
   const [healthResult, setHealthResult] = useState<ServerHealthResult | null>(
     null,
   );
+
+  const [isEditingName, setIsEditingName] = useState(false);
+  const [nameInput, setNameInput] = useState(user.name);
+  const [nameError, setNameError] = useState<string | null>(null);
+  const [nameSavedBadge, setNameSavedBadge] = useState(false);
+  const [isSavingName, setIsSavingName] = useState(false);
+
+  useEffect(() => {
+    if (!isEditingName) {
+      setNameInput(user.name);
+    }
+  }, [user.name, isEditingName]);
 
   useEffect(() => {
     void onRefreshLocalWorker?.();
@@ -61,79 +67,41 @@ export function SettingsView({
     return () => window.clearInterval(intervalId);
   }, [onRefreshLocalWorker]);
 
-  let normalizedCandidate: string | null = null;
-  try {
-    normalizedCandidate = normalizeApiBaseUrl(serverInput);
-  } catch {
-    normalizedCandidate = null;
-  }
-  const willSwitchHostOnSave =
-    normalizedCandidate !== null && normalizedCandidate !== savedUrl;
-
-  async function handleTestConnection() {
-    if (isTesting || isSaving) return;
-    setUrlError(null);
-    setSaveFeedback(null);
-    setIsTesting(true);
-    try {
-      const result = await testServerHealth(serverInput);
-      setHealthResult(result);
-    } finally {
-      setIsTesting(false);
-    }
-  }
-
-  async function handleSaveSubmit(event: FormEvent<HTMLFormElement>) {
+  async function handleNameSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (isSaving || isTesting) return;
-    setUrlError(null);
-    setSaveFeedback(null);
+    if (isSavingName) return;
+    const trimmed = nameInput.trim();
+    if (!trimmed) {
+      setNameError('Display name cannot be empty.');
+      return;
+    }
+    if (trimmed.length > 120) {
+      setNameError('Display name must be at most 120 characters.');
+      return;
+    }
+    if (trimmed === user.name) {
+      setNameError(null);
+      setIsEditingName(false);
+      return;
+    }
 
-    let normalized: string;
+    setNameError(null);
+    setIsSavingName(true);
     try {
-      normalized = normalizeApiBaseUrl(serverInput);
+      const updated = await api.updateProfileName(trimmed);
+      onUserUpdated?.(updated);
+      setIsEditingName(false);
+      setNameSavedBadge(true);
+      window.setTimeout(() => setNameSavedBadge(false), 2200);
     } catch (error) {
-      setUrlError(
-        error instanceof Error ? error.message : 'Enter a valid server URL.',
+      setNameError(
+        error instanceof ApiError
+          ? error.message
+          : 'Unable to update display name.',
       );
-      return;
-    }
-
-    if (normalized === savedUrl) {
-      setApiBaseUrl(normalized);
-      setServerInput(normalized);
-      setSaveFeedback('Saved');
-      return;
-    }
-
-    setIsSaving(true);
-    try {
-      await onSwitchServerUrl(normalized);
     } finally {
-      setIsSaving(false);
+      setIsSavingName(false);
     }
-  }
-
-  async function handleReset() {
-    if (isSaving || isTesting) return;
-    setUrlError(null);
-    setSaveFeedback(null);
-    setHealthResult(null);
-
-    if (savedUrl !== DEFAULT_API_BASE_URL) {
-      setIsSaving(true);
-      try {
-        await onSwitchServerUrl(null);
-      } finally {
-        setIsSaving(false);
-      }
-      return;
-    }
-
-    const restored = resetApiBaseUrl();
-    setSavedUrl(restored);
-    setServerInput(restored);
-    setSaveFeedback('Default restored');
   }
 
   const launchCommand = `python agent.py --api-url ${savedUrl} --email ${user.email} --advertise-host <your_lan_or_tailscale_ip>`;
@@ -176,116 +144,13 @@ export function SettingsView({
             onMouseMove={trackCardSpotlight}
             aria-label="Control Plane configuration"
           >
-            <div className="panel-header">
-              <div className="panel-title-group">
-                <Server size={15} strokeWidth={1.75} aria-hidden="true" />
-                <h2 className="panel-title">Control Plane</h2>
-              </div>
-
-              {healthResult ? (
-                <span
-                  className={`status-badge mono-data ${
-                    healthResult.ok ? 'is-sage' : 'is-crimson'
-                  }`}
-                >
-                  {healthResult.ok
-                    ? `Online · ${healthResult.latencyMs} ms`
-                    : 'Unreachable'}
-                </span>
-              ) : saveFeedback ? (
-                <span className="status-badge is-sage">
-                  <Check size={12} strokeWidth={2} aria-hidden="true" />
-                  <span>{saveFeedback}</span>
-                </span>
-              ) : null}
-            </div>
-
-            <form
-              className="settings-cp-form"
-              onSubmit={(e) => void handleSaveSubmit(e)}
-              noValidate
-            >
-              <div className="field-group">
-                <label className="field-label" htmlFor="settings-server-url">
-                  Server URL
-                </label>
-                <input
-                  id="settings-server-url"
-                  type="url"
-                  className={`field-input mono-data${
-                    urlError ? ' has-error' : ''
-                  }`}
-                  placeholder="http://100.x.y.z:8000"
-                  value={serverInput}
-                  disabled={isTesting || isSaving}
-                  onChange={(e) => {
-                    setServerInput(e.target.value);
-                    setUrlError(null);
-                    setSaveFeedback(null);
-                    setHealthResult(null);
-                  }}
-                />
-              </div>
-
-              {urlError ? (
-                <div className="form-alert" role="alert">
-                  <AlertCircle size={14} strokeWidth={1.75} aria-hidden="true" />
-                  <span>{urlError}</span>
-                </div>
-              ) : healthResult && !healthResult.ok && healthResult.detail ? (
-                <div className="form-alert" role="alert">
-                  <AlertCircle size={14} strokeWidth={1.75} aria-hidden="true" />
-                  <span>{healthResult.detail}</span>
-                </div>
-              ) : willSwitchHostOnSave ? (
-                <div className="settings-switch-notice" role="status">
-                  Switching hosts signs out of the current session.
-                </div>
-              ) : null}
-
-              <div className="settings-cp-actions">
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  disabled={isTesting || isSaving}
-                  onClick={() => void handleTestConnection()}
-                >
-                  {isTesting ? (
-                    <>
-                      <Loader2 size={13} className="spin" aria-hidden="true" />
-                      <span>Testing...</span>
-                    </>
-                  ) : (
-                    <span>Test</span>
-                  )}
-                </button>
-
-                <button
-                  type="submit"
-                  className="btn-primary settings-save-btn"
-                  disabled={isTesting || isSaving}
-                >
-                  {isSaving ? (
-                    <>
-                      <Loader2 size={13} className="spin" aria-hidden="true" />
-                      <span>Saving...</span>
-                    </>
-                  ) : (
-                    <span>Save</span>
-                  )}
-                </button>
-
-                <button
-                  type="button"
-                  className="btn-ghost-sm settings-reset-btn"
-                  disabled={isTesting || isSaving}
-                  onClick={() => void handleReset()}
-                >
-                  <RotateCcw size={13} strokeWidth={1.75} aria-hidden="true" />
-                  <span>Reset</span>
-                </button>
-              </div>
-            </form>
+            <ServerUrlControl
+              inputId="settings-server-url"
+              variant="settings"
+              onActiveUrlChange={setSavedUrl}
+              onHealthResultChange={setHealthResult}
+              onSwitchServerUrl={onSwitchServerUrl}
+            />
           </section>
 
           <section
@@ -298,13 +163,90 @@ export function SettingsView({
                 <ShieldCheck size={15} strokeWidth={1.75} aria-hidden="true" />
                 <h2 className="panel-title">Identity</h2>
               </div>
+              {nameSavedBadge ? (
+                <span className="status-badge is-sage">
+                  <Check size={12} strokeWidth={2} aria-hidden="true" />
+                  <span>Updated</span>
+                </span>
+              ) : null}
             </div>
 
             <div className="settings-identity-rows">
               <div className="settings-kv-row">
                 <span className="metric-label">Name</span>
-                <span className="settings-kv-val">{user.name}</span>
+                {isEditingName ? (
+                  <form
+                    className="settings-name-form"
+                    onSubmit={(e) => void handleNameSubmit(e)}
+                    noValidate
+                  >
+                    <input
+                      type="text"
+                      aria-label="Display name"
+                      className={`field-input settings-name-input${
+                        nameError ? ' has-error' : ''
+                      }`}
+                      value={nameInput}
+                      maxLength={120}
+                      disabled={isSavingName}
+                      onChange={(e) => {
+                        setNameInput(e.target.value);
+                        setNameError(null);
+                      }}
+                    />
+                    <button
+                      type="submit"
+                      className="btn-indigo-sm settings-name-btn"
+                      aria-label="Save display name"
+                      disabled={isSavingName}
+                    >
+                      {isSavingName ? (
+                        <Loader2 size={12} className="spin" aria-hidden="true" />
+                      ) : (
+                        <Check size={12} strokeWidth={2.2} aria-hidden="true" />
+                      )}
+                      <span>Save</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost-sm settings-name-btn"
+                      aria-label="Cancel editing display name"
+                      disabled={isSavingName}
+                      onClick={() => {
+                        setIsEditingName(false);
+                        setNameInput(user.name);
+                        setNameError(null);
+                      }}
+                    >
+                      <X size={12} strokeWidth={2} aria-hidden="true" />
+                    </button>
+                  </form>
+                ) : (
+                  <div className="settings-id-inline">
+                    <span className="settings-kv-val">{user.name}</span>
+                    <button
+                      type="button"
+                      className="btn-ghost-sm settings-edit-btn"
+                      aria-label="Edit display name"
+                      onClick={() => {
+                        setNameInput(user.name);
+                        setNameError(null);
+                        setNameSavedBadge(false);
+                        setIsEditingName(true);
+                      }}
+                    >
+                      <Pencil size={12} strokeWidth={1.75} aria-hidden="true" />
+                      <span>Edit</span>
+                    </button>
+                  </div>
+                )}
               </div>
+
+              {nameError ? (
+                <div className="field-error" role="alert">
+                  {nameError}
+                </div>
+              ) : null}
 
               <div className="settings-kv-row">
                 <span className="metric-label">Email</span>

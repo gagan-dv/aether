@@ -53,6 +53,8 @@ export interface FriendSummary {
   aether_id: string;
   friendship_id: string;
   created_at: string;
+  active_jobs_count?: number;
+  has_active_job?: boolean;
 }
 
 export interface FriendListResponse {
@@ -100,6 +102,8 @@ export interface TrustedFriend {
   aether_id: string;
   node_label: string;
   connected_at: string;
+  active_jobs_count: number;
+  has_active_job: boolean;
 }
 
 export interface FriendRequestRecord {
@@ -161,6 +165,7 @@ export interface PeerGpu {
   utilization_percent: number;
   availability: PeerAvailability;
   last_seen: string;
+  advertised_host?: string | null;
 }
 
 export type TrainingMode = 'single' | 'distributed';
@@ -278,6 +283,7 @@ export interface CreateJobPayload {
   ddp_backend?: DdpBackend;
   entry_file: string;
   requirements_file?: string | null;
+  dataset_reference?: string | null;
   configuration: Record<string, unknown>;
   archive_filename: string;
   archive_sha256: string;
@@ -306,6 +312,23 @@ export interface JobEventsFeed {
   events: JobEvent[];
   has_more: boolean;
   next_after_event_id: string | null;
+}
+
+export interface ArchiveFileEntry {
+  path: string;
+  size_bytes: number;
+  is_text: boolean;
+  is_entry_file: boolean;
+}
+
+export interface JobArchivePreview {
+  job_id: string;
+  archive_filename: string;
+  total_files: number;
+  files: ArchiveFileEntry[];
+  previews: Record<string, string>;
+  truncated_files: string[];
+  safety_warnings: string[];
 }
 
 export type JobStreamConnectionState =

@@ -25,6 +25,9 @@ export interface JobLogStreamDeps {
   isHttpAuthOrAccessError: (error: unknown) => { status?: number; message: string } | null;
 }
 
+const MAX_BACKOFF_MS = 30_000;
+const BASE_BACKOFF_MS = 1_500;
+
 function buildJobWsUrl(baseUrl: string, jobId: string, token: string): string {
   const wsBase = baseUrl.replace(/\/+$/, '').replace(/^http(?=:\/\/)/i, 'ws');
   return `${wsBase}/api/v1/jobs/${encodeURIComponent(jobId)}/ws?token=${encodeURIComponent(token)}`;
@@ -32,49 +35,70 @@ function buildJobWsUrl(baseUrl: string, jobId: string, token: string): string {
 
 /**
  * Opens an authenticated WebSocket stream for live job events and status updates
- * with dynamic base URL lookup, cursor backfill, stale tracking, and bounded backoff.
+ * with deterministic timer/socket disposal, cursor backfill, and bounded backoff.
  */
 export function createJobLogStream(
   deps: JobLogStreamDeps,
   jobId: string,
   handlers: JobStreamHandlers,
 ): () => void {
-  const initialToken = deps.readToken();
-  if (!initialToken) {
-    deps.notifyUnauthorized();
-    handlers.onError?.('Session expired. Sign in again to stream logs.');
-    handlers.onConnectionChange?.('closed');
-    return () => undefined;
-  }
-
-  let closedByCaller = false;
+  let disposed = false;
   let reachedTerminal = false;
   let activeSocket: WebSocket | null = null;
-  let activeAbortController: AbortController | null = null;
-  let reconnectTimer: number | null = null;
+  let syncAbort: AbortController | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let reconnectAttempts = 0;
-  const seenSeqs = new Set<number>();
   let lastEventId: string | undefined;
-
-  const resolveBaseUrl = (): string =>
-    deps.getApiBaseUrl?.() ?? deps.apiBaseUrl ?? getApiBaseUrl();
+  const seenSeqs = new Set<number>();
 
   const clearReconnectTimer = () => {
     if (reconnectTimer !== null) {
-      window.clearTimeout(reconnectTimer);
+      globalThis.clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
   };
 
-  const detachSocket = (socket: WebSocket) => {
+  const cleanupSocket = (closeCode?: number) => {
+    const socket = activeSocket;
+    activeSocket = null;
+    if (!socket) return;
     socket.onopen = null;
     socket.onmessage = null;
     socket.onerror = null;
     socket.onclose = null;
+    if (closeCode !== undefined && socket.readyState < WebSocket.CLOSING) {
+      try {
+        socket.close(closeCode);
+      } catch {
+        // Ignore close failures on tearing down sockets.
+      }
+    }
+  };
+
+  const abortSync = () => {
+    if (syncAbort) {
+      syncAbort.abort();
+      syncAbort = null;
+    }
+  };
+
+  const terminate = (notifyClosed: boolean, errorMessage?: string) => {
+    reachedTerminal = true;
+    clearReconnectTimer();
+    abortSync();
+    cleanupSocket();
+    if (!disposed) {
+      if (errorMessage) {
+        handlers.onError?.(errorMessage);
+      }
+      if (notifyClosed) {
+        handlers.onConnectionChange?.('closed');
+      }
+    }
   };
 
   const emitEvent = (ev: JobEvent) => {
-    if (closedByCaller || seenSeqs.has(ev.seq)) {
+    if (disposed || seenSeqs.has(ev.seq)) {
       return;
     }
     seenSeqs.add(ev.seq);
@@ -83,75 +107,84 @@ export function createJobLogStream(
   };
 
   const syncMissedEvents = async (): Promise<boolean> => {
-    if (closedByCaller) return false;
-    activeAbortController?.abort();
+    if (disposed || reachedTerminal) return true;
+    abortSync();
     const controller = new AbortController();
-    activeAbortController = controller;
+    syncAbort = controller;
 
     try {
       const result = await deps.fetchAllEvents(jobId, lastEventId, controller.signal);
-      if (closedByCaller) return false;
+      if (disposed || controller.signal.aborted) return true;
       for (const ev of result.events) {
-        if (closedByCaller) return false;
+        if (disposed) return true;
         emitEvent(ev);
       }
       if (result.next_after_event_id) {
         lastEventId = result.next_after_event_id;
       }
       if (deps.isTerminalStatus(result.job_status)) {
-        reachedTerminal = true;
-        if (!closedByCaller) {
-          handlers.onStatus?.({
-            status: result.job_status,
-            terminal: true,
-            completed_at: null,
-          });
-          handlers.onConnectionChange?.('closed');
-        }
+        handlers.onStatus?.({
+          status: result.job_status,
+          terminal: true,
+          completed_at: null,
+        });
+        terminate(true);
         return true;
       }
+      return false;
     } catch (error) {
-      if (closedByCaller) return false;
+      if (disposed || controller.signal.aborted) return true;
       const errInfo = deps.isHttpAuthOrAccessError(error);
       if (
         errInfo &&
         (errInfo.status === 401 || errInfo.status === 403 || errInfo.status === 404)
       ) {
-        reachedTerminal = true;
-        handlers.onError?.(errInfo.message);
-        handlers.onConnectionChange?.('closed');
+        if (errInfo.status === 401) {
+          deps.notifyUnauthorized();
+        }
+        terminate(true, errInfo.message);
         return true;
       }
+      return false;
     } finally {
-      if (activeAbortController === controller) {
-        activeAbortController = null;
+      if (syncAbort === controller) {
+        syncAbort = null;
       }
     }
-    return false;
+  };
+
+  const scheduleReconnect = () => {
+    if (disposed || reachedTerminal) return;
+    clearReconnectTimer();
+    const delayMs = Math.min(
+      MAX_BACKOFF_MS,
+      BASE_BACKOFF_MS * Math.pow(2, Math.min(reconnectAttempts, 5)),
+    );
+    reconnectAttempts += 1;
+    reconnectTimer = globalThis.setTimeout(() => {
+      reconnectTimer = null;
+      connect();
+    }, delayMs);
   };
 
   const connect = () => {
-    if (closedByCaller || reachedTerminal) {
-      return;
-    }
+    if (disposed || reachedTerminal) return;
+
     const token = deps.readToken();
     if (!token) {
-      reachedTerminal = true;
       deps.notifyUnauthorized();
-      handlers.onError?.('Session expired. Sign in again to stream logs.');
-      handlers.onConnectionChange?.('closed');
+      terminate(true, 'Session expired. Sign in again to stream logs.');
       return;
     }
 
     handlers.onConnectionChange?.('reconnecting');
-    const wsUrl = buildJobWsUrl(resolveBaseUrl(), jobId, token);
-    const socket = new WebSocket(wsUrl);
+    const baseUrl = deps.getApiBaseUrl?.() ?? deps.apiBaseUrl ?? getApiBaseUrl();
+    const socket = new WebSocket(buildJobWsUrl(baseUrl, jobId, token));
     activeSocket = socket;
 
     socket.onopen = () => {
-      if (closedByCaller) {
-        detachSocket(socket);
-        socket.close(1000);
+      if (disposed || activeSocket !== socket) {
+        cleanupSocket(1000);
         return;
       }
       reconnectAttempts = 0;
@@ -159,7 +192,7 @@ export function createJobLogStream(
     };
 
     socket.onmessage = (messageEvent) => {
-      if (closedByCaller) return;
+      if (disposed || activeSocket !== socket) return;
       try {
         const frame = JSON.parse(String(messageEvent.data)) as
           | ({ type: 'event' } & JobEvent)
@@ -185,47 +218,36 @@ export function createJobLogStream(
     };
 
     socket.onerror = () => {
-      if (!closedByCaller && !reachedTerminal) {
+      if (!disposed && !reachedTerminal && activeSocket === socket) {
         handlers.onConnectionChange?.('stale');
       }
     };
 
     socket.onclose = (closeEvent) => {
-      detachSocket(socket);
-      if (activeSocket === socket) {
-        activeSocket = null;
-      }
-      if (closedByCaller) {
-        return;
-      }
+      if (activeSocket !== socket) return;
+      cleanupSocket();
+      if (disposed || reachedTerminal) return;
 
       const code = closeEvent?.code ?? 1006;
       if (code === 1000) {
-        reachedTerminal = true;
-        handlers.onConnectionChange?.('closed');
+        terminate(true);
         return;
       }
       if (code === 4401) {
-        reachedTerminal = true;
         deps.notifyUnauthorized();
-        handlers.onError?.('Session expired or revoked. Sign in again.');
-        handlers.onConnectionChange?.('closed');
+        terminate(true, 'Session expired or revoked. Sign in again.');
         return;
       }
       if (code === 4403 || code === 4404 || code === 1008) {
-        reachedTerminal = true;
-        handlers.onError?.(closeEvent?.reason || 'Log stream closed by server.');
-        handlers.onConnectionChange?.('closed');
+        terminate(true, closeEvent?.reason || 'Log stream closed by server.');
         return;
       }
 
       handlers.onConnectionChange?.('stale');
-      void syncMissedEvents().then((done) => {
-        if (closedByCaller || reachedTerminal || done) return;
-        clearReconnectTimer();
-        const backoffMs = Math.min(30_000, 1500 * Math.pow(2, Math.min(reconnectAttempts, 5)));
-        reconnectAttempts += 1;
-        reconnectTimer = window.setTimeout(connect, backoffMs);
+      void syncMissedEvents().then((shouldStop) => {
+        if (!shouldStop && !disposed && !reachedTerminal) {
+          scheduleReconnect();
+        }
       });
     };
   };
@@ -233,14 +255,9 @@ export function createJobLogStream(
   connect();
 
   return () => {
-    closedByCaller = true;
+    disposed = true;
     clearReconnectTimer();
-    activeAbortController?.abort();
-    activeAbortController = null;
-    if (activeSocket !== null) {
-      detachSocket(activeSocket);
-      activeSocket.close(1000);
-      activeSocket = null;
-    }
+    abortSync();
+    cleanupSocket(1000);
   };
 }

@@ -23,7 +23,7 @@ from sqlalchemy.pool import NullPool
 from sqlalchemy import text
 
 
-def _build_zip_bytes(files: dict[str, str]) -> tuple[bytes, str]:
+def _build_zip_bytes(files: dict[str, str | bytes]) -> tuple[bytes, str]:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for name, content in files.items():
@@ -1618,6 +1618,131 @@ async def test_same_owner_multi_gpu_ddp_approval_and_approval_ttl_expiry(
         with pytest.raises(StorageServiceError) as s3_err:
             storage.get_object_metadata(created2["storage_key"])
         assert s3_err.value.status_code == 404
+    finally:
+        for key in s3_keys:
+            storage.delete_object(key)
+
+
+@pytest.mark.asyncio
+async def test_pre_approval_code_preview_safety_and_binary_guards(
+    client: httpx.AsyncClient,
+) -> None:
+    alice = await register_user(client, "Alice Provider", "prev-a@aether.dev")
+    bob = await register_user(client, "Bob Requester", "prev-b@aether.dev")
+    stranger = await register_user(client, "Eve Outsider", "prev-e@aether.dev")
+    alice_h = auth_headers(alice["token"])
+    bob_h = auth_headers(bob["token"])
+    stranger_h = auth_headers(stranger["token"])
+
+    w_id = await _register_worker(client, alice_h, worker_name="prev-gpu", sharing_enabled=True)
+    await _become_friends(client, bob_h, alice["aether_id"], alice_h)
+
+    huge_py = ("# padded training line\n" * 2000) + "print('done')\n"
+    zip_bytes, zip_sha256 = _build_zip_bytes(
+        {
+            "src/train.py": "import subprocess\nprint('hi')\neval('1+1')\n",
+            "requirements.txt": "torch==2.6.0\nhttps://evil.invalid/pkg.whl\n",
+            "README.md": "# Experiment\n",
+            "big_notes.txt": huge_py,
+            "weights.pt": b"\x80\x04\x95\x00\xff\xfe\x00\x01binary-weights",
+            "corrupt.txt": b"\xff\xfe\x00\xfa\xfb\xfc",
+        }
+    )
+    storage = StorageService.from_settings()
+    s3_keys: list[str] = []
+
+    try:
+        created = (
+            await client.post(
+                "/api/v1/jobs",
+                json={
+                    "job_name": "inspect-before-approve",
+                    "target_worker_id": w_id,
+                    "entry_file": "src/train.py",
+                    "requirements_file": "requirements.txt",
+                    "configuration": {"epochs": 1},
+                    "archive_filename": "inspect.zip",
+                    "archive_sha256": zip_sha256,
+                    "archive_size_bytes": len(zip_bytes),
+                },
+                headers=bob_h,
+            )
+        ).json()
+        job_id = created["job"]["job_id"]
+        s3_keys.append(created["storage_key"])
+
+        # Preview before archive upload returns 409 INPUT_ARCHIVE_NOT_READY
+        not_ready = await client.get(f"/api/v1/jobs/{job_id}/preview", headers=alice_h)
+        assert not_ready.status_code == 409
+        assert not_ready.json()["code"] == "INPUT_ARCHIVE_NOT_READY"
+
+        # Upload & verify
+        assert (
+            httpx.put(created["upload_url"], content=zip_bytes, timeout=10.0).status_code
+            in {200, 204}
+        )
+        assert (
+            await client.post(f"/api/v1/jobs/{job_id}/upload-complete", headers=bob_h)
+        ).status_code == 200
+
+        # Non-participant receives 404 (not 403/200)
+        outsider_resp = await client.get(f"/api/v1/jobs/{job_id}/preview", headers=stranger_h)
+        assert outsider_resp.status_code == 404
+
+        # Approver inspects file tree, entry/requirements ordering, code, binary summary, and AST warnings
+        preview_resp = await client.get(f"/api/v1/jobs/{job_id}/preview", headers=alice_h)
+        assert preview_resp.status_code == 200, preview_resp.text
+        preview = preview_resp.json()
+        assert preview["job_id"] == job_id
+        assert preview["archive_filename"] == "inspect.zip"
+        assert preview["total_files"] == 6
+
+        paths = [entry["path"] for entry in preview["files"]]
+        assert paths[:2] == ["src/train.py", "requirements.txt"]
+        by_path = {entry["path"]: entry for entry in preview["files"]}
+        assert by_path["src/train.py"]["is_entry_file"] is True
+        assert by_path["src/train.py"]["is_text"] is True
+        assert by_path["weights.pt"]["is_text"] is False
+        assert by_path["corrupt.txt"]["is_text"] is False
+
+        assert "import subprocess" in preview["previews"]["src/train.py"]
+        assert "torch==2.6.0" in preview["previews"]["requirements.txt"]
+        assert "weights.pt" not in preview["previews"]
+        assert "corrupt.txt" not in preview["previews"]
+        assert "big_notes.txt" in preview["truncated_files"]
+        assert "[truncated" in preview["previews"]["big_notes.txt"]
+
+        warnings_joined = "\n".join(preview["safety_warnings"])
+        assert "subprocess" in warnings_joined
+        assert "eval()" in warnings_joined
+        assert "Non-PyPI URL" in warnings_joined
+
+        # Sender can inspect too; path traversal archive is rejected with 422
+        sender_resp = await client.get(f"/api/v1/jobs/{job_id}/preview", headers=bob_h)
+        assert sender_resp.status_code == 200
+
+        evil_bytes, evil_sha = _build_zip_bytes({"../evil.py": "print('escape')\n"})
+        evil_job = (
+            await client.post(
+                "/api/v1/jobs",
+                json={
+                    "job_name": "traversal-check",
+                    "target_worker_id": w_id,
+                    "entry_file": "train.py",
+                    "configuration": {},
+                    "archive_filename": "evil.zip",
+                    "archive_sha256": evil_sha,
+                    "archive_size_bytes": len(evil_bytes),
+                },
+                headers=bob_h,
+            )
+        ).json()
+        evil_jid = evil_job["job"]["job_id"]
+        s3_keys.append(evil_job["storage_key"])
+        assert httpx.put(evil_job["upload_url"], content=evil_bytes, timeout=10.0).status_code in {200, 204}
+        evil_prev = await client.get(f"/api/v1/jobs/{evil_jid}/preview", headers=alice_h)
+        assert evil_prev.status_code == 422
+        assert evil_prev.json()["code"] == "INVALID_ARCHIVE_PATH"
     finally:
         for key in s3_keys:
             storage.delete_object(key)

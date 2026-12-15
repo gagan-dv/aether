@@ -252,3 +252,24 @@ class JobEventsFeedResponse(BaseModel):
     events: list[JobEventItemResponse]
     has_more: bool
     next_after_event_id: str | None = None
+
+
+class ArchiveFileEntry(BaseModel):
+    """Archive member metadata entry displayed in pre-approval code inspection."""
+
+    path: str
+    size_bytes: int
+    is_text: bool
+    is_entry_file: bool
+
+
+class JobArchivePreviewResponse(BaseModel):
+    """Pre-approval archive file listing, bounded text previews, and static AST safety findings."""
+
+    job_id: str
+    archive_filename: str
+    total_files: int
+    files: list[ArchiveFileEntry]
+    previews: dict[str, str]
+    truncated_files: list[str] = Field(default_factory=list)
+    safety_warnings: list[str]

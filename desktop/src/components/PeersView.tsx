@@ -562,6 +562,18 @@ export function PeersView({ user }: PeersViewProps) {
                             <span className="mono-data peer-id-code">
                               {friend.aether_id}
                             </span>
+                            {friend.has_active_job ? (
+                              <span
+                                className="status-badge is-indigo"
+                                title={`${friend.active_jobs_count} active job${friend.active_jobs_count === 1 ? '' : 's'}`}
+                              >
+                                <span
+                                  className="pulse-dot is-indigo"
+                                  aria-hidden="true"
+                                />
+                                <span>Active Job</span>
+                              </span>
+                            ) : null}
                           </div>
                           {liveGpu ? (
                             <div className="peer-live-meta">

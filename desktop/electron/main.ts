@@ -32,16 +32,7 @@ function createMainWindow(): void {
 
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (event, targetUrl) => {
-    const downloadDirOverride = process.env.AETHER_DOWNLOAD_DIR;
-  if (downloadDirOverride) {
-    fs.mkdirSync(downloadDirOverride, { recursive: true });
-    win.webContents.session.on('will-download', (_event, item) => {
-      const safeName = path.basename(item.getFilename() || 'artifact.bin');
-      item.setSavePath(path.join(downloadDirOverride, safeName));
-    });
-  }
-
-  const devUrl = process.env.VITE_DEV_SERVER_URL;
+    const devUrl = app.isPackaged ? undefined : process.env.VITE_DEV_SERVER_URL;
     const isDevTarget = devUrl ? targetUrl.startsWith(devUrl) : false;
     const isLocalFile = targetUrl.startsWith('file://');
     if (!isDevTarget && !isLocalFile) {
@@ -58,11 +49,14 @@ function createMainWindow(): void {
     });
   }
 
-  const devUrl = process.env.VITE_DEV_SERVER_URL;
+  const devUrl = app.isPackaged ? undefined : process.env.VITE_DEV_SERVER_URL;
   if (devUrl) {
     void win.loadURL(devUrl);
   } else {
-    void win.loadFile(path.join(__dirname, '../dist/index.html'));
+    const distHtml = app.isPackaged
+      ? path.join(app.getAppPath(), 'dist', 'index.html')
+      : path.join(__dirname, '../dist/index.html');
+    void win.loadFile(distHtml);
   }
 }
 

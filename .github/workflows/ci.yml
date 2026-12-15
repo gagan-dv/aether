@@ -1,0 +1,129 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+jobs:
+  backend:
+    name: Backend (FastAPI + PostgreSQL + RustFS)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_DB: aether
+          POSTGRES_USER: aether
+          POSTGRES_PASSWORD: aether_dev_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U aether -d aether"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+          --health-start-period=10s
+      rustfs:
+        image: rustfs/rustfs:latest
+        env:
+          RUSTFS_VOLUMES: /data
+          RUSTFS_ADDRESS: ":9000"
+          RUSTFS_ACCESS_KEY: aether_rustfs_access
+          RUSTFS_SECRET_KEY: aether_rustfs_secret
+        ports:
+          - 9000:9000
+        options: >-
+          --health-cmd="curl -f http://localhost:9000/health || exit 1"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+          --health-start-period=15s
+    env:
+      ENVIRONMENT: test
+      DATABASE_URL: postgresql+asyncpg://aether:aether_dev_password@127.0.0.1:5432/aether
+      JWT_SECRET_KEY: ci-only-secret-key-at-least-32-bytes-long
+      S3_ENDPOINT_URL: http://127.0.0.1:9000
+      S3_ACCESS_KEY: aether_rustfs_access
+      S3_SECRET_KEY: aether_rustfs_secret
+      S3_BUCKET_NAME: aether-artifacts
+      S3_REGION: us-east-1
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+
+      - name: Install backend dependencies
+        run: uv sync --locked
+
+      - name: Apply Alembic migrations
+        run: uv run alembic upgrade head
+
+      - name: Run backend test suite
+        run: uv run pytest -v
+
+  worker:
+    name: Worker Unit Tests (CPU/Mocked)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: worker
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: worker/uv.lock
+
+      - name: Install worker dependencies
+        run: uv sync --locked
+
+      # Standard GitHub-hosted runners lack NVIDIA GPUs and the prebuilt
+      # aether-trainer image, so run CPU/mocked unit tests only here.
+      - name: Run CPU/mocked worker unit tests
+        run: >-
+          uv run pytest -v tests/test_runner.py
+          -k "test_safety_scanner or test_safe_extract or test_daemon_wait or test_requirements_validator or test_distributed_container_env"
+
+  desktop:
+    name: Desktop (TypeScript + Vitest + Vite Build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Install desktop dependencies
+        run: npm ci
+
+      - name: Typecheck renderer and Electron main
+        run: npm run typecheck
+
+      - name: Run desktop unit tests
+        run: npm test
+
+      - name: Build production Electron bundle
+        run: npm run build

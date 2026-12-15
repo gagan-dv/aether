@@ -24,7 +24,7 @@ import type {
   JobSummary,
   User,
 } from '../types/aether';
-import { JOB_STATUS_META, formatRelativeTime } from '../utils/format';
+import { JOB_STATUS_META, formatRelativeTime, isPendingJobStatus } from '../utils/format';
 import { trackCardSpotlight } from '../utils/spotlight';
 import { JobDetailPanel } from './JobDetailPanel';
 import { SubmitJobModal } from './SubmitJobModal';
@@ -142,9 +142,7 @@ export function JobsView({
           return prev;
         }
         const firstPending = data.received_jobs.find(
-          (j) =>
-            (j.status === 'pending' || j.status === 'pending_approval') &&
-            j.approval_decision === 'pending',
+          (j) => isPendingJobStatus(j.status) && j.approval_decision === 'pending',
         );
         if (firstPending) return firstPending.job_id;
         return merged[0]?.job_id ?? null;
@@ -289,12 +287,17 @@ export function JobsView({
   async function handleRespond(
     jobId: string,
     decision: 'approved' | 'rejected',
+    approvalId?: string,
   ) {
     if (busyJobIdsRef.current.has(jobId)) return;
     setActionError(null);
     markJobBusy(jobId, true);
     try {
-      const updated = await api.respondToJob(jobId, decision);
+      const updated = await api.respondToJob(
+        jobId,
+        decision,
+        approvalId ? { approval_id: approvalId } : undefined,
+      );
       if (mountedRef.current && selectedJobIdRef.current === jobId) {
         setJobDetail(updated);
       }
@@ -357,9 +360,7 @@ export function JobsView({
   const pendingApprovals = useMemo(
     () =>
       (snapshot?.received_jobs ?? []).filter(
-        (j) =>
-          (j.status === 'pending' || j.status === 'pending_approval') &&
-          j.approval_decision === 'pending',
+        (j) => isPendingJobStatus(j.status) && j.approval_decision === 'pending',
       ),
     [snapshot],
   );
@@ -660,8 +661,12 @@ export function JobsView({
             selectedJobId && busyJobIds[selectedJobId],
           )}
           actionError={actionError}
-          onApprove={(jobId) => void handleRespond(jobId, 'approved')}
-          onReject={(jobId) => void handleRespond(jobId, 'rejected')}
+          onApprove={(jobId, approvalId) =>
+            void handleRespond(jobId, 'approved', approvalId)
+          }
+          onReject={(jobId, approvalId) =>
+            void handleRespond(jobId, 'rejected', approvalId)
+          }
           onStop={(jobId) => void handleStop(jobId)}
           onDownloadArtifact={handleDownloadArtifact}
         />

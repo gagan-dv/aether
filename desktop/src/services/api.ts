@@ -12,6 +12,7 @@ import type {
   FriendsSnapshot,
   FriendSummary,
   HomeDashboardSnapshot,
+  JobArchivePreview,
   JobDetail,
   JobEvent,
   JobEventsFeed,
@@ -33,6 +34,7 @@ import type {
   User,
   WorkerStatus,
 } from '../types/aether';
+import { isPendingJobStatus } from '../utils/format';
 import {
   DEFAULT_API_BASE_URL,
   getApiBaseUrl,
@@ -317,6 +319,7 @@ interface BackendAvailablePeerGpu {
   utilization_percent: number;
   status: 'available' | 'busy' | 'offline';
   last_seen: string;
+  advertised_host?: string | null;
 }
 
 interface BackendAvailablePeerGpusResponse {
@@ -424,6 +427,7 @@ function toPeerGpu(item: BackendAvailablePeerGpu): PeerGpu {
     utilization_percent: item.utilization_percent,
     availability: mapPeerAvailability(item.status),
     last_seen: item.last_seen,
+    advertised_host: item.advertised_host ?? null,
   };
 }
 
@@ -444,8 +448,7 @@ function mergeRecentJobs(snapshot: JobsListSnapshot): JobSummary[] {
 export function countPendingApprovals(snapshot: JobsListSnapshot): number {
   return snapshot.received_jobs.filter(
     (job) =>
-      (job.status === 'pending' || job.status === 'pending_approval') &&
-      job.approval_decision === 'pending',
+      isPendingJobStatus(job.status) && job.approval_decision === 'pending',
   ).length;
 }
 
@@ -496,9 +499,12 @@ function toFriendRequestRecord(item: FriendSummary): FriendRequestRecord {
 }
 
 function toTrustedFriend(item: FriendSummary): TrustedFriend {
+  const activeCount = item.active_jobs_count ?? 0;
   return {
     ...toBasePeerSummary(item),
     connected_at: item.created_at,
+    active_jobs_count: activeCount,
+    has_active_job: Boolean(item.has_active_job || activeCount > 0),
   };
 }
 
@@ -595,6 +601,16 @@ export const api = {
       user: data.user,
       token: data.access_token,
     };
+  },
+
+  /**
+   * Updates the signed-in operator's display name via PATCH /api/v1/auth/me.
+   */
+  async updateProfileName(name: string): Promise<User> {
+    return authorizedRequestJson<User>('/api/v1/auth/me', {
+      method: 'PATCH',
+      body: JSON.stringify({ name: name.trim() }),
+    });
   },
 
   /**
@@ -787,12 +803,38 @@ export const api = {
   },
 
   /**
+   * Inspects uploaded archive files, bounded text previews, and AST safety findings via GET /api/v1/jobs/{id}/preview.
+   */
+  async getJobPreview(
+    jobId: string,
+    signal?: AbortSignal,
+  ): Promise<JobArchivePreview> {
+    return authorizedRequestJson<JobArchivePreview>(
+      `/api/v1/jobs/${encodeURIComponent(jobId)}/preview`,
+      { method: 'GET', signal },
+    );
+  },
+
+  /**
    * Creates a pending job and requests a presigned RustFS PUT upload URL via POST /api/v1/jobs.
    */
   async createJob(payload: CreateJobPayload): Promise<CreateJobResponse> {
+    const cleanDatasetRef =
+      typeof payload.dataset_reference === 'string'
+        ? payload.dataset_reference.trim()
+        : '';
+    const mergedConfiguration: Record<string, unknown> = {
+      ...payload.configuration,
+      ...(cleanDatasetRef ? { dataset_reference: cleanDatasetRef } : {}),
+    };
+    const { dataset_reference: _omitTopLevel, ...rest } = payload;
     return authorizedRequestJson<CreateJobResponse>('/api/v1/jobs', {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: JSON.stringify({
+        ...rest,
+        configuration: mergedConfiguration,
+        ...(cleanDatasetRef ? { dataset_reference: cleanDatasetRef } : {}),
+      }),
     });
   },
 
@@ -832,17 +874,25 @@ export const api = {
   },
 
   /**
-   * Approves or rejects a pending incoming job via POST /api/v1/jobs/{id}/respond.
+   * Approves or rejects a pending incoming job (optionally scoped to one approval_id) via POST /api/v1/jobs/{id}/respond.
    */
   async respondToJob(
     jobId: string,
     decision: JobRespondDecision,
+    options?: { approval_id?: string; worker_id?: string },
   ): Promise<JobDetail> {
+    const body: Record<string, string> = { decision };
+    if (options?.approval_id) {
+      body.approval_id = options.approval_id;
+    }
+    if (options?.worker_id) {
+      body.worker_id = options.worker_id;
+    }
     return authorizedRequestJson<JobDetail>(
       `/api/v1/jobs/${encodeURIComponent(jobId)}/respond`,
       {
         method: 'POST',
-        body: JSON.stringify({ decision }),
+        body: JSON.stringify(body),
       },
     );
   },

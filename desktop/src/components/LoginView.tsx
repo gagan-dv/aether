@@ -1,18 +1,15 @@
 import { useState, type FormEvent } from 'react';
-import { AlertCircle, Check, Loader2, Server } from 'lucide-react';
+import { AlertCircle, Loader2, Server } from 'lucide-react';
 import {
   ApiError,
   DEFAULT_API_BASE_URL,
   api,
   getApiBaseUrl,
-  resetApiBaseUrl,
-  setApiBaseUrl,
-  testServerHealth,
-  type ServerHealthResult,
 } from '../services/api';
 import type { AuthResponse } from '../types/aether';
 import { trackCardSpotlight } from '../utils/spotlight';
 import { BrandMark } from './BrandMark';
+import { ServerUrlControl } from './ServerUrlControl';
 
 interface LoginViewProps {
   onCompleteAuth: (auth: AuthResponse) => void;
@@ -48,13 +45,6 @@ export function LoginView({
 
   const [showServerPanel, setShowServerPanel] = useState(false);
   const [activeServerUrl, setActiveServerUrl] = useState(() => getApiBaseUrl());
-  const [serverUrlInput, setServerUrlInput] = useState(() => getApiBaseUrl());
-  const [serverError, setServerError] = useState<string | null>(null);
-  const [serverNotice, setServerNotice] = useState<string | null>(null);
-  const [isTestingServer, setIsTestingServer] = useState(false);
-  const [healthResult, setHealthResult] = useState<ServerHealthResult | null>(
-    null,
-  );
 
   function handleBlur(field: FieldKey) {
     setTouched((prev) => ({ ...prev, [field]: true }));
@@ -79,45 +69,6 @@ export function LoginView({
         [field]: errors[field],
       }));
     }
-  }
-
-  async function handleTestServer() {
-    if (isTestingServer) return;
-    setServerError(null);
-    setServerNotice(null);
-    setIsTestingServer(true);
-    try {
-      const result = await testServerHealth(serverUrlInput);
-      setHealthResult(result);
-    } finally {
-      setIsTestingServer(false);
-    }
-  }
-
-  function handleSaveServer() {
-    setServerError(null);
-    setServerNotice(null);
-    try {
-      const saved = setApiBaseUrl(serverUrlInput);
-      setActiveServerUrl(saved);
-      setServerUrlInput(saved);
-      setFormError(null);
-      setServerNotice('Saved');
-    } catch (error) {
-      setServerError(
-        error instanceof Error ? error.message : 'Invalid server URL.',
-      );
-    }
-  }
-
-  function handleResetServer() {
-    const restored = resetApiBaseUrl();
-    setActiveServerUrl(restored);
-    setServerUrlInput(restored);
-    setServerError(null);
-    setHealthResult(null);
-    setFormError(null);
-    setServerNotice('Default restored');
   }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -181,8 +132,6 @@ export function LoginView({
             disabled={isSubmitting}
             onClick={() => {
               setShowServerPanel((prev) => !prev);
-              setServerError(null);
-              setServerNotice(null);
             }}
           >
             <Server size={13} strokeWidth={1.75} aria-hidden="true" />
@@ -191,88 +140,16 @@ export function LoginView({
         </div>
 
         {showServerPanel ? (
-          <div id="login-server-panel" className="auth-server-drawer">
-            <div className="auth-server-top">
-              <label className="field-label" htmlFor="login-server-url">
-                Server URL
-              </label>
-              {healthResult ? (
-                <span
-                  className={`status-badge mono-data ${
-                    healthResult.ok ? 'is-sage' : 'is-crimson'
-                  }`}
-                >
-                  {healthResult.ok
-                    ? `Online · ${healthResult.latencyMs} ms`
-                    : 'Unreachable'}
-                </span>
-              ) : serverNotice ? (
-                <span className="status-badge is-sage">
-                  <Check size={12} strokeWidth={2} aria-hidden="true" />
-                  <span>{serverNotice}</span>
-                </span>
-              ) : null}
-            </div>
-
-            <input
-              id="login-server-url"
-              type="url"
-              placeholder="http://100.x.y.z:8000"
-              value={serverUrlInput}
-              disabled={isSubmitting || isTestingServer}
-              onChange={(e) => {
-                setServerUrlInput(e.target.value);
-                setServerError(null);
-                setServerNotice(null);
-                setHealthResult(null);
-              }}
-              className={`field-input mono-data${serverError ? ' has-error' : ''}`}
-            />
-
-            {serverError ? (
-              <div className="field-error" role="alert">
-                {serverError}
-              </div>
-            ) : healthResult && !healthResult.ok && healthResult.detail ? (
-              <div className="field-error" role="alert">
-                {healthResult.detail}
-              </div>
-            ) : null}
-
-            <div className="auth-server-actions">
-              <button
-                type="button"
-                className="btn-secondary auth-server-btn"
-                disabled={isSubmitting || isTestingServer}
-                onClick={() => void handleTestServer()}
-              >
-                {isTestingServer ? (
-                  <>
-                    <Loader2 size={13} className="spin" aria-hidden="true" />
-                    <span>Testing</span>
-                  </>
-                ) : (
-                  <span>Test</span>
-                )}
-              </button>
-              <button
-                type="button"
-                className="btn-indigo-sm auth-server-btn"
-                disabled={isSubmitting || isTestingServer}
-                onClick={handleSaveServer}
-              >
-                Save
-              </button>
-              <button
-                type="button"
-                className="btn-ghost-sm auth-server-btn"
-                disabled={isSubmitting || isTestingServer}
-                onClick={handleResetServer}
-              >
-                Reset
-              </button>
-            </div>
-          </div>
+          <ServerUrlControl
+            inputId="login-server-url"
+            panelId="login-server-panel"
+            variant="drawer"
+            disabled={isSubmitting}
+            onActiveUrlChange={(url) => {
+              setActiveServerUrl(url);
+              setFormError(null);
+            }}
+          />
         ) : null}
 
         <div className="auth-heading-group">

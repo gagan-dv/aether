@@ -4,16 +4,18 @@ import {
   ArrowDown,
   Check,
   Download,
+  FileCode2,
   Loader2,
   Package,
   Square,
   TerminalSquare,
   X,
 } from 'lucide-react';
-import { isTerminalJobStatus } from '../services/api';
+import { ApiError, api, isTerminalJobStatus } from '../services/api';
 import type {
   DdpBackend,
   JobApproval,
+  JobArchivePreview,
   JobArtifact,
   JobDetail,
   JobEvent,
@@ -23,10 +25,12 @@ import {
   JOB_STATUS_META,
   formatBytes,
   formatSeconds,
+  isPendingJobStatus,
   truncateSha256,
 } from '../utils/format';
 import { trackCardSpotlight } from '../utils/spotlight';
 import { CopyIdControl } from './CopyIdControl';
+import { JobCodePreviewPanel } from './JobCodePreviewPanel';
 
 interface JobDetailPanelProps {
   currentUserId: string;
@@ -36,10 +40,11 @@ interface JobDetailPanelProps {
   isLoading: boolean;
   actionBusy: boolean;
   actionError: string | null;
-  onApprove: (jobId: string) => void;
-  onReject: (jobId: string) => void;
+  onApprove: (jobId: string, approvalId?: string) => void;
+  onReject: (jobId: string, approvalId?: string) => void;
   onStop: (jobId: string) => void;
   onDownloadArtifact: (artifact: JobArtifact, signal?: AbortSignal) => Promise<void>;
+  loadPreview?: (jobId: string, signal?: AbortSignal) => Promise<JobArchivePreview>;
 }
 
 const STREAM_BADGE: Record<
@@ -171,6 +176,7 @@ export function JobDetailPanel({
   onReject,
   onStop,
   onDownloadArtifact,
+  loadPreview,
 }: JobDetailPanelProps) {
   const consoleRef = useRef<HTMLDivElement | null>(null);
   const downloadAbortRef = useRef<AbortController | null>(null);
@@ -182,18 +188,95 @@ export function JobDetailPanel({
   const [streamHasDropped, setStreamHasDropped] = useState(false);
 
   const isTerminal = job ? isTerminalJobStatus(job.status) : true;
+  const hasInputArtifact = Boolean(
+    job &&
+      (job.upload_verified ||
+        job.artifacts.some((item) => item.artifact_type === 'input_archive')),
+  );
+  const isAwaitingCallerApproval = Boolean(
+    job &&
+      isPendingJobStatus(job.status) &&
+      ((job.approvals ?? []).some(
+        (a) => a.approver_user_id === currentUserId && a.decision === 'pending',
+      ) ||
+        (job.approver_user_id === currentUserId &&
+          job.approval?.decision === 'pending')),
+  );
+
+  const [previewOpen, setPreviewOpen] = useState(
+    () => isAwaitingCallerApproval && hasInputArtifact,
+  );
+  const [preview, setPreview] = useState<JobArchivePreview | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [selectedPreviewPath, setSelectedPreviewPath] = useState<string | null>(null);
+  const [previewReloadSeq, setPreviewReloadSeq] = useState(0);
 
   useEffect(() => {
     setAutoScroll(true);
     setDownloadError(null);
     setSelectedRank(null);
     setStreamHasDropped(false);
+    setPreview(null);
+    setPreviewError(null);
+    setSelectedPreviewPath(null);
+    setPreviewLoading(false);
+    setPreviewOpen(isAwaitingCallerApproval && hasInputArtifact);
     return () => {
       downloadAbortRef.current?.abort();
       downloadAbortRef.current = null;
       isDownloadingRef.current = false;
     };
   }, [job?.job_id]);
+
+  useEffect(() => {
+    if (isAwaitingCallerApproval && hasInputArtifact) {
+      setPreviewOpen(true);
+    }
+  }, [isAwaitingCallerApproval, hasInputArtifact]);
+
+  useEffect(() => {
+    if (!job || !previewOpen) {
+      return;
+    }
+    const targetJobId = job.job_id;
+    const controller = new AbortController();
+    const fetcher = loadPreview ?? api.getJobPreview;
+    setPreviewLoading(true);
+    setPreviewError(null);
+
+    fetcher(targetJobId, controller.signal)
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        setPreview(data);
+        setSelectedPreviewPath((prev) => {
+          if (prev && data.files.some((item) => item.path === prev)) {
+            return prev;
+          }
+          return data.files[0]?.path ?? null;
+        });
+      })
+      .catch((error) => {
+        if (controller.signal.aborted) return;
+        if (error instanceof DOMException && error.name === 'AbortError') return;
+        if (error instanceof ApiError && error.code === 'INPUT_ARCHIVE_NOT_READY') {
+          setPreviewError('Archive is not uploaded yet or was cleaned up.');
+          return;
+        }
+        setPreviewError(
+          error instanceof Error ? error.message : 'Unable to load code preview.',
+        );
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setPreviewLoading(false);
+        }
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [job?.job_id, previewOpen, previewReloadSeq, loadPreview]);
 
   useEffect(() => {
     if (isTerminal || streamState === 'connected' || streamState === 'closed') {
@@ -323,13 +406,28 @@ export function JobDetailPanel({
     ? STREAM_BADGE.stale
     : STREAM_BADGE[streamState];
 
-  const myApproval =
-    job.approvals?.find((a) => a.approver_user_id === currentUserId) ??
-    (job.approver_user_id === currentUserId ? job.approval : null);
+  const myPendingApprovals = (job.approvals ?? []).filter(
+    (a) => a.approver_user_id === currentUserId && a.decision === 'pending',
+  );
+  const myPendingFallback =
+    myPendingApprovals.length === 0 &&
+    job.approver_user_id === currentUserId &&
+    job.approval?.decision === 'pending'
+      ? job.approval
+      : null;
+  const scopedApprovalId =
+    myPendingApprovals.length === 1
+      ? myPendingApprovals[0].approval_id
+      : myPendingFallback?.approval_id;
   const canRespond =
-    (job.status === 'pending' || job.status === 'pending_approval') &&
-    myApproval?.decision === 'pending';
+    isPendingJobStatus(job.status) &&
+    (myPendingApprovals.length > 0 || myPendingFallback !== null);
   const canStop = STOPPABLE_STATUSES.has(job.status);
+
+  const datasetReference =
+    typeof job.configuration?.dataset_reference === 'string'
+      ? job.configuration.dataset_reference.trim()
+      : '';
 
   const approvalByWorkerId = new Map<string, JobApproval>();
   for (const appr of job.approvals ?? []) {
@@ -366,7 +464,7 @@ export function JobDetailPanel({
   const detailWashClass =
     job.status === 'running'
       ? ' is-wash-indigo'
-      : job.status === 'pending' || job.status === 'pending_approval'
+      : isPendingJobStatus(job.status)
         ? ' is-wash-amber'
         : '';
 
@@ -402,32 +500,22 @@ export function JobDetailPanel({
             {isDistributed && job.master_addr && job.master_port
               ? ` · Master ${job.master_addr}:${job.master_port}`
               : ''}
+            {datasetReference ? ` · Dataset ${datasetReference}` : ''}
             {inputArtifact ? ` · ${formatBytes(inputArtifact.size_bytes)}` : ''}
           </p>
         </div>
 
         <div className="job-detail-actions">
-          {canRespond ? (
-            <>
-              <button
-                type="button"
-                className="btn-sage-sm"
-                disabled={actionBusy}
-                onClick={() => onApprove(job.job_id)}
-              >
-                <Check size={13} strokeWidth={2} aria-hidden="true" />
-                <span>Approve</span>
-              </button>
-              <button
-                type="button"
-                className="btn-danger-ghost"
-                disabled={actionBusy}
-                onClick={() => onReject(job.job_id)}
-              >
-                <X size={13} strokeWidth={2} aria-hidden="true" />
-                <span>Reject</span>
-              </button>
-            </>
+          {hasInputArtifact ? (
+            <button
+              type="button"
+              className="btn-secondary job-inspect-btn"
+              aria-expanded={previewOpen}
+              onClick={() => setPreviewOpen((prev) => !prev)}
+            >
+              <FileCode2 size={13} strokeWidth={1.85} aria-hidden="true" />
+              <span>{previewOpen ? 'Hide Code' : 'Inspect Code'}</span>
+            </button>
           ) : null}
 
           {canStop ? (
@@ -447,6 +535,53 @@ export function JobDetailPanel({
           ) : null}
         </div>
       </div>
+
+      {previewOpen ? (
+        <JobCodePreviewPanel
+          preview={preview}
+          selectedPath={selectedPreviewPath}
+          isLoading={previewLoading}
+          error={previewError}
+          onSelectPath={setSelectedPreviewPath}
+          onRetry={() => setPreviewReloadSeq((seq) => seq + 1)}
+        />
+      ) : null}
+
+      {canRespond ? (
+        <div
+          className={`pre-approval-decision-bar${
+            preview && preview.safety_warnings.length > 0 ? ' has-warnings' : ''
+          }`}
+        >
+          <span className="pre-approval-decision-copy">
+            {preview && preview.safety_warnings.length > 0
+              ? 'Static AST safety warnings flagged — review source above before approving.'
+              : hasInputArtifact
+                ? 'Inspect uploaded source before authorizing GPU execution.'
+                : 'Archive upload not verified yet.'}
+          </span>
+          <div className="pre-approval-decision-actions">
+            <button
+              type="button"
+              className="btn-sage-sm"
+              disabled={actionBusy}
+              onClick={() => onApprove(job.job_id, scopedApprovalId)}
+            >
+              <Check size={13} strokeWidth={2} aria-hidden="true" />
+              <span>Approve</span>
+            </button>
+            <button
+              type="button"
+              className="btn-danger-ghost"
+              disabled={actionBusy}
+              onClick={() => onReject(job.job_id, scopedApprovalId)}
+            >
+              <X size={13} strokeWidth={2} aria-hidden="true" />
+              <span>Reject</span>
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       {actionError ? (
         <div className="form-alert" role="alert">

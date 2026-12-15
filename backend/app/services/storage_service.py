@@ -474,6 +474,68 @@ class StorageService:
             size_bytes=size_bytes,
         )
 
+    def download_object_bytes(
+        self,
+        key: str,
+        *,
+        max_size_bytes: int | None = None,
+        bucket: str | None = None,
+    ) -> bytes:
+        """Download an object into memory up to max_size_bytes."""
+        target = self._target_bucket(bucket)
+        cleaned_key = self._clean_key(key)
+        meta = self.get_object_metadata(cleaned_key, bucket=target)
+        if max_size_bytes is not None and meta.size_bytes > max_size_bytes:
+            raise StorageServiceError(
+                status_code=413,
+                message=(
+                    f"Artifact '{cleaned_key}' ({meta.size_bytes} bytes) exceeds maximum preview "
+                    f"limit ({max_size_bytes} bytes)."
+                ),
+                code="ARTIFACT_TOO_LARGE",
+            )
+
+        try:
+            response = self._internal_client.get_object(Bucket=target, Key=cleaned_key)
+        except ClientError as exc:
+            code = _error_code(exc)
+            http_status = int(exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0))
+            if code in {"404", "NoSuchKey", "NotFound"} or http_status == 404:
+                raise StorageServiceError(
+                    status_code=404,
+                    message=f"Artifact '{cleaned_key}' not found in bucket '{target}'.",
+                    code="ARTIFACT_NOT_FOUND",
+                ) from exc
+            raise StorageServiceError(
+                status_code=502,
+                message=f"Failed to download '{cleaned_key}': {exc}",
+                code="STORAGE_GET_FAILED",
+            ) from exc
+        except BotoCoreError as exc:
+            raise StorageServiceError(
+                status_code=502,
+                message=f"S3 connection failure downloading '{cleaned_key}': {exc}",
+                code="STORAGE_CONNECTION_ERROR",
+            ) from exc
+
+        body = response["Body"]
+        buf = bytearray()
+        try:
+            for chunk in body.iter_chunks(chunk_size=_STREAM_CHUNK_BYTES):
+                if max_size_bytes is not None and len(buf) + len(chunk) > max_size_bytes:
+                    raise StorageServiceError(
+                        status_code=413,
+                        message=(
+                            f"Artifact '{cleaned_key}' exceeds maximum preview limit "
+                            f"({max_size_bytes} bytes)."
+                        ),
+                        code="ARTIFACT_TOO_LARGE",
+                    )
+                buf.extend(chunk)
+        finally:
+            body.close()
+        return bytes(buf)
+
 
 @lru_cache(maxsize=1)
 def get_storage_service() -> StorageService:

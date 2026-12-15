@@ -93,7 +93,7 @@ export function App() {
   }, [resetSessionState]);
 
   useEffect(() => {
-    if (screen !== 'home' || !user || activeNav !== 'peers') {
+    if (screen !== 'home' || !user || (activeNav !== 'peers' && activeNav !== 'settings')) {
       return;
     }
     let active = true;
@@ -209,6 +209,7 @@ export function App() {
             localWorker={localWorker}
             onRefreshLocalWorker={refreshLocalWorker}
             onSwitchServerUrl={handleSwitchServerUrl}
+            onUserUpdated={setUser}
           />
         ) : (
           <HomeView

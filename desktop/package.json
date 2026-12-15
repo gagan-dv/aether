@@ -3,6 +3,8 @@
   "version": "0.1.0",
   "private": true,
   "description": "Aether peer-to-peer GPU compute desktop client",
+  "author": "Aether Contributors <dev@aether.local>",
+  "license": "MIT",
   "type": "module",
   "main": "dist-electron/main.js",
   "scripts": {
@@ -10,9 +12,14 @@
     "dev:web": "vite",
     "start": "npm run build && node scripts/start-electron.mjs",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
+    "test": "vitest run",
     "build:electron": "tsc -p tsconfig.electron.json",
     "build": "tsc --noEmit && tsc -p tsconfig.electron.json && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "pack:dir": "npm run build && electron-builder --linux --dir",
+    "dist:linux": "npm run build && electron-builder --linux AppImage deb",
+    "dist:win": "npm run build && electron-builder --win nsis",
+    "dist:mac": "npm run build && electron-builder --mac dmg"
   },
   "dependencies": {
     "lucide-react": "^0.511.0",
@@ -20,16 +27,51 @@
     "react-dom": "^19.1.0"
   },
   "devDependencies": {
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^16.3.3",
     "@types/node": "^22.15.0",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
     "@vitejs/plugin-react": "^4.4.1",
     "electron": "^35.2.0",
+    "electron-builder": "^26.18.0",
+    "jsdom": "^31.3.0",
     "typescript": "^5.8.3",
-    "vite": "^6.3.5"
+    "vite": "^6.3.5",
+    "vitest": "^5.1.2"
   },
   "allowScripts": {
     "electron@35.7.5": true,
     "esbuild@0.25.12": true
+  },
+  "build": {
+    "appId": "com.aether.desktop",
+    "productName": "Aether",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "package.json"
+    ],
+    "linux": {
+      "category": "Development",
+      "target": [
+        "AppImage",
+        "deb"
+      ]
+    },
+    "win": {
+      "target": [
+        "nsis"
+      ]
+    },
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "target": [
+        "dmg"
+      ]
+    }
   }
 }
