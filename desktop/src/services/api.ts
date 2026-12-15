@@ -542,6 +542,13 @@ async function requestDeleteFriendship(friendshipId: string): Promise<void> {
 
 export const api = {
   /**
+   * Returns the active in-memory/persisted Bearer JWT if signed in.
+   */
+  getAccessToken(): string | null {
+    return readStoredToken();
+  },
+
+  /**
    * Restores an active session by validating the stored Bearer JWT with GET /api/v1/auth/me.
    */
   async getSession(): Promise<AuthResponse | null> {

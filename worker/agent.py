@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+import ipaddress
 import logging
 import signal
 import socket
 import threading
 from types import FrameType
+from urllib.parse import urlparse
 
 import httpx
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -42,6 +44,7 @@ __all__ = [
     "_truncate_error",
     "main",
     "parse_args",
+    "resolve_outbound_ipv4",
     "run_agent",
 ]
 
@@ -69,7 +72,7 @@ class WorkerSettings(BaseSettings):
     worker_name: str | None = None
     hostname: str | None = None
     listen_port: int = 8765
-    advertise_host: str = "127.0.0.1"
+    advertise_host: str | None = None
     ddp_interface: str | None = None
     heartbeat_interval_seconds: float = 5.0
 
@@ -92,7 +95,30 @@ class WorkerConfig:
     shutdown_grace_seconds: float = 45.0
     runner_config: RunnerConfig = field(default_factory=RunnerConfig)
     advertised_host: str = "127.0.0.1"
+    advertise_host_auto_detected: bool = False
     ddp_interface: str | None = None
+
+
+def resolve_outbound_ipv4(api_url: str) -> str:
+    """Resolve the local outbound IPv4 address used to reach api_url, falling back to 127.0.0.1."""
+    parsed = urlparse(api_url)
+    host = (parsed.hostname or "").strip()
+    if not host:
+        return "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect((host, port))
+            local_ip = str(sock.getsockname()[0])
+    except OSError:
+        return "127.0.0.1"
+    try:
+        addr = ipaddress.ip_address(local_ip)
+    except ValueError:
+        return "127.0.0.1"
+    if addr.is_loopback:
+        return "127.0.0.1"
+    return str(addr)
 
 
 def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
@@ -137,11 +163,16 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
     )
     args = parser.parse_args(argv)
 
-    advertised_host = (args.advertise_host or "").strip() or "127.0.0.1"
+    normalized_api_url = args.api_url.rstrip("/")
+    raw_advertise = (args.advertise_host or "").strip()
+    auto_detected = not raw_advertise or raw_advertise.lower() == "auto"
+    advertised_host = (
+        resolve_outbound_ipv4(normalized_api_url) if auto_detected else raw_advertise
+    )
     ddp_interface = (args.ddp_interface or "").strip() or None if args.ddp_interface else None
 
     return WorkerConfig(
-        api_url=args.api_url.rstrip("/"),
+        api_url=normalized_api_url,
         access_token=args.token,
         email=args.email,
         password=args.password,
@@ -152,6 +183,7 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
         once=bool(args.once),
         enable_job_execution=not bool(args.no_jobs),
         advertised_host=advertised_host,
+        advertise_host_auto_detected=auto_detected,
         ddp_interface=ddp_interface,
     )
 
@@ -171,6 +203,13 @@ def run_agent(
     if threading.current_thread() is threading.main_thread():
         signal.signal(signal.SIGINT, _handle_signal)
         signal.signal(signal.SIGTERM, _handle_signal)
+
+    if config.advertise_host_auto_detected:
+        logger.info(
+            "Auto-detected advertise_host=%s for api_url=%s",
+            config.advertised_host,
+            config.api_url,
+        )
 
     try:
         initial_probe = probe_gpus()

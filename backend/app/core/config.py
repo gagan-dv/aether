@@ -19,6 +19,9 @@ class Settings(BaseSettings):
 
     app_name: str = "Aether Control Plane"
     environment: str = "development"
+    api_port: int = 8000
+    lan_discovery_enabled: bool = True
+    lan_discovery_port: int = 37020
     database_url: str = (
         "postgresql+asyncpg://aether:aether_dev_password@127.0.0.1:5432/aether"
     )
@@ -50,10 +53,15 @@ class Settings(BaseSettings):
     cors_origin_regex: str | None = r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
 
     @property
+    def is_auto_s3_public_endpoint(self) -> bool:
+        """Return True when S3_PUBLIC_ENDPOINT_URL is configured for automatic per-request derivation."""
+        return (self.s3_public_endpoint_url or "").strip().lower() == "auto"
+
+    @property
     def effective_s3_public_endpoint_url(self) -> str:
         """Return normalized public S3 endpoint URL, falling back to internal s3_endpoint_url."""
         public = (self.s3_public_endpoint_url or "").strip().rstrip("/")
-        if public:
+        if public and public.lower() != "auto":
             return public
         return self.s3_endpoint_url.strip().rstrip("/")
 

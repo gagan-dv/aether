@@ -18,7 +18,7 @@ import httpx
 import pytest
 import websockets
 
-from agent import WorkerConfig, parse_args, run_agent
+from agent import WorkerConfig, parse_args, resolve_outbound_ipv4, run_agent
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_DIR = REPO_ROOT / "backend"
@@ -772,3 +772,46 @@ for _ in range(120):
             thread_0.join(timeout=15.0)
             thread_1.join(timeout=15.0)
             _cleanup_s3_keys(s3_keys)
+
+
+def test_resolve_outbound_ipv4_and_parse_args_auto_detect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AETHER_ADVERTISE_HOST", raising=False)
+
+    class _FakeUdpSocket:
+        def __init__(self, returned_ip: str) -> None:
+            self.returned_ip = returned_ip
+            self.connected: tuple[str, int] | None = None
+
+        def __enter__(self) -> "_FakeUdpSocket":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def connect(self, addr: tuple[str, int]) -> None:
+            self.connected = addr
+
+        def getsockname(self) -> tuple[str, int]:
+            return (self.returned_ip, 51234)
+
+    fake_lan = _FakeUdpSocket("192.168.1.77")
+    monkeypatch.setattr(socket, "socket", lambda *_args, **_kwargs: fake_lan)
+    assert resolve_outbound_ipv4("http://192.168.1.10:8000") == "192.168.1.77"
+    assert fake_lan.connected == ("192.168.1.10", 8000)
+
+    cfg = parse_args(["--api-url", "http://192.168.1.10:8000"])
+    assert cfg.advertised_host == "192.168.1.77"
+    assert cfg.advertise_host_auto_detected is True
+
+    # Loopback results fall back cleanly to canonical 127.0.0.1
+    monkeypatch.setattr(socket, "socket", lambda *_args, **_kwargs: _FakeUdpSocket("127.0.1.1"))
+    assert resolve_outbound_ipv4("http://localhost:8000") == "127.0.0.1"
+
+    # Explicit --advertise-host takes precedence without auto-detection
+    explicit_cfg = parse_args(
+        ["--api-url", "http://192.168.1.10:8000", "--advertise-host", "100.64.0.9"]
+    )
+    assert explicit_cfg.advertised_host == "100.64.0.9"
+    assert explicit_cfg.advertise_host_auto_detected is False

@@ -379,7 +379,7 @@ export function JobsView({
       <header className="workspace-header">
         <h1 className="workspace-title">Jobs</h1>
 
-        <div className="jobs-header-actions">
+        <div className="workspace-header-actions jobs-header-actions">
           <div className="workspace-meta">
             <span
               className={`meta-dot${
@@ -396,7 +396,7 @@ export function JobsView({
 
           <button
             type="button"
-            className="btn-secondary jobs-refresh-btn"
+            className="btn-secondary header-refresh-btn jobs-refresh-btn"
             onClick={() => void refreshJobsList(false)}
             aria-label="Refresh training jobs"
           >
@@ -527,7 +527,63 @@ export function JobsView({
         </section>
       ) : null}
 
-      <div className="jobs-workbench bento-matrix-shell">
+      {!isLoadingList && allJobs.length === 0 ? (
+        <div className="jobs-empty-shell bento-matrix-shell">
+          <span className="bento-crosshair is-top-left" aria-hidden="true" />
+          <span className="bento-crosshair is-top-right" aria-hidden="true" />
+          <span className="bento-crosshair is-bottom-left" aria-hidden="true" />
+          <span className="bento-crosshair is-bottom-right" aria-hidden="true" />
+          <section
+            className="panel-card bento-card jobs-empty-card"
+            onMouseMove={trackCardSpotlight}
+            aria-label="Training job ledger"
+          >
+            {listError && !snapshot ? (
+              <div className="empty-state">
+                <div className="empty-icon-frame">
+                  <AlertCircle size={18} strokeWidth={1.75} aria-hidden="true" />
+                </div>
+                <p className="empty-title">Unable to load training jobs</p>
+                <p className="empty-desc">{listError}</p>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => void refreshJobsList(true)}
+                >
+                  <RefreshCw size={13} strokeWidth={2} aria-hidden="true" />
+                  <span>Retry</span>
+                </button>
+              </div>
+            ) : (
+              <div className="empty-state">
+                <div className="empty-icon-frame">
+                  <TerminalSquare
+                    size={18}
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                  />
+                </div>
+                <p className="empty-title">No training jobs yet</p>
+                <p className="empty-desc">
+                  Submit a single-GPU or distributed PyTorch job to a trusted peer
+                </p>
+                <button
+                  type="button"
+                  className="btn-primary jobs-new-btn"
+                  onClick={() => {
+                    setModalWorkerId(null);
+                    setIsSubmitModalOpen(true);
+                  }}
+                >
+                  <Plus size={14} strokeWidth={2.2} aria-hidden="true" />
+                  <span>New Job</span>
+                </button>
+              </div>
+            )}
+          </section>
+        </div>
+      ) : (
+        <div className="jobs-workbench bento-matrix-shell">
         <span className="bento-crosshair is-top-left" aria-hidden="true" />
         <span className="bento-crosshair is-top-right" aria-hidden="true" />
         <span className="bento-crosshair is-bottom-left" aria-hidden="true" />
@@ -670,7 +726,8 @@ export function JobsView({
           onStop={(jobId) => void handleStop(jobId)}
           onDownloadArtifact={handleDownloadArtifact}
         />
-      </div>
+        </div>
+      )}
 
       <SubmitJobModal
         isOpen={isSubmitModalOpen}

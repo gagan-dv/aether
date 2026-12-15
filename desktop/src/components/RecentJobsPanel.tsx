@@ -65,14 +65,8 @@ export function RecentJobsPanel({
 
       <div className="panel-body">
         <div className="activity-summary-bar" aria-label="Job summary counts">
-          <span className="activity-stat-pill is-amber mono-data">
-            Pending {pendingCount}
-          </span>
-          <span className="activity-stat-pill is-indigo mono-data">
-            Running {runningCount}
-          </span>
-          <span className="activity-stat-pill is-sage mono-data">
-            Done {doneCount}
+          <span className="activity-summary-text mono-data">
+            {pendingCount} pending · {runningCount} running · {doneCount} done
           </span>
         </div>
 
@@ -96,6 +90,18 @@ export function RecentJobsPanel({
                 ? formatCompactGpuName(job.target_gpu_name)
                 : null;
               const targetLabel = job.target_worker_name ?? gpuLabel ?? 'GPU';
+              const targetSummary = [
+                peerLabel,
+                targetLabel,
+                gpuLabel && job.target_worker_name ? gpuLabel : null,
+              ]
+                .filter(Boolean)
+                .join(' · ');
+              const modeLabel =
+                job.training_mode === 'distributed'
+                  ? `DDP ×${job.world_size}`
+                  : 'Single';
+              const timeLabel = formatRelativeTime(job.created_at);
               const isRunning = job.status === 'running';
 
               return (
@@ -108,22 +114,18 @@ export function RecentJobsPanel({
                   >
                     <div className="recent-job-main">
                       <span className="cell-primary">{job.job_name}</span>
-                      <span className="cell-secondary">
-                        {peerLabel} · <span className="mono-data">{targetLabel}</span>
-                        {gpuLabel && job.target_worker_name ? ` · ${gpuLabel}` : ''}
-                      </span>
+                      <div className="recent-job-sub">
+                        <span className="recent-job-target">{targetSummary}</span>
+                        <span className="recent-job-dot" aria-hidden="true">
+                          ·
+                        </span>
+                        <span className="recent-job-facts mono-data">
+                          {modeLabel} · {timeLabel}
+                        </span>
+                      </div>
                     </div>
 
                     <div className="recent-job-meta">
-                      <span
-                        className={`mode-tag mono-data${
-                          job.training_mode === 'distributed' ? ' is-ddp' : ''
-                        }`}
-                      >
-                        {job.training_mode === 'distributed'
-                          ? `DDP ×${job.world_size}`
-                          : 'Single'}
-                      </span>
                       <span
                         className={`status-badge ${
                           isRunning ? 'is-indigo' : badge.tone
@@ -133,9 +135,6 @@ export function RecentJobsPanel({
                           <span className="pulse-dot is-indigo" aria-hidden="true" />
                         ) : null}
                         <span>{badge.label}</span>
-                      </span>
-                      <span className="recent-job-time mono-data">
-                        {formatRelativeTime(job.created_at)}
                       </span>
                     </div>
                   </button>

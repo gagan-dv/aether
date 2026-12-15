@@ -9,6 +9,7 @@ import { Sidebar } from './components/Sidebar';
 import {
   api,
   countPendingApprovals,
+  getApiBaseUrl,
   resetApiBaseUrl,
   setApiBaseUrl,
   setUnauthorizedHandler,
@@ -20,8 +21,10 @@ import type {
   LocalWorkerSummary,
   User,
 } from './types/aether';
+import type { ManagedWorkerStatus } from './vite-env';
 
 const BADGE_POLL_MS = 10000;
+const WORKER_STATUS_POLL_MS = 3000;
 
 export function App() {
   const [screen, setScreen] = useState<AppScreen>('login');
@@ -30,6 +33,9 @@ export function App() {
   const [localWorker, setLocalWorker] = useState<LocalWorkerSummary | null>(
     null,
   );
+  const [managedWorkerStatus, setManagedWorkerStatus] =
+    useState<ManagedWorkerStatus | null>(null);
+  const [workerActionBusy, setWorkerActionBusy] = useState(false);
   const [isHydrating, setIsHydrating] = useState(true);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
   const [pendingApprovalCount, setPendingApprovalCount] = useState(0);
@@ -58,6 +64,69 @@ export function App() {
       // Preserve last known local worker state on transient poll failures.
     }
   }, []);
+
+  const syncManagedWorkerStatus = useCallback(async () => {
+    const getStatus = window.aetherWorker?.status;
+    if (!getStatus) return;
+    try {
+      const next = await getStatus();
+      setManagedWorkerStatus(next);
+    } catch {
+      // Ignore IPC transient status errors cleanly.
+    }
+  }, []);
+
+  const handleStartManagedWorker = useCallback(async () => {
+    const startFn = window.aetherWorker?.start;
+    const accessToken = api.getAccessToken();
+    if (!startFn || !accessToken || workerActionBusy) {
+      return;
+    }
+    setWorkerActionBusy(true);
+    try {
+      const next = await startFn({
+        apiUrl: getApiBaseUrl(),
+        accessToken,
+      });
+      setManagedWorkerStatus(next);
+      window.setTimeout(() => void refreshLocalWorker(), 600);
+      window.setTimeout(() => void refreshLocalWorker(), 1800);
+    } finally {
+      setWorkerActionBusy(false);
+    }
+  }, [workerActionBusy, refreshLocalWorker]);
+
+  const handleStopManagedWorker = useCallback(async () => {
+    const stopFn = window.aetherWorker?.stop;
+    if (!stopFn || workerActionBusy) {
+      return;
+    }
+    setWorkerActionBusy(true);
+    try {
+      const next = await stopFn();
+      setManagedWorkerStatus(next);
+      void refreshLocalWorker();
+    } finally {
+      setWorkerActionBusy(false);
+    }
+  }, [workerActionBusy, refreshLocalWorker]);
+
+  useEffect(() => {
+    void syncManagedWorkerStatus();
+  }, [syncManagedWorkerStatus]);
+
+  useEffect(() => {
+    if (
+      !managedWorkerStatus ||
+      (!managedWorkerStatus.running && managedWorkerStatus.state !== 'starting')
+    ) {
+      return;
+    }
+    const intervalId = window.setInterval(() => {
+      void syncManagedWorkerStatus();
+    }, WORKER_STATUS_POLL_MS);
+    return () => window.clearInterval(intervalId);
+  }, [managedWorkerStatus, syncManagedWorkerStatus]);
 
   useEffect(() => {
     let active = true;
@@ -88,6 +157,7 @@ export function App() {
 
   useEffect(() => {
     return setUnauthorizedHandler(() => {
+      void window.aetherWorker?.stop().then(setManagedWorkerStatus).catch(() => undefined);
       resetSessionState();
     });
   }, [resetSessionState]);
@@ -127,12 +197,17 @@ export function App() {
     setActiveNav('home');
     setScreen('home');
     void refreshLocalWorker();
+    void syncManagedWorkerStatus();
   }
 
   async function handleLogout() {
     if (isLoggingOut) return;
     setIsLoggingOut(true);
     try {
+      if (window.aetherWorker) {
+        const stopped = await window.aetherWorker.stop().catch(() => null);
+        if (stopped) setManagedWorkerStatus(stopped);
+      }
       await api.logout();
       resetSessionState();
     } finally {
@@ -143,6 +218,10 @@ export function App() {
   const handleSwitchServerUrl = useCallback(
     async (nextUrl: string | null) => {
       try {
+        if (window.aetherWorker) {
+          const stopped = await window.aetherWorker.stop().catch(() => null);
+          if (stopped) setManagedWorkerStatus(stopped);
+        }
         await api.logout();
       } finally {
         if (nextUrl === null) {
@@ -191,36 +270,48 @@ export function App() {
           onLogout={() => void handleLogout()}
           isLoggingOut={isLoggingOut}
         />
-        {activeNav === 'peers' ? (
-          <PeersView user={user} />
-        ) : activeNav === 'jobs' ? (
-          <JobsView
-            user={user}
-            requestedJobId={requestedJobId}
-            preselectedWorkerId={preselectedWorkerId}
-            openSubmitOnMount={openSubmitOnMount}
-            onConsumeIntent={handleConsumeJobIntent}
-            onPendingApprovalCountChange={setPendingApprovalCount}
-            onNavigateToPeers={() => setActiveNav('peers')}
-          />
-        ) : activeNav === 'settings' ? (
-          <SettingsView
-            user={user}
-            localWorker={localWorker}
-            onRefreshLocalWorker={refreshLocalWorker}
-            onSwitchServerUrl={handleSwitchServerUrl}
-            onUserUpdated={setUser}
-          />
-        ) : (
-          <HomeView
-            user={user}
-            onSelectJob={handleOpenJob}
-            onNewJob={() => handleOpenNewJob(null)}
-            onSubmitJobToWorker={(workerId) => handleOpenNewJob(workerId)}
-            onOpenPeers={() => setActiveNav('peers')}
-            onPendingApprovalCountChange={setPendingApprovalCount}
-          />
-        )}
+        <div className="workspace-frame">
+          <div className="workspace-inner">
+            {activeNav === 'peers' ? (
+              <PeersView user={user} />
+            ) : activeNav === 'jobs' ? (
+              <JobsView
+                user={user}
+                requestedJobId={requestedJobId}
+                preselectedWorkerId={preselectedWorkerId}
+                openSubmitOnMount={openSubmitOnMount}
+                onConsumeIntent={handleConsumeJobIntent}
+                onPendingApprovalCountChange={setPendingApprovalCount}
+                onNavigateToPeers={() => setActiveNav('peers')}
+              />
+            ) : activeNav === 'settings' ? (
+              <SettingsView
+                user={user}
+                localWorker={localWorker}
+                managedWorkerStatus={managedWorkerStatus}
+                workerActionBusy={workerActionBusy}
+                onStartManagedWorker={handleStartManagedWorker}
+                onStopManagedWorker={handleStopManagedWorker}
+                onRefreshLocalWorker={refreshLocalWorker}
+                onSwitchServerUrl={handleSwitchServerUrl}
+                onUserUpdated={setUser}
+              />
+            ) : (
+              <HomeView
+                user={user}
+                managedWorkerStatus={managedWorkerStatus}
+                workerActionBusy={workerActionBusy}
+                onStartManagedWorker={handleStartManagedWorker}
+                onStopManagedWorker={handleStopManagedWorker}
+                onSelectJob={handleOpenJob}
+                onNewJob={() => handleOpenNewJob(null)}
+                onSubmitJobToWorker={(workerId) => handleOpenNewJob(workerId)}
+                onOpenPeers={() => setActiveNav('peers')}
+                onPendingApprovalCountChange={setPendingApprovalCount}
+              />
+            )}
+          </div>
+        </div>
       </div>
     );
   }

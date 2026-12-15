@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
 import hashlib
+import threading
 from typing import Any
+from urllib.parse import urlsplit
 
 import boto3
 from botocore.client import BaseClient
@@ -17,6 +20,25 @@ from app.core.config import Settings, get_settings
 from app.core.exceptions import AppServiceError
 
 _STREAM_CHUNK_BYTES = 64 * 1024
+_request_s3_origin: ContextVar[tuple[str | None, str | None] | None] = ContextVar(
+    "aether_s3_request_origin",
+    default=None,
+)
+
+
+def set_request_s3_origin(
+    scheme: str | None,
+    host: str | None,
+) -> Token[tuple[str | None, str | None] | None]:
+    """Bind incoming HTTP request scheme and Host header for auto S3 presign resolution."""
+    return _request_s3_origin.set((scheme, host))
+
+
+def reset_request_s3_origin(
+    token: Token[tuple[str | None, str | None] | None],
+) -> None:
+    """Restore previous S3 request origin ContextVar value."""
+    _request_s3_origin.reset(token)
 
 
 class StorageServiceError(AppServiceError):
@@ -82,6 +104,7 @@ class StorageService:
         *,
         endpoint_url: str,
         public_endpoint_url: str | None = None,
+        auto_public_endpoint: bool = False,
         access_key: str,
         secret_key: str,
         bucket_name: str,
@@ -96,12 +119,21 @@ class StorageService:
                 message="S3 internal endpoint URL cannot be empty.",
                 code="STORAGE_CONFIG_ERROR",
             )
-        cleaned_public = (public_endpoint_url or "").strip().rstrip("/") or cleaned_internal
+        raw_public = (public_endpoint_url or "").strip().rstrip("/")
+        is_auto = auto_public_endpoint or raw_public.lower() == "auto"
+        cleaned_public = (
+            cleaned_internal if (not raw_public or raw_public.lower() == "auto") else raw_public
+        )
         self.endpoint_url = cleaned_internal
         self.public_endpoint_url = cleaned_public
+        self.auto_public_endpoint = is_auto
         self.bucket_name = bucket_name
         self.region_name = region_name
+        self._access_key = access_key
+        self._secret_key = secret_key
         self._ensured_buckets: set[str] = set()
+        self._custom_presign_override = presign_client is not None
+        self._presign_lock = threading.Lock()
         self._internal_client: BaseClient = client or _build_s3_client(
             endpoint_url=cleaned_internal,
             access_key=access_key,
@@ -119,6 +151,9 @@ class StorageService:
                 secret_key=secret_key,
                 region_name=region_name,
             )
+        self._presign_clients: dict[str, BaseClient] = {
+            cleaned_public: self._presign_client,
+        }
 
     @property
     def client(self) -> BaseClient:
@@ -132,11 +167,67 @@ class StorageService:
         return cls(
             endpoint_url=cfg.s3_endpoint_url,
             public_endpoint_url=cfg.effective_s3_public_endpoint_url,
+            auto_public_endpoint=cfg.is_auto_s3_public_endpoint,
             access_key=cfg.s3_access_key,
             secret_key=cfg.s3_secret_key,
             bucket_name=cfg.s3_bucket_name,
             region_name=cfg.s3_region,
         )
+
+    def resolve_public_endpoint_url(
+        self,
+        request_host: str | None = None,
+        *,
+        scheme: str | None = None,
+    ) -> str:
+        """Derive RustFS public endpoint from incoming Host on S3 port when auto mode is enabled."""
+        if not self.auto_public_endpoint and request_host is None:
+            return self.public_endpoint_url
+
+        origin_pair = _request_s3_origin.get()
+        raw_host = request_host if request_host is not None else (origin_pair[1] if origin_pair else None)
+        if not raw_host:
+            return self.public_endpoint_url
+
+        candidate = raw_host.split(",")[0].strip()
+        if not candidate or any(ch in candidate for ch in ("/", "\\", "@", " ")):
+            return self.public_endpoint_url
+        try:
+            parsed_host = urlsplit(f"//{candidate}")
+            hostname = parsed_host.hostname
+        except ValueError:
+            return self.public_endpoint_url
+
+        if not hostname or hostname.lower() == "testserver":
+            return self.public_endpoint_url
+
+        internal_parts = urlsplit(self.endpoint_url)
+        s3_port = internal_parts.port or 9000
+        resolved_scheme = (internal_parts.scheme or scheme or "http").lower()
+        formatted_host = f"[{hostname}]" if ":" in hostname and not hostname.startswith("[") else hostname
+        return f"{resolved_scheme}://{formatted_host}:{s3_port}"
+
+    def _get_presign_client(self, public_endpoint_url: str | None = None) -> BaseClient:
+        if self._custom_presign_override:
+            return self._presign_client
+        target_endpoint = (
+            public_endpoint_url.strip().rstrip("/")
+            if public_endpoint_url
+            else self.resolve_public_endpoint_url()
+        )
+        if target_endpoint == self.public_endpoint_url:
+            return self._presign_client
+        with self._presign_lock:
+            existing = self._presign_clients.get(target_endpoint)
+            if existing is None:
+                existing = _build_s3_client(
+                    endpoint_url=target_endpoint,
+                    access_key=self._access_key,
+                    secret_key=self._secret_key,
+                    region_name=self.region_name,
+                )
+                self._presign_clients[target_endpoint] = existing
+            return existing
 
     def _target_bucket(self, bucket: str | None) -> str:
         return bucket or self.bucket_name
@@ -245,6 +336,7 @@ class StorageService:
         expires_in: int = 900,
         content_type: str | None = None,
         bucket: str | None = None,
+        public_endpoint_url: str | None = None,
     ) -> str:
         """Generate a short-lived S3v4 presigned PUT URL signed against the public endpoint."""
         target = self._target_bucket(bucket)
@@ -254,8 +346,9 @@ class StorageService:
             params["ContentType"] = content_type
 
         try:
+            presign_client = self._get_presign_client(public_endpoint_url)
             return str(
-                self._presign_client.generate_presigned_url(
+                presign_client.generate_presigned_url(
                     ClientMethod="put_object",
                     Params=params,
                     ExpiresIn=max(1, int(expires_in)),
@@ -275,13 +368,15 @@ class StorageService:
         *,
         expires_in: int = 900,
         bucket: str | None = None,
+        public_endpoint_url: str | None = None,
     ) -> str:
         """Generate a short-lived S3v4 presigned GET URL signed against the public endpoint."""
         target = self._target_bucket(bucket)
         cleaned_key = self._clean_key(key)
         try:
+            presign_client = self._get_presign_client(public_endpoint_url)
             return str(
-                self._presign_client.generate_presigned_url(
+                presign_client.generate_presigned_url(
                     ClientMethod="get_object",
                     Params={"Bucket": target, "Key": cleaned_key},
                     ExpiresIn=max(1, int(expires_in)),

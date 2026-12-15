@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+import json
+import socket
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
@@ -7,11 +10,14 @@ import httpx
 import pytest
 
 from app.core.config import Settings, get_settings
+from app.services.lan_discovery import start_lan_discovery
 from app.services.storage_service import (
     StorageService,
     StorageServiceError,
     compute_sha256,
     get_storage_service,
+    reset_request_s3_origin,
+    set_request_s3_origin,
 )
 
 
@@ -163,3 +169,57 @@ def test_public_s3_endpoint_falls_back_when_none_or_blank_and_cache_resets(
         monkeypatch.delenv("S3_ENDPOINT_URL", raising=False)
         get_settings.cache_clear()
         get_storage_service.cache_clear()
+
+
+def test_auto_s3_public_endpoint_derives_host_per_request() -> None:
+    cfg = Settings(
+        s3_endpoint_url="http://127.0.0.1:9000",
+        s3_public_endpoint_url="auto",
+    )
+    assert cfg.is_auto_s3_public_endpoint is True
+    assert cfg.effective_s3_public_endpoint_url == "http://127.0.0.1:9000"
+
+    storage = StorageService.from_settings(cfg)
+    assert storage.auto_public_endpoint is True
+    assert storage.resolve_public_endpoint_url("192.168.1.42:8000") == "http://192.168.1.42:9000"
+    assert storage.resolve_public_endpoint_url("100.64.0.10:8000") == "http://100.64.0.10:9000"
+    assert storage.resolve_public_endpoint_url("[::1]:8000") == "http://[::1]:9000"
+    assert storage.resolve_public_endpoint_url("testserver") == "http://127.0.0.1:9000"
+
+    tok_lan = set_request_s3_origin("http", "192.168.1.55:8000")
+    try:
+        put_lan = urlparse(storage.generate_presigned_put_url("auto/model.zip"))
+        assert put_lan.netloc == "192.168.1.55:9000"
+    finally:
+        reset_request_s3_origin(tok_lan)
+
+    tok_ts = set_request_s3_origin("http", "100.64.0.12:8000")
+    try:
+        get_ts = urlparse(storage.generate_presigned_get_url("auto/model.zip"))
+        assert get_ts.netloc == "100.64.0.12:9000"
+    finally:
+        reset_request_s3_origin(tok_ts)
+
+
+@pytest.mark.asyncio
+async def test_lan_discovery_udp_broadcast_responder() -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        probe_port = int(s.getsockname()[1])
+
+    stop = await start_lan_discovery(api_port=8123, discovery_port=probe_port)
+    try:
+        def _probe_roundtrip() -> bytes:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.settimeout(2.0)
+                probe.sendto(b"AETHER_DISCOVER", ("127.0.0.1", probe_port))
+                data, _addr = probe.recvfrom(2048)
+                return data
+
+        data = await asyncio.to_thread(_probe_roundtrip)
+        payload = json.loads(data.decode("utf-8"))
+        assert payload["service"] == "aether-control-plane"
+        assert payload["port"] == 8123
+        assert payload["hostname"]
+    finally:
+        await stop()

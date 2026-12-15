@@ -18,7 +18,13 @@ from app.routers.workers import gpus_router, workers_router
 from app.schemas.auth import HealthResponse
 from app.services.friend_service import expire_stale_friend_requests
 from app.services.job_lifecycle import sweep_stale_jobs_and_workers
-from app.services.storage_service import StorageServiceError, get_storage_service
+from app.services.lan_discovery import start_lan_discovery
+from app.services.storage_service import (
+    StorageServiceError,
+    get_storage_service,
+    reset_request_s3_origin,
+    set_request_s3_origin,
+)
 
 logger = logging.getLogger("aether.control_plane")
 
@@ -63,9 +69,17 @@ async def _app_lifespan(_app: FastAPI) -> AsyncIterator[None]:
                 continue
 
     sweeper_task = asyncio.create_task(_sweeper_loop(), name="aether-job-staleness-sweeper")
+    stop_discovery = None
+    if settings.lan_discovery_enabled:
+        stop_discovery = await start_lan_discovery(
+            api_port=settings.api_port,
+            discovery_port=settings.lan_discovery_port,
+        )
     try:
         yield
     finally:
+        if stop_discovery is not None:
+            await stop_discovery()
         stop_event.set()
         sweeper_task.cancel()
         with suppress(asyncio.CancelledError):
@@ -90,6 +104,15 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def bind_request_s3_origin(request: Request, call_next):
+        forwarded_host = request.headers.get("x-forwarded-host") or request.headers.get("host")
+        token = set_request_s3_origin(request.url.scheme, forwarded_host)
+        try:
+            return await call_next(request)
+        finally:
+            reset_request_s3_origin(token)
 
     @app.exception_handler(AppServiceError)
     async def handle_app_service_error(

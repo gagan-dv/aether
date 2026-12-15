@@ -1,25 +1,33 @@
 import { ServerOff } from 'lucide-react';
-import type { PeerAvailability, PeerGpu } from '../types/aether';
+import type { PeerGpu, TrustedFriend } from '../types/aether';
 import { formatVramMb } from '../utils/format';
-
+import {
+  indexFriendsByAetherId,
+  resolvePeerStatus,
+} from '../utils/peerStatus';
 import { trackCardSpotlight } from '../utils/spotlight';
+import { PeerStatusBadge } from './PeerStatusBadge';
 
 interface PeerGpusPanelProps {
   peers: PeerGpu[];
+  friends?: TrustedFriend[];
   onSubmitJobToWorker?: (workerId: string) => void;
 }
 
-const AVAILABILITY_BADGE: Record<
-  PeerAvailability,
-  { label: string; tone: 'is-sage' | 'is-amber' | 'is-neutral' }
-> = {
-  available: { label: 'Available', tone: 'is-sage' },
-  in_use: { label: 'In Use', tone: 'is-amber' },
-  offline: { label: 'Offline', tone: 'is-neutral' },
-};
-
-export function PeerGpusPanel({ peers, onSubmitJobToWorker }: PeerGpusPanelProps) {
-  const readyCount = peers.filter((p) => p.availability === 'available').length;
+export function PeerGpusPanel({
+  peers,
+  friends = [],
+  onSubmitJobToWorker,
+}: PeerGpusPanelProps) {
+  const friendByAetherId = indexFriendsByAetherId(friends);
+  const peersWithStatus = peers.map((peer) => {
+    const friend = friendByAetherId.get(peer.owner_aether_id);
+    const status = resolvePeerStatus({ gpu: peer, friend });
+    return { peer, friend, status };
+  });
+  const readyCount = peersWithStatus.filter(
+    (entry) => entry.status === 'ready',
+  ).length;
 
   return (
     <section
@@ -44,8 +52,7 @@ export function PeerGpusPanel({ peers, onSubmitJobToWorker }: PeerGpusPanelProps
           </div>
         ) : (
           <div className="peer-spotlight-list" role="list">
-            {peers.map((peer) => {
-              const badge = AVAILABILITY_BADGE[peer.availability];
+            {peersWithStatus.map(({ peer, friend, status }) => {
               const freePct =
                 peer.total_vram_mb > 0
                   ? Math.max(
@@ -56,6 +63,10 @@ export function PeerGpusPanel({ peers, onSubmitJobToWorker }: PeerGpusPanelProps
                       ),
                     )
                   : 0;
+              const statusTitle =
+                status === 'busy' && friend?.has_active_job
+                  ? `${friend.active_jobs_count} active job${friend.active_jobs_count === 1 ? '' : 's'}`
+                  : undefined;
 
               return (
                 <div
@@ -74,10 +85,8 @@ export function PeerGpusPanel({ peers, onSubmitJobToWorker }: PeerGpusPanelProps
                     </div>
 
                     <div className="peer-spotlight-controls">
-                      <span className={`status-badge ${badge.tone}`}>
-                        {badge.label}
-                      </span>
-                      {peer.availability === 'available' && onSubmitJobToWorker ? (
+                      <PeerStatusBadge status={status} title={statusTitle} />
+                      {status === 'ready' && onSubmitJobToWorker ? (
                         <button
                           type="button"
                           className="btn-indigo-sm panel-action-stub"
@@ -99,9 +108,7 @@ export function PeerGpusPanel({ peers, onSubmitJobToWorker }: PeerGpusPanelProps
                       <div className="peer-vram-bar-track" aria-hidden="true">
                         <div
                           className={`peer-vram-bar-fill ${
-                            peer.availability === 'available'
-                              ? 'is-sage'
-                              : 'is-amber'
+                            status === 'ready' ? 'is-sage' : 'is-amber'
                           }`}
                           style={{ width: `${freePct}%` }}
                         />

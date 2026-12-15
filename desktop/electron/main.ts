@@ -1,9 +1,22 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow } from 'electron';
+import { app, BrowserWindow, ipcMain } from 'electron';
+import { scanLanControlPlanes } from './lanDiscovery.js';
+import { ManagedWorkerController, type WorkerStartOptions } from './workerManager.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const workerController = new ManagedWorkerController();
+let isQuittingAfterCleanup = false;
+
+function registerIpcHandlers(): void {
+  ipcMain.handle('aether:worker:start', (_event, options: WorkerStartOptions) =>
+    workerController.start(options),
+  );
+  ipcMain.handle('aether:worker:stop', () => workerController.stop());
+  ipcMain.handle('aether:worker:status', () => workerController.getStatus());
+  ipcMain.handle('aether:discovery:scan', () => scanLanControlPlanes());
+}
 
 function createMainWindow(): void {
   const win = new BrowserWindow({
@@ -61,6 +74,7 @@ function createMainWindow(): void {
 }
 
 app.whenReady().then(() => {
+  registerIpcHandlers();
   createMainWindow();
 
   app.on('activate', () => {
@@ -68,6 +82,16 @@ app.whenReady().then(() => {
       createMainWindow();
     }
   });
+});
+
+app.on('before-quit', (event) => {
+  if (!isQuittingAfterCleanup && workerController.isRunning()) {
+    event.preventDefault();
+    isQuittingAfterCleanup = true;
+    void workerController.stop().finally(() => {
+      app.quit();
+    });
+  }
 });
 
 app.on('window-all-closed', () => {

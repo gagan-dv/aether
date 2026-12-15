@@ -6,6 +6,7 @@ import type {
   User,
 } from '../types/aether';
 import { formatCompactGpuName } from '../utils/format';
+import { resolvePeerStatus, selectFriendPeerGpu } from '../utils/peerStatus';
 import { trackCardSpotlight } from '../utils/spotlight';
 
 interface ClusterTopologyCardProps {
@@ -86,47 +87,43 @@ export function ClusterTopologyCard({
   peerGpus,
   onOpenPeers,
 }: ClusterTopologyCardProps) {
-  const peerGpuByAetherId = new Map<string, PeerGpu>();
-  for (const gpu of peerGpus) {
-    if (!peerGpuByAetherId.has(gpu.owner_aether_id)) {
-      peerGpuByAetherId.set(gpu.owner_aether_id, gpu);
-    }
-  }
-
   const combinedNodes: TopologyPeerNode[] = [];
   const coveredAetherIds = new Set<string>();
 
   for (const friend of friends) {
-    const liveGpu = peerGpuByAetherId.get(friend.aether_id);
+    const liveGpu = selectFriendPeerGpu(peerGpus, friend.aether_id);
     coveredAetherIds.add(friend.aether_id);
-    const statusTone: TopologyPeerNode['statusTone'] = liveGpu
-      ? liveGpu.availability === 'available'
+    const peerState = resolvePeerStatus({ gpu: liveGpu, friend });
+    const statusTone: TopologyPeerNode['statusTone'] =
+      peerState === 'ready'
         ? 'is-online'
-        : liveGpu.availability === 'in_use'
+        : peerState === 'busy'
           ? 'is-busy'
-          : 'is-offline'
-      : 'is-offline';
+          : 'is-offline';
 
     combinedNodes.push({
       key: friend.friendship_id,
       name: friend.name,
       gpuLabel: liveGpu
         ? formatCompactGpuName(liveGpu.gpu_name)
-        : 'Offline',
+        : peerState === 'busy'
+          ? 'Busy'
+          : 'Offline',
       statusTone,
     });
   }
 
   for (const gpu of peerGpus) {
     if (coveredAetherIds.has(gpu.owner_aether_id)) continue;
+    const peerState = resolvePeerStatus({ gpu });
     combinedNodes.push({
       key: gpu.id,
       name: gpu.worker_name,
       gpuLabel: formatCompactGpuName(gpu.gpu_name),
       statusTone:
-        gpu.availability === 'available'
+        peerState === 'ready'
           ? 'is-online'
-          : gpu.availability === 'in_use'
+          : peerState === 'busy'
             ? 'is-busy'
             : 'is-offline',
     });

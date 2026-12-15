@@ -1,0 +1,227 @@
+import { cleanup, render, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { PeerGpusPanel } from '../components/PeerGpusPanel';
+import { PeersView } from '../components/PeersView';
+import { RecentJobsPanel } from '../components/RecentJobsPanel';
+import { api } from '../services/api';
+import type {
+  JobSummary,
+  PeerGpu,
+  TrustedFriend,
+  User,
+} from '../types/aether';
+import { resolvePeerStatus } from '../utils/peerStatus';
+
+vi.mock('../services/api', () => ({
+  ApiError: class ApiError extends Error {},
+  api: {
+    getFriendsSnapshot: vi.fn(),
+    getAvailablePeerGpus: vi.fn(),
+    lookupPeerByAetherId: vi.fn(),
+    sendFriendRequest: vi.fn(),
+    acceptFriendRequest: vi.fn(),
+    rejectFriendRequest: vi.fn(),
+    cancelFriendRequest: vi.fn(),
+    unfriend: vi.fn(),
+  },
+}));
+
+afterEach(() => {
+  cleanup();
+  vi.clearAllMocks();
+});
+
+function makeUser(): User {
+  return {
+    id: 'user-self',
+    name: 'Aarav',
+    email: 'aarav@example.com',
+    aether_id: 'AETH-SELF-0001',
+    node_label: 'aarav-node',
+    created_at: '2026-12-16T00:00:00Z',
+  };
+}
+
+function makeFriend(overrides: Partial<TrustedFriend> = {}): TrustedFriend {
+  return {
+    friendship_id: 'fr-1',
+    peer_id: 'user-rohan',
+    name: 'Rohan',
+    aether_id: 'AETH-ROHN-1111',
+    node_label: 'rohan-node',
+    connected_at: '2026-12-16T00:00:00Z',
+    active_jobs_count: 0,
+    has_active_job: false,
+    ...overrides,
+  };
+}
+
+function makePeerGpu(overrides: Partial<PeerGpu> = {}): PeerGpu {
+  return {
+    id: 'gpu-1',
+    worker_id: 'worker-rohan',
+    worker_name: 'rohan-rtx',
+    owner_name: 'Rohan',
+    owner_aether_id: 'AETH-ROHN-1111',
+    gpu_name: 'NVIDIA GeForce RTX 4070',
+    free_vram_mb: 11200,
+    total_vram_mb: 12288,
+    utilization_percent: 5,
+    availability: 'available',
+    last_seen: '2026-12-16T05:00:00Z',
+    advertised_host: '100.64.0.12',
+    ...overrides,
+  };
+}
+
+describe('Unified peer status and Recent Jobs badge hierarchy', () => {
+  it('computes identical Busy / Ready / Offline status from has_active_job and gpu availability', () => {
+    const readyGpu = makePeerGpu({ availability: 'available' });
+    const inUseGpu = makePeerGpu({ availability: 'in_use' });
+    const offlineGpu = makePeerGpu({ availability: 'offline' });
+    const idleFriend = makeFriend({ has_active_job: false });
+    const activeFriend = makeFriend({
+      has_active_job: true,
+      active_jobs_count: 1,
+    });
+
+    expect(resolvePeerStatus({ gpu: readyGpu, friend: idleFriend })).toBe('ready');
+    expect(resolvePeerStatus({ gpu: readyGpu, friend: activeFriend })).toBe('busy');
+    expect(resolvePeerStatus({ gpu: inUseGpu, friend: idleFriend })).toBe('busy');
+    expect(resolvePeerStatus({ gpu: null, friend: activeFriend })).toBe('busy');
+    expect(resolvePeerStatus({ gpu: null, friend: idleFriend })).toBe('offline');
+    expect(resolvePeerStatus({ gpu: offlineGpu, friend: activeFriend })).toBe('offline');
+  });
+
+  it('shows Busy (never Ready/Available/Online · Shared) across Home PeerGpusPanel and PeersView when friend has a pending or active job', async () => {
+    const activeFriend = makeFriend({
+      has_active_job: true,
+      active_jobs_count: 1,
+    });
+    const offlineFriend = makeFriend({
+      friendship_id: 'fr-2',
+      peer_id: 'user-meera',
+      name: 'Meera',
+      aether_id: 'AETH-MERA-2222',
+      has_active_job: false,
+    });
+    const gpuAvailable = makePeerGpu({ availability: 'available' });
+
+    const { container: homePanelContainer, unmount: unmountHome } = render(
+      <PeerGpusPanel
+        peers={[gpuAvailable]}
+        friends={[activeFriend, offlineFriend]}
+        onSubmitJobToWorker={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('0 ready')).toBeTruthy();
+    expect(screen.getByText('Busy')).toBeTruthy();
+    expect(screen.queryByText('Available')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Submit Job' })).toBeNull();
+    expect(
+      homePanelContainer.querySelector('.peer-status-pill.is-busy'),
+    ).not.toBeNull();
+    unmountHome();
+
+    vi.mocked(api.getFriendsSnapshot).mockResolvedValue({
+      friends: [activeFriend, offlineFriend],
+      incoming_requests: [],
+      outgoing_requests: [],
+    });
+    vi.mocked(api.getAvailablePeerGpus).mockResolvedValue([gpuAvailable]);
+
+    const { container: peersContainer } = render(<PeersView user={makeUser()} />);
+
+    const busyBadges = await screen.findAllByText('Busy');
+    expect(busyBadges).toHaveLength(1);
+    expect(screen.getByText('Offline')).toBeTruthy();
+    expect(screen.queryByText('Online · Shared')).toBeNull();
+    expect(screen.queryByText('In Use')).toBeNull();
+    expect(
+      peersContainer.querySelector('.peer-status-pill.is-busy'),
+    ).not.toBeNull();
+  });
+
+  it('shows Ready in both Home PeerGpusPanel and PeersView when idle and shared', async () => {
+    const idleFriend = makeFriend({ has_active_job: false });
+    const gpuAvailable = makePeerGpu({ availability: 'available' });
+
+    const { container: homeContainer, unmount: unmountHome } = render(
+      <PeerGpusPanel
+        peers={[gpuAvailable]}
+        friends={[idleFriend]}
+        onSubmitJobToWorker={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('1 ready')).toBeTruthy();
+    expect(screen.getByText('Ready')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Submit Job' })).toBeTruthy();
+    expect(
+      homeContainer.querySelector('.peer-status-pill.is-ready'),
+    ).not.toBeNull();
+    unmountHome();
+
+    vi.mocked(api.getFriendsSnapshot).mockResolvedValue({
+      friends: [idleFriend],
+      incoming_requests: [],
+      outgoing_requests: [],
+    });
+    vi.mocked(api.getAvailablePeerGpus).mockResolvedValue([gpuAvailable]);
+
+    const { container: peersContainer } = render(<PeersView user={makeUser()} />);
+    const readyBadges = await screen.findAllByText('Ready');
+    expect(readyBadges).toHaveLength(1);
+    expect(
+      peersContainer.querySelector('.peer-status-pill.is-ready'),
+    ).not.toBeNull();
+  });
+
+  it('shows monochrome job summary counts and plain muted DDP metadata without rainbow or boxed mode pills', () => {
+    const nowIso = new Date().toISOString();
+    const jobs: JobSummary[] = [
+      {
+        job_id: 'job-1',
+        job_name: 'ddp-mlp-run-01',
+        entry_file: 'train.py',
+        training_mode: 'distributed',
+        world_size: 2,
+        ddp_backend: 'gloo',
+        master_addr: null,
+        master_port: null,
+        status: 'pending_approval',
+        sender_user_id: 'user-self',
+        sender_name: 'Aarav',
+        sender_aether_id: 'AETH-SELF-0001',
+        approver_user_id: 'user-rohan',
+        approver_name: 'Rohan',
+        approver_aether_id: 'AETH-ROHN-1111',
+        target_worker_id: 'worker-rohan',
+        target_worker_name: 'rohan-rtx',
+        target_gpu_name: 'NVIDIA GeForce RTX 4070',
+        approval_decision: 'pending',
+        upload_verified: true,
+        created_at: nowIso,
+        completed_at: null,
+      },
+    ];
+
+    const { container } = render(
+      <RecentJobsPanel
+        jobs={jobs}
+        currentUserId="user-self"
+        onSelectJob={vi.fn()}
+        onNewJob={vi.fn()}
+      />,
+    );
+
+    expect(
+      screen.getByText('1 pending · 0 running · 0 done'),
+    ).toBeTruthy();
+    expect(container.querySelector('.activity-stat-pill')).toBeNull();
+    expect(container.querySelector('.mode-tag')).toBeNull();
+    expect(screen.getByText('Pending Approval')).toBeTruthy();
+    expect(screen.getByText('DDP ×2 · Just now')).toBeTruthy();
+  });
+});

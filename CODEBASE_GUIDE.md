@@ -51,7 +51,7 @@ desktop/src/
 │   ├── LoginView.tsx                    # Email/password login form with collapsible Server URL configuration drawer (`Test`/`Save`/`Reset`).
 │   ├── RegisterView.tsx                 # Node registration form and post-signup "Aether ID Issued" confirmation card.
 │   ├── Sidebar.tsx                      # Persistent left navigation rail (`Home`, `Peers & GPUs`, `Jobs`, `Settings`), copyable user Aether ID pill, Jobs approval badge, and Logout button.
-│   ├── HomeView.tsx                     # Home workspace polling /workers/me, /gpus/available, /friends, and /jobs every 5s and coordinating sharing toggles.
+│   ├── HomeView.tsx                     # Home workspace polling /workers/me, /gpus/available, /friends, and /jobs every 5s, coordinating sharing toggles and one-click Start/Stop Worker controls.
 │   ├── ProviderInterlockCard.tsx        # Displays local NVIDIA GPU telemetry, 240° arc gauge, 24-segment Used/Free VRAM bar, sparkline, and GPU sharing kill-switch.
 │   ├── ClusterTopologyCard.tsx          # Orbital SVG topology diagram connecting local node hub with trusted friend GPUs.
 │   ├── PeerGpusPanel.tsx                # Panel showing accepted friends' online sharing-enabled GPUs with one-click Submit Job dispatch.
@@ -61,10 +61,11 @@ desktop/src/
 │   ├── JobCodePreviewPanel.tsx          # Pre-approval archive inspector displaying `AST Clean` / warning pills, file selector tabs, and static line-numbered monospace source viewer.
 │   ├── JobDetailPanel.tsx               # Right-hand inspector showing pre-approval Code & Files preview (right above Approve/Reject), DDP topology + `Ranks` strip, rank log filter pills, stale WS badge, phase timings, console, and artifacts.
 │   ├── SubmitJobModal.tsx               # Single GPU / Distributed (DDP) submission modal with peer checklist (`advertised_host`), optional `Dataset Reference`, backend selector, SHA-256 hashing, and RustFS upload.
-│   ├── ServerUrlControl.tsx             # Shared Server URL input + `Test` (latency ms pill) + `Save` + `Reset` control reused by `LoginView` and `SettingsView`.
-│   └── SettingsView.tsx                 # 3-card Settings bento view with `ServerUrlControl`, inline display-name editing (`PATCH /api/v1/auth/me`), Local Worker summary, and copyable Worker CLI command.
+│   ├── ServerUrlControl.tsx             # Shared Server URL input + LAN auto-discovery (`Found on LAN: <ip>:8000`) + `Test` (latency ms pill) + `Save` + `Reset` control reused by `LoginView` and `SettingsView`.
+│   └── SettingsView.tsx                 # 3-card Settings bento view with `ServerUrlControl`, inline display-name editing (`PATCH /api/v1/auth/me`), and interactive `Local Worker Node` start/stop + collapsible CLI drawer.
 ├── __tests__/
 │   ├── JobDetailPanel.test.tsx          # React Testing Library specs for pre-approval Code & Files preview rendering, AST pills, file switching, and Inspect Code toggle.
+│   ├── WorkerAndDiscovery.test.tsx      # React Testing Library specs for LAN discovery pills (`aetherDiscovery.scan`) and one-click Start/Stop Worker controls.
 │   ├── config.test.ts                   # Vitest unit specs for server URL normalization, localStorage persistence, and `/health` probing.
 │   ├── format.test.ts                   # Vitest unit specs for status pill formatting (`pending` / `pending_approval`) and byte/duration formatters.
 │   ├── JobDetailPanel.test.tsx          # React Testing Library specs for automatic pending-approval code preview, AST findings, and file switching.
@@ -112,7 +113,8 @@ backend/app/
     ├── job_preview.py                   # Fetches uploaded RustFS archives for `GET /api/v1/jobs/{id}/preview`, filters binary/oversized files, and runs static AST/requirements safety scans.
     ├── job_queries.py                   # Validates paths/hashes and serves participant job detail and cursor-paginated `worker_rank`-enriched event feeds.
     ├── job_service.py                   # Orchestrates single/DDP job submission, upload verification, all-peer quorum approval, and stop requests.
-    ├── storage_service.py               # Manages RustFS S3 buckets, path-style presigned PUT/GET URLs, object metadata/delete, and SHA-256 verification.
+    ├── lan_discovery.py                 # Lightweight UDP broadcast responder (`37020`) and optional `zeroconf` mDNS announcer for zero-config LAN control-plane discovery.
+    ├── storage_service.py               # Manages RustFS S3 buckets, path-style presigned PUT/GET URLs (with `S3_PUBLIC_ENDPOINT_URL=auto` per-request derivation), object metadata/delete, and SHA-256 verification.
     └── worker_service.py                # Upserts workers/GPUs with advertised_host/ddp_interface, tracks liveness, toggles sharing, and lists friend GPUs.
 
 worker/
@@ -120,7 +122,7 @@ worker/
 ├── gpu_probe.py                         # Uses nvidia-ml-py (pynvml) to read GPU name, total/free VRAM, utilization %, temperature, and CUDA version.
 ├── api_client.py                        # Typed httpx control-plane client for auth, worker register/heartbeat, claiming, batched events, and presigned S3 transfers.
 ├── job_executor.py                      # Per-job worker execution pipeline: archive download/verification, AST preflight, container run, and output uploads.
-├── agent.py                             # CLI daemon (`--api-url`, `--advertise-host`, `--ddp-interface`) managing heartbeats, polling, and kill-switch/sibling abort loops.
+├── agent.py                             # CLI/managed daemon (`--api-url`, auto-detecting outbound LAN IP when `--advertise-host` is omitted) managing heartbeats, polling, and kill-switch/sibling abort loops.
 ├── safety.py                            # Static AST and requirements.txt pre-flight UX filter flagging blocked imports, calls, and non-PyPI URLs.
 ├── archive_utils.py                     # Safe zip/tar.gz extraction (Zip/Tar Slip + symlink traversal guards), workspace cleanup, and SHA-256 hashing.
 ├── deps_staging.py                      # Strict PEP 508 requirements validation and Stage-1 CPU-only wheel staging lifecycle.
@@ -144,7 +146,7 @@ infra/
 └── ci.yml                               # GitHub Actions CI running backend Alembic+pytest (Postgres+RustFS), worker CPU/mocked tests, and desktop typecheck+vitest+build.
 ```
 
-*(Outside those source trees, `desktop/electron/main.ts` and `desktop/electron/preload.cts` create the sandboxed Chromium window.)*
+*(Outside those source trees, `desktop/electron/main.ts`, `desktop/electron/workerManager.ts`, `desktop/electron/lanDiscovery.ts`, and `desktop/electron/preload.cts` create the sandboxed Chromium window and expose the `aetherWorker` and `aetherDiscovery` IPC bridges.)*
 
 ---
 

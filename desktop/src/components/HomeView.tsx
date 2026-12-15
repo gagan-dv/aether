@@ -1,15 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
-import { AlertCircle } from 'lucide-react';
+import { AlertCircle, Loader2, Play, Square } from 'lucide-react';
 import { ApiError, api } from '../services/api';
 import type {
   HomeDashboardSnapshot,
   TrustedFriend,
   User,
 } from '../types/aether';
+import type { ManagedWorkerStatus } from '../vite-env';
 import { ClusterTopologyCard } from './ClusterTopologyCard';
 import { PeerGpusPanel } from './PeerGpusPanel';
 import { ProviderInterlockCard } from './ProviderInterlockCard';
 import { RecentJobsPanel } from './RecentJobsPanel';
+import {
+  indexFriendsByAetherId,
+  resolvePeerStatus,
+} from '../utils/peerStatus';
 import { trackCardSpotlight } from '../utils/spotlight';
 
 const HOME_POLL_INTERVAL_MS = 5000;
@@ -17,6 +22,10 @@ const MAX_UTILIZATION_SAMPLES = 24;
 
 interface HomeViewProps {
   user: User;
+  managedWorkerStatus?: ManagedWorkerStatus | null;
+  workerActionBusy?: boolean;
+  onStartManagedWorker?: () => Promise<void>;
+  onStopManagedWorker?: () => Promise<void>;
   onSelectJob: (jobId: string) => void;
   onNewJob: () => void;
   onSubmitJobToWorker: (workerId: string) => void;
@@ -26,6 +35,10 @@ interface HomeViewProps {
 
 export function HomeView({
   user,
+  managedWorkerStatus = null,
+  workerActionBusy = false,
+  onStartManagedWorker,
+  onStopManagedWorker,
   onSelectJob,
   onNewJob,
   onSubmitJobToWorker,
@@ -43,6 +56,7 @@ export function HomeView({
   const toggleEpochRef = useRef(0);
   const pollEpochRef = useRef(0);
   const lastWorkerIdRef = useRef<string | null>(null);
+  const refreshFnRef = useRef<((initial: boolean) => Promise<void>) | null>(null);
   const onPendingCountRef = useRef(onPendingApprovalCountChange);
   onPendingCountRef.current = onPendingApprovalCountChange;
 
@@ -99,6 +113,7 @@ export function HomeView({
       }
     }
 
+    refreshFnRef.current = refreshDashboard;
     void refreshDashboard(true);
     const intervalId = window.setInterval(() => {
       void refreshDashboard(false);
@@ -106,9 +121,20 @@ export function HomeView({
 
     return () => {
       active = false;
+      refreshFnRef.current = null;
       window.clearInterval(intervalId);
     };
   }, []);
+
+  useEffect(() => {
+    if (!managedWorkerStatus) return;
+    const t1 = window.setTimeout(() => void refreshFnRef.current?.(false), 600);
+    const t2 = window.setTimeout(() => void refreshFnRef.current?.(false), 1800);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, [managedWorkerStatus?.running]);
 
   async function handleToggleSharing() {
     if (!snapshot || isTogglingRef.current || !snapshot.local_gpu.worker_id) {
@@ -167,9 +193,15 @@ export function HomeView({
   const isLiveOnline = Boolean(
     snapshot && isSharing && workerStatus !== 'offline',
   );
+  const friendByAetherId = indexFriendsByAetherId(trustedFriends);
   const readyPeerCount =
-    snapshot?.peer_gpus.filter((p) => p.availability === 'available').length ??
-    0;
+    snapshot?.peer_gpus.filter(
+      (peer) =>
+        resolvePeerStatus({
+          gpu: peer,
+          friend: friendByAetherId.get(peer.owner_aether_id),
+        }) === 'ready',
+    ).length ?? 0;
   const readyPeerLabel = `${readyPeerCount} ${
     readyPeerCount === 1 ? 'peer' : 'peers'
   } ready`;
@@ -182,20 +214,70 @@ export function HomeView({
         ? `Offline · ${readyPeerLabel}`
         : readyPeerLabel;
 
+  const canControlManagedWorker = Boolean(
+    (typeof window !== 'undefined' && window.aetherWorker) ||
+      onStartManagedWorker ||
+      onStopManagedWorker,
+  ) && managedWorkerStatus?.supported !== false;
+  const isManagedRunning = Boolean(
+    managedWorkerStatus?.running || managedWorkerStatus?.state === 'starting',
+  );
+
   return (
     <main className="main-workspace view-enter">
       <header className="workspace-header">
         <h1 className="workspace-title">Home</h1>
-        <div className="workspace-meta">
-          <span
-            className={`meta-dot${
-              isLiveOnline ? ' is-pulsing' : ' is-paused'
-            }`}
-            aria-hidden="true"
-          />
-          <span>{headerStatusText}</span>
+        <div className="home-header-actions">
+          {canControlManagedWorker ? (
+            isManagedRunning ? (
+              <button
+                type="button"
+                className="btn-danger-ghost home-worker-btn"
+                disabled={workerActionBusy}
+                onClick={() => void onStopManagedWorker?.()}
+              >
+                {workerActionBusy ? (
+                  <Loader2 size={13} className="spin" aria-hidden="true" />
+                ) : (
+                  <Square size={12} strokeWidth={2.2} aria-hidden="true" />
+                )}
+                <span>Stop Worker</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn-indigo-sm home-worker-btn"
+                disabled={workerActionBusy}
+                onClick={() => void onStartManagedWorker?.()}
+              >
+                {workerActionBusy ? (
+                  <Loader2 size={13} className="spin" aria-hidden="true" />
+                ) : (
+                  <Play size={12} strokeWidth={2.1} aria-hidden="true" />
+                )}
+                <span>Start Worker</span>
+              </button>
+            )
+          ) : null}
+
+          <div className="workspace-meta">
+            <span
+              className={`meta-dot${
+                isLiveOnline ? ' is-pulsing' : ' is-paused'
+              }`}
+              aria-hidden="true"
+            />
+            <span>{headerStatusText}</span>
+          </div>
         </div>
       </header>
+
+      {managedWorkerStatus?.error ? (
+        <div className="form-alert" role="alert">
+          <AlertCircle size={15} strokeWidth={1.75} aria-hidden="true" />
+          <span>{managedWorkerStatus.error}</span>
+        </div>
+      ) : null}
 
       {loadError ? (
         <div className="form-alert" role="alert">
@@ -275,6 +357,7 @@ export function HomeView({
           <div className="home-bento-bottom">
             <PeerGpusPanel
               peers={snapshot.peer_gpus}
+              friends={trustedFriends}
               onSubmitJobToWorker={onSubmitJobToWorker}
             />
 

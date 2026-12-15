@@ -1,9 +1,15 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import {
+  AlertCircle,
   Check,
+  ChevronDown,
+  ChevronUp,
+  Cpu,
   Loader2,
   Pencil,
+  Play,
   ShieldCheck,
+  Square,
   Terminal,
   X,
 } from 'lucide-react';
@@ -14,6 +20,7 @@ import {
   type ServerHealthResult,
 } from '../services/api';
 import type { LocalWorkerSummary, User } from '../types/aether';
+import type { ManagedWorkerStatus } from '../vite-env';
 import { trackCardSpotlight } from '../utils/spotlight';
 import { CopyIdControl } from './CopyIdControl';
 import { ServerUrlControl } from './ServerUrlControl';
@@ -21,6 +28,10 @@ import { ServerUrlControl } from './ServerUrlControl';
 interface SettingsViewProps {
   user: User;
   localWorker: LocalWorkerSummary | null;
+  managedWorkerStatus?: ManagedWorkerStatus | null;
+  workerActionBusy?: boolean;
+  onStartManagedWorker?: () => Promise<void>;
+  onStopManagedWorker?: () => Promise<void>;
   onRefreshLocalWorker?: () => Promise<void>;
   onSwitchServerUrl: (nextUrl: string | null) => Promise<void>;
   onUserUpdated?: (user: User) => void;
@@ -37,6 +48,10 @@ function formatHostDisplay(url: string): string {
 export function SettingsView({
   user,
   localWorker,
+  managedWorkerStatus = null,
+  workerActionBusy = false,
+  onStartManagedWorker,
+  onStopManagedWorker,
   onRefreshLocalWorker,
   onSwitchServerUrl,
   onUserUpdated,
@@ -51,6 +66,7 @@ export function SettingsView({
   const [nameError, setNameError] = useState<string | null>(null);
   const [nameSavedBadge, setNameSavedBadge] = useState(false);
   const [isSavingName, setIsSavingName] = useState(false);
+  const [showCliCommand, setShowCliCommand] = useState(false);
 
   useEffect(() => {
     if (!isEditingName) {
@@ -104,8 +120,34 @@ export function SettingsView({
     }
   }
 
-  const launchCommand = `python agent.py --api-url ${savedUrl} --email ${user.email} --advertise-host <your_lan_or_tailscale_ip>`;
+  const launchCommand = `python agent.py --api-url ${savedUrl} --email ${user.email}`;
   const workerOnline = localWorker?.status === 'online';
+  const hasDesktopWorkerBridge =
+    typeof window !== 'undefined' &&
+    Boolean(window.aetherWorker || onStartManagedWorker || onStopManagedWorker);
+  const canLaunchLocally =
+    hasDesktopWorkerBridge && managedWorkerStatus?.supported !== false;
+  const isManagedRunning = Boolean(
+    managedWorkerStatus?.running || managedWorkerStatus?.state === 'starting',
+  );
+
+  let managedBadgeLabel = 'Stopped';
+  let managedBadgeTone: 'is-sage' | 'is-amber' | 'is-crimson' | 'is-neutral' =
+    'is-neutral';
+  if (!canLaunchLocally) {
+    managedBadgeLabel = 'Headless CLI';
+  } else if (managedWorkerStatus?.state === 'starting') {
+    managedBadgeLabel = 'Starting...';
+    managedBadgeTone = 'is-amber';
+  } else if (managedWorkerStatus?.running) {
+    managedBadgeLabel = managedWorkerStatus.pid
+      ? `Running · PID ${managedWorkerStatus.pid}`
+      : 'Running';
+    managedBadgeTone = 'is-sage';
+  } else if (managedWorkerStatus?.state === 'error') {
+    managedBadgeLabel = 'Error';
+    managedBadgeTone = 'is-crimson';
+  }
 
   const headerDotClass = healthResult
     ? healthResult.ok
@@ -297,18 +339,91 @@ export function SettingsView({
         <section
           className="panel-card bento-card settings-launch-card"
           onMouseMove={trackCardSpotlight}
-          aria-label="Worker launch command"
+          aria-label="Local Worker Node"
         >
           <div className="panel-header">
             <div className="panel-title-group">
-              <Terminal size={15} strokeWidth={1.75} aria-hidden="true" />
-              <h2 className="panel-title">Worker Launch</h2>
+              <Cpu size={15} strokeWidth={1.75} aria-hidden="true" />
+              <h2 className="panel-title">Local Worker Node</h2>
+              <span className={`status-badge mono-data ${managedBadgeTone}`}>
+                {managedBadgeLabel}
+              </span>
             </div>
 
             <div className="panel-actions">
-              <span className="panel-count mono-data">
-                Linux · NVIDIA CUDA · Docker
-              </span>
+              {canLaunchLocally ? (
+                isManagedRunning ? (
+                  <button
+                    type="button"
+                    className="btn-danger-ghost settings-worker-action-btn"
+                    disabled={workerActionBusy}
+                    onClick={() => void onStopManagedWorker?.()}
+                  >
+                    {workerActionBusy ? (
+                      <Loader2 size={13} className="spin" aria-hidden="true" />
+                    ) : (
+                      <Square size={12} strokeWidth={2.2} aria-hidden="true" />
+                    )}
+                    <span>Stop Worker</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn-primary settings-worker-action-btn"
+                    disabled={workerActionBusy}
+                    onClick={() => void onStartManagedWorker?.()}
+                  >
+                    {workerActionBusy ? (
+                      <Loader2 size={13} className="spin" aria-hidden="true" />
+                    ) : (
+                      <Play size={13} strokeWidth={2.1} aria-hidden="true" />
+                    )}
+                    <span>Start Worker</span>
+                  </button>
+                )
+              ) : null}
+
+              <button
+                type="button"
+                className="btn-ghost-sm settings-cli-toggle"
+                aria-expanded={showCliCommand}
+                onClick={() => setShowCliCommand((prev) => !prev)}
+              >
+                <Terminal size={12} strokeWidth={1.75} aria-hidden="true" />
+                <span>Headless CLI</span>
+                {showCliCommand ? (
+                  <ChevronUp size={12} strokeWidth={1.75} aria-hidden="true" />
+                ) : (
+                  <ChevronDown size={12} strokeWidth={1.75} aria-hidden="true" />
+                )}
+              </button>
+            </div>
+          </div>
+
+          <div className="settings-worker-meta mono-data">
+            <span>
+              {localWorker
+                ? `Registered as ${localWorker.worker_name} · DDP IP ${
+                    localWorker.advertised_host ?? 'auto'
+                  }`
+                : canLaunchLocally
+                  ? 'Start the background GPU daemon using your signed-in session.'
+                  : 'Run worker/agent.py manually on headless Linux GPU hosts.'}
+            </span>
+          </div>
+
+          {managedWorkerStatus?.error ? (
+            <div className="form-alert" role="alert">
+              <AlertCircle size={14} strokeWidth={1.75} aria-hidden="true" />
+              <span>{managedWorkerStatus.error}</span>
+            </div>
+          ) : null}
+
+          {showCliCommand ? (
+            <div className="settings-cli-drawer">
+              <pre className="settings-command-well mono-data">
+                <code>{launchCommand}</code>
+              </pre>
               <CopyIdControl
                 value={launchCommand}
                 variant="pill"
@@ -316,11 +431,7 @@ export function SettingsView({
                 labelPrefix="Copy worker launch command"
               />
             </div>
-          </div>
-
-          <pre className="settings-command-well mono-data">
-            <code>{launchCommand}</code>
-          </pre>
+          ) : null}
         </section>
       </div>
     </main>
