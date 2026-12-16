@@ -3,14 +3,26 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from importlib.util import find_spec
 import logging
 import os
 from pathlib import Path, PurePosixPath
-import re
 import shutil
 import stat
 import subprocess
+import sys
 from typing import Any
+
+if find_spec("shared") is None:
+    _repo_root = Path(__file__).resolve().parents[1]
+    if (_repo_root / "shared" / "aether_policy.py").is_file() and str(_repo_root) not in sys.path:
+        sys.path.insert(0, str(_repo_root))
+
+from shared.aether_policy import (  # noqa: E402
+    MAX_REQUIREMENTS_FILE_BYTES,
+    validate_relative_posix_path,
+    validate_requirements_text,
+)
 
 from deps_prep import has_wheel_error_marker
 from docker_launcher import (
@@ -24,31 +36,6 @@ logger = logging.getLogger("aether.deps_staging")
 DEFAULT_PIP_WHEEL_CACHE_DIR = Path.home() / ".cache" / "aether" / "pip-wheels"
 DEPS_PREP_SCRIPT_PATH = Path(__file__).resolve().with_name("deps_prep.py")
 DEPS_PREP_CONTAINER_PATH = "/opt/aether/deps_prep.py"
-
-_MAX_REQUIREMENT_ENTRIES = 50
-_MAX_REQUIREMENT_LINE_LEN = 200
-_MAX_REQUIREMENTS_FILE_BYTES = 64 * 1024
-_FORBIDDEN_REQ_SUBSTRINGS = (
-    "http://",
-    "https://",
-    "git+",
-    "hg+",
-    "svn+",
-    "bzr+",
-    "file:",
-    "://",
-    "@",
-    "/",
-    "./",
-    "../",
-    "~",
-    "\\",
-)
-_PEP508_NAME_RE = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
-_PEP508_EXTRAS_RE = rf"(?:\[\s*{_PEP508_NAME_RE}(?:\s*,\s*{_PEP508_NAME_RE})*\s*\])?"
-_PEP508_VER_RE = r"[A-Za-z0-9.*+_!-]+"
-_PEP508_SPEC_RE = rf"(?:\s*(?:===|==|~=|!=|<=|>=|<|>)\s*{_PEP508_VER_RE}(?:\s*,\s*(?:===|==|~=|!=|<=|>=|<|>)\s*{_PEP508_VER_RE})*)?"
-_VALID_REQUIREMENT_RE = re.compile(rf"^{_PEP508_NAME_RE}{_PEP508_EXTRAS_RE}{_PEP508_SPEC_RE}$")
 
 
 def _parse_uid_gid(user: str) -> tuple[int, int] | None:
@@ -170,29 +157,6 @@ class RequirementsValidationError(RunnerError, ValueError):
     """Raised when requirements_file violates path containment or static PEP 508 rules."""
 
 
-def validate_relative_posix_path(
-    raw_name: str,
-    *,
-    error_factory: Callable[[str], Exception] = ValueError,
-) -> PurePosixPath:
-    """Validate a workspace-relative POSIX path without drive prefixes or traversal segments."""
-    if not raw_name or "\x00" in raw_name or "\\" in raw_name:
-        raise error_factory(f"Invalid relative path: {raw_name!r}")
-    if raw_name.startswith("/") or re.match(r"^[A-Za-z]:", raw_name):
-        raise error_factory(f"Absolute path is forbidden: {raw_name!r}")
-
-    normalized = raw_name.rstrip("/")
-    if not normalized:
-        return PurePosixPath(".")
-
-    posix = PurePosixPath(normalized)
-    if posix.is_absolute() or any(part in {"..", ""} for part in posix.parts):
-        raise error_factory(f"Path traversal segment is forbidden: {raw_name!r}")
-    if posix.parts == (".",):
-        return posix
-    return PurePosixPath(*[part for part in posix.parts if part != "."])
-
-
 def resolve_safe_project_file(
     project_root: Path,
     relative_path: str,
@@ -253,50 +217,15 @@ def validate_requirements_file(
 
     if not path.is_file():
         raise RequirementsValidationError(f"Requirements file not found: {path}")
-    if path.stat().st_size > _MAX_REQUIREMENTS_FILE_BYTES:
+    if path.stat().st_size > MAX_REQUIREMENTS_FILE_BYTES:
         raise RequirementsValidationError(
-            f"Requirements file exceeds maximum size ({_MAX_REQUIREMENTS_FILE_BYTES} bytes)."
+            f"Requirements file exceeds maximum size ({MAX_REQUIREMENTS_FILE_BYTES} bytes)."
         )
 
     text = path.read_text(encoding="utf-8")
-    entries: list[str] = []
-
-    for line_no, raw_line in enumerate(text.splitlines(), start=1):
-        if not raw_line.strip() or raw_line.lstrip().startswith("#"):
-            continue
-        if len(raw_line) > _MAX_REQUIREMENT_LINE_LEN:
-            raise RequirementsValidationError(
-                f"{path.name}:{line_no}: requirement line exceeds {_MAX_REQUIREMENT_LINE_LEN} characters."
-            )
-
-        entry = raw_line.split("#", 1)[0].strip()
-        if not entry:
-            continue
-
-        tokens = entry.split()
-        if any(token.startswith("-") for token in tokens):
-            raise RequirementsValidationError(
-                f"{path.name}:{line_no}: pip option/flag is forbidden: '{entry}'."
-            )
-
-        lowered = entry.lower()
-        for forbidden in _FORBIDDEN_REQ_SUBSTRINGS:
-            if forbidden in lowered:
-                raise RequirementsValidationError(
-                    f"{path.name}:{line_no}: URL, VCS, or local path reference '{forbidden}' is forbidden: '{entry}'."
-                )
-
-        if not _VALID_REQUIREMENT_RE.fullmatch(entry):
-            raise RequirementsValidationError(
-                f"{path.name}:{line_no}: only standard PEP 508 package names, extras, and version specifiers are allowed: '{entry}'."
-            )
-
-        entries.append(entry)
-        if len(entries) > _MAX_REQUIREMENT_ENTRIES:
-            raise RequirementsValidationError(
-                f"{path.name}: exceeds maximum of {_MAX_REQUIREMENT_ENTRIES} package entries."
-            )
-
+    entries, violations = validate_requirements_text(text, path.name)
+    if violations:
+        raise RequirementsValidationError(violations[0].format_line())
     return entries
 
 

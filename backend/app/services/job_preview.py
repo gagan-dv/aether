@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
 from dataclasses import dataclass
 import io
 from pathlib import PurePosixPath
-import re
 import tarfile
 from uuid import UUID
 import zipfile
+
+from shared.aether_policy import (
+    is_python_source_path,
+    is_requirements_path,
+    scan_python_source,
+    scan_requirements_text,
+    validate_relative_posix_path,
+    validate_tar_member,
+    validate_zip_entry_mode,
+)
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -36,211 +44,21 @@ TEXT_EXTENSIONS: frozenset[str] = frozenset(
     {".py", ".txt", ".md", ".json", ".yaml", ".yml", ".toml", ".cfg", ".ini", ".sh"}
 )
 
-# Mirrored from worker/safety.py so providers see static findings without importing Docker.
-_BLOCKED_MODULES: frozenset[str] = frozenset(
-    {
-        "subprocess",
-        "socket",
-        "ctypes",
-        "http",
-        "urllib",
-        "requests",
-        "httpx",
-        "aiohttp",
-        "urllib3",
-        "ftplib",
-        "telnetlib",
-        "smtplib",
-        "poplib",
-        "imaplib",
-        "webbrowser",
-        "pty",
-        "fcntl",
-    }
-)
-_BLOCKED_BUILTINS: frozenset[str] = frozenset({"eval", "exec", "__import__"})
-_BLOCKED_OS_ATTRS: frozenset[str] = frozenset(
-    {
-        "system",
-        "popen",
-        "fork",
-        "forkpty",
-        "execl",
-        "execle",
-        "execlp",
-        "execlpe",
-        "execv",
-        "execve",
-        "execvp",
-        "execvpe",
-        "spawnl",
-        "spawnle",
-        "spawnlp",
-        "spawnlpe",
-        "spawnv",
-        "spawnve",
-        "spawnvp",
-        "spawnvpe",
-    }
-)
-_URL_SCHEME_RE = re.compile(
-    r"(?:^|[\s@])(?:git\+|hg\+|svn\+|bzr\+|https?://|ftp://|file://)",
-    re.IGNORECASE,
-)
-_PIP_OPTION_RE = re.compile(
-    r"^(?:-e|--editable|-f|--find-links|-i|--index-url|--extra-index-url|-c|--constraint)\b",
-    re.IGNORECASE,
-)
-_LOCAL_PATH_RE = re.compile(r"^(?:\./|\.\./|/|~/)")
-_ARCHIVE_REF_RE = re.compile(r"(?:\.whl|\.tar\.gz|\.zip)(?:$|[#?\s])", re.IGNORECASE)
-
-
-class _PythonSafetyVisitor(ast.NodeVisitor):
-    def __init__(self, file_path: str) -> None:
-        self.file_path = file_path
-        self.warnings: list[tuple[str, int, str]] = []
-        self._os_aliases: set[str] = set()
-        self._blocked_call_aliases: dict[str, str] = {}
-
-    def _add(self, line: int, message: str) -> None:
-        lineno = max(1, line)
-        self.warnings.append((self.file_path, lineno, f"{self.file_path}:{lineno}: {message}"))
-
-    def visit_Import(self, node: ast.Import) -> None:
-        for alias in node.names:
-            root = alias.name.split(".")[0]
-            bound_name = alias.asname or root
-            if root in _BLOCKED_MODULES:
-                self._add(node.lineno, f"Import of '{alias.name}' is blocked by pre-flight policy.")
-            elif (root == "os" and alias.name == "os") or root == "posix":
-                self._os_aliases.add(bound_name)
-        self.generic_visit(node)
-
-    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-        module_name = node.module or ""
-        root = module_name.split(".")[0]
-        if root in _BLOCKED_MODULES:
-            self._add(node.lineno, f"Import from '{module_name}' is blocked by pre-flight policy.")
-        elif root in {"os", "posix"}:
-            for alias in node.names:
-                if alias.name in _BLOCKED_OS_ATTRS:
-                    bound = alias.asname or alias.name
-                    self._blocked_call_aliases[bound] = f"{root}.{alias.name}"
-                    self._add(
-                        node.lineno,
-                        f"Import of '{root}.{alias.name}' is blocked by pre-flight policy.",
-                    )
-        self.generic_visit(node)
-
-    def visit_Call(self, node: ast.Call) -> None:
-        func = node.func
-        if isinstance(func, ast.Name):
-            if func.id in _BLOCKED_BUILTINS:
-                self._add(
-                    node.lineno,
-                    f"Dynamic execution builtin '{func.id}()' is blocked by pre-flight policy.",
-                )
-            elif func.id in self._blocked_call_aliases:
-                target = self._blocked_call_aliases[func.id]
-                self._add(node.lineno, f"Call to '{target}()' is blocked by pre-flight policy.")
-        elif isinstance(func, ast.Attribute):
-            if (
-                isinstance(func.value, ast.Name)
-                and func.value.id in (self._os_aliases | {"os", "posix"})
-                and func.attr in _BLOCKED_OS_ATTRS
-            ):
-                self._add(
-                    node.lineno,
-                    f"Call to 'os.{func.attr}()' is blocked by pre-flight policy.",
-                )
-            elif (
-                isinstance(func.value, ast.Name)
-                and func.value.id == "importlib"
-                and func.attr == "import_module"
-            ):
-                self._add(
-                    node.lineno,
-                    "Dynamic import via 'importlib.import_module()' is blocked by pre-flight policy.",
-                )
-        self.generic_visit(node)
-
-
-def _scan_python_text(source: str, file_path: str) -> list[tuple[str, int, str]]:
-    try:
-        tree = ast.parse(source, filename=file_path)
-    except SyntaxError as exc:
-        lineno = exc.lineno or 1
-        return [(file_path, lineno, f"{file_path}:{lineno}: Python syntax error: {exc.msg}")]
-    visitor = _PythonSafetyVisitor(file_path=file_path)
-    visitor.visit(tree)
-    return visitor.warnings
-
-
-def _scan_requirements_text(content: str, file_path: str) -> list[tuple[str, int, str]]:
-    warnings: list[tuple[str, int, str]] = []
-    for lineno, raw_line in enumerate(content.splitlines(), start=1):
-        stripped = raw_line.split("#", 1)[0].strip()
-        if not stripped:
-            continue
-        if _PIP_OPTION_RE.match(stripped):
-            warnings.append(
-                (
-                    file_path,
-                    lineno,
-                    f"{file_path}:{lineno}: Unsupported pip option or index override '{stripped}'.",
-                )
-            )
-        elif _URL_SCHEME_RE.search(stripped):
-            warnings.append(
-                (
-                    file_path,
-                    lineno,
-                    f"{file_path}:{lineno}: Non-PyPI URL or VCS reference '{stripped}'.",
-                )
-            )
-        elif _LOCAL_PATH_RE.match(stripped) or _ARCHIVE_REF_RE.search(stripped):
-            warnings.append(
-                (
-                    file_path,
-                    lineno,
-                    f"{file_path}:{lineno}: Local path or direct archive requirement '{stripped}'.",
-                )
-            )
-    return warnings
+def _invalid_archive_path(message: str) -> JobServiceError:
+    return JobServiceError(
+        status_code=422,
+        message=message,
+        code="INVALID_ARCHIVE_PATH",
+    )
 
 
 def _normalize_member_path(raw_name: str) -> str:
-    if "\x00" in raw_name or "\\" in raw_name:
-        raise JobServiceError(
-            status_code=422,
-            message=f"Unsafe archive entry path '{raw_name}'.",
-            code="INVALID_ARCHIVE_PATH",
-        )
-    clean_input = raw_name.strip()
-    if clean_input.startswith("/") or re.match(r"^[A-Za-z]:", clean_input):
-        raise JobServiceError(
-            status_code=422,
-            message=f"Unsafe archive entry path '{raw_name}'.",
-            code="INVALID_ARCHIVE_PATH",
-        )
-    while clean_input.startswith("./"):
-        clean_input = clean_input[2:]
-    if clean_input.startswith("/"):
-        raise JobServiceError(
-            status_code=422,
-            message=f"Unsafe archive entry path '{raw_name}'.",
-            code="INVALID_ARCHIVE_PATH",
-        )
-    if not clean_input or clean_input == ".":
-        return ""
-    posix = PurePosixPath(clean_input)
-    if posix.is_absolute() or any(part in {"..", ""} for part in posix.parts):
-        raise JobServiceError(
-            status_code=422,
-            message=f"Archive entry '{raw_name}' contains forbidden traversal segments.",
-            code="INVALID_ARCHIVE_PATH",
-        )
-    return posix.as_posix()
+    rel = validate_relative_posix_path(
+        raw_name.strip(),
+        error_factory=_invalid_archive_path,
+        allow_root=True,
+    )
+    return "" if rel == PurePosixPath(".") else rel.as_posix()
 
 
 def _has_text_extension(path: str) -> bool:
@@ -300,15 +118,8 @@ def _inspect_member_content(
     requirements_file: str | None,
 ) -> _ParsedArchiveEntry:
     ext_is_text = _has_text_extension(rel_path)
-    is_python = PurePosixPath(rel_path).suffix.lower() == ".py" and "__pycache__" not in PurePosixPath(rel_path).parts
-    is_req = (
-        rel_path == requirements_file
-        or PurePosixPath(rel_path).name == "requirements.txt"
-        or (
-            PurePosixPath(rel_path).name.startswith("requirements")
-            and PurePosixPath(rel_path).suffix.lower() == ".txt"
-        )
-    )
+    is_python = is_python_source_path(rel_path)
+    is_req = is_requirements_path(rel_path, requirements_file=requirements_file)
 
     if not ext_is_text:
         return _ParsedArchiveEntry(
@@ -333,9 +144,15 @@ def _inspect_member_content(
 
     warnings: list[tuple[str, int, str]] = []
     if is_python:
-        warnings.extend(_scan_python_text(full_for_scan, rel_path))
+        warnings.extend(
+            (v.file_path, v.line, v.format_line())
+            for v in scan_python_source(full_for_scan, rel_path)
+        )
     elif is_req:
-        warnings.extend(_scan_requirements_text(full_for_scan, rel_path))
+        warnings.extend(
+            (v.file_path, v.line, v.format_line())
+            for v in scan_requirements_text(full_for_scan, rel_path)
+        )
 
     preview_truncated = actual_size > MAX_PREVIEW_BYTES or len(raw) > MAX_PREVIEW_BYTES
     if preview_truncated:
@@ -369,6 +186,11 @@ def _inspect_archive_bytes(
         try:
             with zipfile.ZipFile(buf, "r") as zf:
                 for info in zf.infolist():
+                    validate_zip_entry_mode(
+                        info.filename,
+                        info.external_attr,
+                        error_factory=_invalid_archive_path,
+                    )
                     if info.is_dir():
                         continue
                     rel_path = _normalize_member_path(info.filename)
@@ -393,14 +215,16 @@ def _inspect_archive_bytes(
         try:
             with tarfile.open(fileobj=buf, mode="r:*") as tf:
                 for member in tf.getmembers():
+                    validate_tar_member(
+                        member.name,
+                        is_symlink=member.issym(),
+                        is_hardlink=member.islnk(),
+                        is_regular=member.isreg(),
+                        is_dir=member.isdir(),
+                        error_factory=_invalid_archive_path,
+                    )
                     if member.isdir():
                         continue
-                    if member.issym() or member.islnk() or not member.isfile():
-                        raise JobServiceError(
-                            status_code=422,
-                            message=f"Unsupported or unsafe tar link entry '{member.name}'.",
-                            code="INVALID_ARCHIVE_PATH",
-                        )
                     rel_path = _normalize_member_path(member.name)
                     if not rel_path:
                         continue

@@ -6,6 +6,7 @@ import importlib.util
 import io
 from pathlib import Path
 import sys
+import tarfile
 import zipfile
 from uuid import UUID, uuid4
 
@@ -18,9 +19,11 @@ from app.core.database import get_db
 from app.main import create_app
 from app.models.job import Job
 from app.models.worker import Worker
-from app.services import job_preview
+from app.services import job_preview, job_validation
 from app.services.job_sweeper import sweep_stale_jobs_and_workers
+from app.services.job_validation import JobServiceError
 from app.services.storage_service import StorageService, StorageServiceError
+from shared import aether_policy
 from tests.conftest import TEST_DATABASE_URL, auth_headers, register_user
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
@@ -1763,6 +1766,89 @@ def test_job_preview_ast_policy_matches_worker_safety() -> None:
     finally:
         sys.modules.pop(spec.name, None)
 
-    assert job_preview._BLOCKED_MODULES == worker_safety.BLOCKED_MODULES
-    assert job_preview._BLOCKED_BUILTINS == worker_safety.BLOCKED_BUILTINS
-    assert job_preview._BLOCKED_OS_ATTRS == worker_safety.BLOCKED_OS_ATTRS
+    assert worker_safety.BLOCKED_MODULES is aether_policy.BLOCKED_MODULES
+    assert worker_safety.BLOCKED_BUILTINS is aether_policy.BLOCKED_BUILTINS
+    assert worker_safety.BLOCKED_OS_ATTRS is aether_policy.BLOCKED_OS_ATTRS
+    assert worker_safety.SafetyViolation is aether_policy.PolicyViolation
+    assert worker_safety.scan_python_source is aether_policy.scan_python_source
+    assert worker_safety.scan_requirements_text is aether_policy.scan_requirements_text
+    assert job_preview.scan_python_source is aether_policy.scan_python_source
+    assert job_preview.scan_requirements_text is aether_policy.scan_requirements_text
+
+    # AST scanning parity across safe and dangerous snippets
+    py_samples = [
+        "import torch\nprint('ok')\n",
+        "import subprocess\nimport os as operating_sys\noperating_sys.system('id')\n",
+        "from posix import fork as f\nf()\n",
+        "import importlib\nimportlib.import_module('socket')\neval('1+1')\nexec('x=1')\n__import__('ctypes')\n",
+        "def broken(:\n    pass\n",
+    ]
+    for sample in py_samples:
+        preview_hits = [v.format_line() for v in job_preview.scan_python_source(sample, "train.py")]
+        worker_hits = [v.format_line() for v in worker_safety.scan_python_source(sample, "train.py")]
+        assert preview_hits == worker_hits
+
+    # Requirements PEP 508 parity across accepted and rejected lines
+    req_text = "\n".join(
+        [
+            "torch==2.6.0+cu124 # cuda wheel",
+            "einops[extra]>=0.8.0,<1.0",
+            "--trusted-host evil.example",
+            "--no-binary :all:",
+            "-r other.txt",
+            "git+https://github.com/evil/repo.git",
+            "https://evil.example/pkg.whl",
+            "file:///etc/passwd",
+            "evil @ https://evil.example/pkg.whl",
+            "../local_pkg",
+            "./local_pkg",
+            "~/home_pkg",
+            "invalid package spec !!!",
+            "a" * 201,
+        ]
+    )
+    preview_req_hits = job_preview.scan_requirements_text(req_text, "requirements.txt")
+    worker_req_hits = worker_safety.scan_requirements_text(req_text, "requirements.txt")
+    assert preview_req_hits == worker_req_hits
+    assert {v.line for v in preview_req_hits} == set(range(3, 15))
+
+    # Archive path validation parity on job_validation + job_preview (including zip symlinks & tar FIFO)
+    for bad_path in ["", ".", "./", "../evil.py", "/etc/passwd", "C:/evil.py", r"src\train.py", "a\x00b.py"]:
+        with pytest.raises(JobServiceError) as val_err:
+            job_validation.validate_relative_path(bad_path, "entry_file")
+        assert val_err.value.status_code == 422
+        with pytest.raises(ValueError):
+            aether_policy.validate_relative_posix_path(bad_path, allow_root=False)
+    assert job_validation.validate_relative_path("src/train.py", "entry_file", require_py=True) == "src/train.py"
+
+    # Zip symlink rejected by job_preview (closing previous gap vs worker/archive_utils)
+    sym_zip_buf = io.BytesIO()
+    with zipfile.ZipFile(sym_zip_buf, "w") as zf:
+        zinfo = zipfile.ZipInfo("link.py")
+        zinfo.external_attr = (0o120777) << 16
+        zf.writestr(zinfo, "/etc/passwd")
+    with pytest.raises(JobServiceError) as zip_err:
+        job_preview._inspect_archive_bytes(
+            sym_zip_buf.getvalue(),
+            archive_filename="sym.zip",
+            entry_file="link.py",
+            requirements_file=None,
+        )
+    assert zip_err.value.status_code == 422
+    assert zip_err.value.code == "INVALID_ARCHIVE_PATH"
+
+    # Tar FIFO rejected by job_preview
+    fifo_tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=fifo_tar_buf, mode="w:gz") as tf:
+        tinfo = tarfile.TarInfo("pipe")
+        tinfo.type = tarfile.FIFOTYPE
+        tf.addfile(tinfo)
+    with pytest.raises(JobServiceError) as tar_err:
+        job_preview._inspect_archive_bytes(
+            fifo_tar_buf.getvalue(),
+            archive_filename="pipe.tar.gz",
+            entry_file="train.py",
+            requirements_file=None,
+        )
+    assert tar_err.value.status_code == 422
+    assert tar_err.value.code == "INVALID_ARCHIVE_PATH"

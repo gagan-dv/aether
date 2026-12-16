@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+from importlib.util import find_spec
 import os
 from pathlib import Path, PurePosixPath
 import shutil
 import stat
+import sys
 import tarfile
 import zipfile
 
@@ -14,7 +16,17 @@ import docker
 from docker.errors import APIError, DockerException
 from requests.exceptions import RequestException
 
-from deps_staging import validate_relative_posix_path
+if find_spec("shared") is None:
+    _repo_root = Path(__file__).resolve().parents[1]
+    if (_repo_root / "shared" / "aether_policy.py").is_file() and str(_repo_root) not in sys.path:
+        sys.path.insert(0, str(_repo_root))
+
+from shared.aether_policy import (  # noqa: E402
+    validate_relative_posix_path,
+    validate_tar_member,
+    validate_zip_entry_mode,
+)
+
 from docker_launcher import RunnerError
 
 CHUNK_SIZE = 64 * 1024
@@ -44,11 +56,11 @@ def _safe_extract_zip(archive_path: Path, dest_root: Path, max_bytes: int, max_f
     file_count = 0
     with zipfile.ZipFile(archive_path, "r") as zf:
         for info in zf.infolist():
-            mode = (info.external_attr >> 16) & 0o170000
-            if mode == 0o120000:
-                raise UnsafeArchiveError(f"Symlink entry is forbidden in archive: {info.filename!r}")
-            if mode not in {0, 0o100000, 0o040000}:
-                raise UnsafeArchiveError(f"Unsupported special entry in archive: {info.filename!r}")
+            validate_zip_entry_mode(
+                info.filename,
+                info.external_attr,
+                error_factory=UnsafeArchiveError,
+            )
             rel_path = validate_relative_posix_path(info.filename, error_factory=UnsafeArchiveError)
             if rel_path == PurePosixPath("."):
                 continue
@@ -75,10 +87,14 @@ def _safe_extract_tar(archive_path: Path, dest_root: Path, max_bytes: int, max_f
     file_count = 0
     with tarfile.open(archive_path, "r:*") as tf:
         for member in tf.getmembers():
-            if member.issym() or member.islnk():
-                raise UnsafeArchiveError(f"Symlink or hardlink is forbidden in archive: {member.name!r}")
-            if not (member.isreg() or member.isdir()):
-                raise UnsafeArchiveError(f"Special tar entry is forbidden in archive: {member.name!r}")
+            validate_tar_member(
+                member.name,
+                is_symlink=member.issym(),
+                is_hardlink=member.islnk(),
+                is_regular=member.isreg(),
+                is_dir=member.isdir(),
+                error_factory=UnsafeArchiveError,
+            )
             rel_path = validate_relative_posix_path(member.name, error_factory=UnsafeArchiveError)
             if rel_path == PurePosixPath("."):
                 continue

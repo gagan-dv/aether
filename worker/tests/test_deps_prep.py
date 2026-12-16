@@ -7,12 +7,18 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import tarfile
+import zipfile
 
 import pytest
 
+import archive_utils
 import deps_prep
-from deps_staging import ensure_pip_wheel_cache_dir
+import deps_staging
+from deps_staging import RequirementsValidationError, ensure_pip_wheel_cache_dir
 import docker_launcher
+import safety
+from shared import aether_policy
 
 
 def test_deps_prep_helpers_and_offline_hit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -153,3 +159,42 @@ def test_virtual_interface_filter_and_deduplicated_resolution(
     )
     assert calls == ["100.64.0.10"]
     assert env["NCCL_SOCKET_IFNAME"] == "^docker0,lo"
+
+
+def test_worker_policy_parity_with_shared_module(tmp_path: Path) -> None:
+    assert safety.BLOCKED_MODULES is aether_policy.BLOCKED_MODULES
+    assert safety.BLOCKED_BUILTINS is aether_policy.BLOCKED_BUILTINS
+    assert safety.BLOCKED_OS_ATTRS is aether_policy.BLOCKED_OS_ATTRS
+    assert safety.SafetyViolation is aether_policy.PolicyViolation
+    assert deps_staging.validate_relative_posix_path is aether_policy.validate_relative_posix_path
+    assert archive_utils.validate_relative_posix_path is aether_policy.validate_relative_posix_path
+
+    # Requirements parity across safety.scan_requirements_text and deps_staging.validate_requirements_file
+    for bad_line in [
+        "--trusted-host evil.example",
+        "--no-binary :all:",
+        "https://evil.example/pkg.whl",
+        "not a valid spec !!!",
+    ]:
+        assert safety.scan_requirements_text(bad_line, "requirements.txt")
+        req = tmp_path / "requirements.txt"
+        req.write_text(f"{bad_line}\n", encoding="utf-8")
+        with pytest.raises(RequirementsValidationError):
+            deps_staging.validate_requirements_file(req, project_root=tmp_path)
+
+    # Zip symlink & tar FIFO blocked identically via shared archive validators
+    sym_zip = tmp_path / "sym.zip"
+    with zipfile.ZipFile(sym_zip, "w") as zf:
+        zinfo = zipfile.ZipInfo("link.py")
+        zinfo.external_attr = (0o120777) << 16
+        zf.writestr(zinfo, "/etc/passwd")
+    with pytest.raises(archive_utils.UnsafeArchiveError):
+        archive_utils.safe_extract_archive(sym_zip, tmp_path / "out_zip")
+
+    fifo_tar = tmp_path / "pipe.tar.gz"
+    with tarfile.open(fifo_tar, "w:gz") as tf:
+        tinfo = tarfile.TarInfo("pipe")
+        tinfo.type = tarfile.FIFOTYPE
+        tf.addfile(tinfo)
+    with pytest.raises(archive_utils.UnsafeArchiveError):
+        archive_utils.safe_extract_archive(fifo_tar, tmp_path / "out_tar")

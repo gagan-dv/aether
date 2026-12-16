@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import datetime, timedelta
-from pathlib import PurePosixPath
 import re
 from typing import Any
 from uuid import UUID
+
+from shared.aether_policy import validate_relative_posix_path
 
 from app.core.exceptions import AppServiceError
 from app.models.job import Job
@@ -59,14 +60,11 @@ def _validation_error(message: str, field: str) -> JobServiceError:
 
 def validate_relative_path(raw: str, field: str, *, require_py: bool = False) -> str:
     """Validate a workspace-relative POSIX path without traversal segments."""
-    cleaned = raw.strip()
-    if not cleaned or "\x00" in cleaned or "\\" in cleaned:
-        raise _validation_error(f"Invalid relative path for {field}.", field)
-    if cleaned.startswith("/") or re.match(r"^[A-Za-z]:", cleaned):
-        raise _validation_error(f"{field} must be a relative path inside the job workspace.", field)
-    posix = PurePosixPath(cleaned)
-    if posix.is_absolute() or any(part in {"..", "", "."} for part in posix.parts):
-        raise _validation_error(f"{field} contains forbidden traversal segments.", field)
+    posix = validate_relative_posix_path(
+        raw.strip(),
+        error_factory=lambda msg: _validation_error(f"{field}: {msg}", field),
+        allow_root=False,
+    )
     normalized = posix.as_posix()
     if require_py and not normalized.lower().endswith(".py"):
         raise _validation_error("entry_file must point to a .py Python script.", field)

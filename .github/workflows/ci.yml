@@ -45,6 +45,7 @@ jobs:
           --health-start-period=15s
     env:
       ENVIRONMENT: test
+      PYTHONPATH: ${{ github.workspace }}
       DATABASE_URL: postgresql+asyncpg://aether:aether_dev_password@127.0.0.1:5432/aether
       JWT_SECRET_KEY: ci-only-secret-key-at-least-32-bytes-long
       S3_ENDPOINT_URL: http://127.0.0.1:9000
@@ -75,6 +76,8 @@ jobs:
   worker:
     name: Worker Unit Tests (CPU/Mocked)
     runs-on: ubuntu-latest
+    env:
+      PYTHONPATH: ${{ github.workspace }}
     defaults:
       run:
         working-directory: worker
