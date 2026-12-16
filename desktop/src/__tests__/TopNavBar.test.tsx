@@ -17,7 +17,7 @@ const user: User = {
 };
 
 describe('TopNavBar', () => {
-  it('renders brand, 4 centered pill tabs, pending count, Copy ID pill, and Logout button', () => {
+  it('renders brand, 4 centered pill tabs, actionable count badges, Copy ID pill, and Logout button', () => {
     const onSelectNav = vi.fn();
     const onLogout = vi.fn();
 
@@ -26,6 +26,7 @@ describe('TopNavBar', () => {
         user={user}
         activeNav="home"
         pendingApprovalCount={2}
+        incomingFriendRequestCount={3}
         onSelectNav={onSelectNav}
         onLogout={onLogout}
         isLoggingOut={false}
@@ -35,17 +36,39 @@ describe('TopNavBar', () => {
     expect(screen.getByText('Aether')).toBeTruthy();
     expect(screen.getByText('v0.1')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Home' }).getAttribute('aria-current')).toBe('page');
-    expect(screen.getByRole('button', { name: 'Peers & GPUs' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Peers & GPUs/ })).toBeTruthy();
     expect(screen.getByRole('button', { name: /Jobs/ })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Settings' })).toBeTruthy();
     expect(screen.getByText('2')).toBeTruthy();
+    expect(screen.getByText('3')).toBeTruthy();
+    expect(screen.getByTitle('3 incoming friend requests')).toBeTruthy();
+    expect(screen.getByTitle('2 incoming jobs awaiting approval')).toBeTruthy();
     expect(screen.getByText('AETH-GAGA-1234')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Copy Aether ID AETH-GAGA-1234' })).toBeTruthy();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Peers & GPUs' }));
+    fireEvent.click(screen.getByRole('button', { name: /Peers & GPUs/ }));
     expect(onSelectNav).toHaveBeenCalledWith('peers');
 
     fireEvent.click(screen.getByRole('button', { name: 'Logout' }));
     expect(onLogout).toHaveBeenCalledTimes(1);
+  });
+
+  it('hides count pills when counts are zero', () => {
+    render(
+      <TopNavBar
+        user={user}
+        activeNav="home"
+        pendingApprovalCount={0}
+        incomingFriendRequestCount={0}
+        onSelectNav={vi.fn()}
+        onLogout={vi.fn()}
+        isLoggingOut={false}
+      />,
+    );
+
+    expect(screen.getByRole('button', { name: 'Peers & GPUs' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Jobs' })).toBeTruthy();
+    expect(screen.queryByTitle(/incoming friend request/i)).toBeNull();
+    expect(screen.queryByTitle(/awaiting approval/i)).toBeNull();
   });
 });

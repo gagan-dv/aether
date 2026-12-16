@@ -13,6 +13,7 @@ interface TopNavBarProps {
   user: User;
   activeNav: ActiveNavId;
   pendingApprovalCount?: number;
+  incomingFriendRequestCount?: number;
   onSelectNav: (nav: ActiveNavId) => void;
   onLogout: () => void;
   isLoggingOut: boolean;
@@ -38,6 +39,7 @@ export function TopNavBar({
   user,
   activeNav,
   pendingApprovalCount = 0,
+  incomingFriendRequestCount = 0,
   onSelectNav,
   onLogout,
   isLoggingOut,
@@ -68,6 +70,14 @@ export function TopNavBar({
               >
                 <Icon size={14} strokeWidth={1.75} aria-hidden="true" />
                 <span>{item.label}</span>
+                {item.id === 'peers' && incomingFriendRequestCount > 0 ? (
+                  <span
+                    className="nav-count-pill is-peers mono-data"
+                    title={`${incomingFriendRequestCount} incoming friend request${incomingFriendRequestCount === 1 ? '' : 's'}`}
+                  >
+                    {incomingFriendRequestCount}
+                  </span>
+                ) : null}
                 {item.id === 'jobs' && pendingApprovalCount > 0 ? (
                   <span
                     className="nav-count-pill mono-data"

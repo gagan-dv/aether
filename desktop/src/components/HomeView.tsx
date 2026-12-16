@@ -1,11 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect } from 'react';
 import { AlertCircle } from 'lucide-react';
-import { ApiError, api } from '../services/api';
-import type {
-  HomeDashboardSnapshot,
-  TrustedFriend,
-  User,
-} from '../types/aether';
+import { useClusterSync } from '../context/ClusterSyncContext';
+import type { User } from '../types/aether';
 import type { ManagedWorkerStatus } from '../vite-env';
 import { deriveLocalGpuMetrics, summarizeJobCounts } from '../utils/format';
 import {
@@ -19,8 +15,6 @@ import { LocalVramMeter } from './LocalVramMeter';
 import { PeerGpusList } from './PeerGpusPanel';
 import { RecentJobsList } from './RecentJobsPanel';
 
-const HOME_POLL_INTERVAL_MS = 5000;
-
 interface HomeViewProps {
   user: User;
   managedWorkerStatus?: ManagedWorkerStatus | null;
@@ -31,7 +25,6 @@ interface HomeViewProps {
   onNewJob: () => void;
   onSubmitJobToWorker: (workerId: string) => void;
   onOpenPeers: () => void;
-  onPendingApprovalCountChange: (count: number) => void;
 }
 
 export function HomeView({
@@ -44,137 +37,29 @@ export function HomeView({
   onNewJob,
   onSubmitJobToWorker,
   onOpenPeers,
-  onPendingApprovalCountChange,
 }: HomeViewProps) {
-  const [snapshot, setSnapshot] = useState<HomeDashboardSnapshot | null>(null);
-  const [trustedFriends, setTrustedFriends] = useState<TrustedFriend[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [isTogglingSharing, setIsTogglingSharing] = useState(false);
-
-  const isTogglingRef = useRef(false);
-  const toggleEpochRef = useRef(0);
-  const pollEpochRef = useRef(0);
-  const refreshFnRef = useRef<((initial: boolean) => Promise<void>) | null>(null);
-  const onPendingCountRef = useRef(onPendingApprovalCountChange);
-  onPendingCountRef.current = onPendingApprovalCountChange;
-
-  useEffect(() => {
-    let active = true;
-
-    async function refreshDashboard(initial: boolean) {
-      if (!initial && isTogglingRef.current) {
-        return;
-      }
-      const startToggleEpoch = toggleEpochRef.current;
-      const pollEpoch = ++pollEpochRef.current;
-      try {
-        const [data, friendsSnapshot] = await Promise.all([
-          api.getHomeDashboard(),
-          api.getFriendsSnapshot().catch(() => null),
-        ]);
-        if (
-          !active ||
-          pollEpoch !== pollEpochRef.current ||
-          toggleEpochRef.current !== startToggleEpoch
-        ) {
-          return;
-        }
-        setSnapshot(data);
-        setLoadError(null);
-        if (friendsSnapshot) {
-          setTrustedFriends(friendsSnapshot.friends);
-        }
-        onPendingCountRef.current(data.pending_approval_count);
-      } catch (error) {
-        if (active && pollEpoch === pollEpochRef.current) {
-          setLoadError(
-            error instanceof ApiError
-              ? error.message
-              : 'Unable to reach Aether backend for live GPU telemetry.',
-          );
-        }
-      } finally {
-        if (active && initial) {
-          setIsLoading(false);
-        }
-      }
-    }
-
-    refreshFnRef.current = refreshDashboard;
-    void refreshDashboard(true);
-    const intervalId = window.setInterval(() => {
-      void refreshDashboard(false);
-    }, HOME_POLL_INTERVAL_MS);
-
-    return () => {
-      active = false;
-      refreshFnRef.current = null;
-      window.clearInterval(intervalId);
-    };
-  }, []);
+  const {
+    allJobs,
+    peerGpus,
+    friendsSnapshot,
+    localGpu,
+    isInitialLoading,
+    jobsError,
+    workerError,
+    isTogglingSharing,
+    refreshLocalWorker,
+    toggleLocalGpuSharing,
+  } = useClusterSync();
 
   useEffect(() => {
     if (!managedWorkerStatus) return;
-    const t1 = window.setTimeout(() => void refreshFnRef.current?.(false), 600);
-    const t2 = window.setTimeout(() => void refreshFnRef.current?.(false), 1800);
+    const t1 = window.setTimeout(() => void refreshLocalWorker(), 600);
+    const t2 = window.setTimeout(() => void refreshLocalWorker(), 1800);
     return () => {
       window.clearTimeout(t1);
       window.clearTimeout(t2);
     };
-  }, [managedWorkerStatus?.running]);
-
-  async function handleToggleSharing() {
-    if (!snapshot || isTogglingRef.current || !snapshot.local_gpu.worker_id) {
-      return;
-    }
-    const workerId = snapshot.local_gpu.worker_id;
-    const previousGpu = snapshot.local_gpu;
-    const nextEnabled = !previousGpu.sharing_enabled;
-    toggleEpochRef.current += 1;
-
-    setLoadError(null);
-    setSnapshot((prev) =>
-      prev
-        ? {
-            ...prev,
-            local_gpu: {
-              ...prev.local_gpu,
-              sharing_enabled: nextEnabled,
-              worker_status:
-                prev.local_gpu.worker_status === 'offline'
-                  ? 'offline'
-                  : nextEnabled
-                    ? 'online_ready'
-                    : 'sharing_paused',
-            },
-          }
-        : prev,
-    );
-
-    isTogglingRef.current = true;
-    setIsTogglingSharing(true);
-    try {
-      const confirmedGpu = await api.toggleGpuSharing(workerId, nextEnabled);
-      toggleEpochRef.current += 1;
-      setSnapshot((prev) =>
-        prev ? { ...prev, local_gpu: confirmedGpu } : prev,
-      );
-    } catch (error) {
-      toggleEpochRef.current += 1;
-      setSnapshot((prev) =>
-        prev ? { ...prev, local_gpu: previousGpu } : prev,
-      );
-      setLoadError(
-        error instanceof ApiError
-          ? error.message
-          : 'Failed to update GPU sharing state.',
-      );
-    } finally {
-      isTogglingRef.current = false;
-      setIsTogglingSharing(false);
-    }
-  }
+  }, [managedWorkerStatus?.running, refreshLocalWorker]);
 
   const canControlManagedWorker =
     Boolean(
@@ -186,27 +71,26 @@ export function HomeView({
     managedWorkerStatus?.running || managedWorkerStatus?.state === 'starting',
   );
 
-  const localGpu = snapshot?.local_gpu ?? null;
+  const trustedFriends = friendsSnapshot?.friends ?? [];
   const friendByAetherId = indexFriendsByAetherId(trustedFriends);
-  const readyPeerCount =
-    snapshot?.peer_gpus.filter(
-      (peer) =>
-        resolvePeerStatus({
-          gpu: peer,
-          friend: friendByAetherId.get(peer.owner_aether_id),
-        }) === 'ready',
-    ).length ?? 0;
+  const readyPeerCount = peerGpus.filter(
+    (peer) =>
+      resolvePeerStatus({
+        gpu: peer,
+        friend: friendByAetherId.get(peer.owner_aether_id),
+      }) === 'ready',
+  ).length;
 
   const localMetrics = deriveLocalGpuMetrics(localGpu);
-  const recentJobs = snapshot?.recent_jobs ?? [];
-  const jobCounts = summarizeJobCounts(recentJobs);
+  const jobCounts = summarizeJobCounts(allJobs);
+  const loadError = workerError ?? jobsError;
 
   return (
     <main className="main-workspace home-workspace view-enter">
       <LocalNodeStrip
         telemetry={localGpu}
         isToggling={isTogglingSharing}
-        onToggleSharing={() => void handleToggleSharing()}
+        onToggleSharing={() => void toggleLocalGpuSharing()}
         canControlManagedWorker={canControlManagedWorker}
         isManagedRunning={isManagedRunning}
         workerActionBusy={workerActionBusy}
@@ -229,7 +113,7 @@ export function HomeView({
         </div>
       ) : null}
 
-      {isLoading || (!snapshot && !loadError) ? (
+      {isInitialLoading || (!localGpu && !loadError) ? (
         <div className="home-split-grid">
           <section className="panel-card bento-card home-split-card">
             <div className="skeleton-block" style={{ height: '24px', width: '160px' }} />
@@ -242,7 +126,7 @@ export function HomeView({
             <div className="skeleton-block" style={{ height: '240px', width: '100%' }} />
           </section>
         </div>
-      ) : snapshot ? (
+      ) : localGpu ? (
         <div className="home-split-grid">
           <section
             className="panel-card bento-card home-split-card peer-network-card"
@@ -267,14 +151,14 @@ export function HomeView({
 
             <ClusterTopologyCard
               user={user}
-              localGpu={snapshot.local_gpu}
+              localGpu={localGpu}
               friends={trustedFriends}
-              peerGpus={snapshot.peer_gpus}
+              peerGpus={peerGpus}
             />
 
             <div className="peer-network-list-well" aria-label="Available peer GPUs">
               <PeerGpusList
-                peers={snapshot.peer_gpus}
+                peers={peerGpus}
                 friends={trustedFriends}
                 onSubmitJobToWorker={onSubmitJobToWorker}
                 emptyDescription="Trusted peers will appear in the mesh when active"
@@ -290,7 +174,7 @@ export function HomeView({
             <div className="panel-header">
               <div className="panel-title-group">
                 <h2 className="panel-title">Jobs</h2>
-                <span className="panel-count mono-data">{recentJobs.length}</span>
+                <span className="panel-count mono-data">{allJobs.length}</span>
               </div>
               <span className="activity-summary-text mono-data">
                 {jobCounts.pending} pending · {jobCounts.running} running · {jobCounts.done} done
@@ -301,7 +185,7 @@ export function HomeView({
 
             <div className="home-jobs-feed" aria-label="Recent training jobs">
               <RecentJobsList
-                jobs={recentJobs}
+                jobs={allJobs}
                 currentUserId={user.id}
                 onSelectJob={onSelectJob}
                 emptyDescription="Submit a training job to start monitoring telemetry"

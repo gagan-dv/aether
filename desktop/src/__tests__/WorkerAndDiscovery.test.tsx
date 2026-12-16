@@ -3,8 +3,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HomeView } from '../components/HomeView';
 import { ServerUrlControl } from '../components/ServerUrlControl';
 import { SettingsView } from '../components/SettingsView';
-import { api } from '../services/api';
-import type { HomeDashboardSnapshot, User } from '../types/aether';
+import {
+  ClusterSyncProvider,
+  type ClusterSyncAdapter,
+} from '../context/ClusterSyncContext';
+import type { JobDetail, User } from '../types/aether';
 import type { ManagedWorkerStatus } from '../vite-env';
 
 const TEST_USER: User = {
@@ -138,49 +141,41 @@ describe('LAN Auto-Discovery and Electron Managed Worker Controls', () => {
   });
 
   it('exposes Start Worker button directly in HomeView header and triggers start callback', async () => {
-    const dashboard: HomeDashboardSnapshot = {
-      local_gpu: {
-        worker_id: null,
-        gpu_name: 'No local worker registered',
-        architecture: 'Standby',
-        worker_name: 'Not connected',
-        hostname: null,
-        advertised_host: null,
-        cuda_version: 'N/A',
-        available_vram_mb: 0,
-        total_vram_mb: 0,
-        utilization_percent: 0,
-        temperature_c: null,
-        sharing_enabled: false,
-        worker_status: 'offline',
-        listen_port: null,
-      },
-      peer_gpus: [],
-      recent_jobs: [],
-      pending_approval_count: 0,
+    const adapter: ClusterSyncAdapter = {
+      listJobs: vi.fn().mockResolvedValue({ sent_jobs: [], received_jobs: [] }),
+      getJob: vi.fn().mockResolvedValue({} as JobDetail),
+      getAllJobEvents: vi.fn().mockResolvedValue({ events: [] }),
+      openJobLogStream: vi.fn(() => () => {}),
+      respondToJob: vi.fn(),
+      stopJob: vi.fn(),
+      getAvailablePeerGpus: vi.fn().mockResolvedValue([]),
+      getFriendsSnapshot: vi.fn().mockResolvedValue({
+        friends: [],
+        incoming_requests: [],
+        outgoing_requests: [],
+      }),
+      getMyWorkersRaw: vi.fn().mockResolvedValue({
+        workers: [],
+        heartbeat_timeout_seconds: 30,
+      }),
+      toggleGpuSharing: vi.fn(),
     };
-
-    vi.spyOn(api, 'getHomeDashboard').mockResolvedValue(dashboard);
-    vi.spyOn(api, 'getFriendsSnapshot').mockResolvedValue({
-      friends: [],
-      incoming_requests: [],
-      outgoing_requests: [],
-    });
 
     const onStart = vi.fn().mockResolvedValue(undefined);
     render(
-      <HomeView
-        user={TEST_USER}
-        managedWorkerStatus={STOPPED_WORKER}
-        workerActionBusy={false}
-        onStartManagedWorker={onStart}
-        onStopManagedWorker={vi.fn().mockResolvedValue(undefined)}
-        onSelectJob={vi.fn()}
-        onNewJob={vi.fn()}
-        onSubmitJobToWorker={vi.fn()}
-        onOpenPeers={vi.fn()}
-        onPendingApprovalCountChange={vi.fn()}
-      />,
+      <ClusterSyncProvider user={TEST_USER} adapter={adapter} pollIntervalMs={60_000}>
+        <HomeView
+          user={TEST_USER}
+          managedWorkerStatus={STOPPED_WORKER}
+          workerActionBusy={false}
+          onStartManagedWorker={onStart}
+          onStopManagedWorker={vi.fn().mockResolvedValue(undefined)}
+          onSelectJob={vi.fn()}
+          onNewJob={vi.fn()}
+          onSubmitJobToWorker={vi.fn()}
+          onOpenPeers={vi.fn()}
+        />
+      </ClusterSyncProvider>,
     );
 
     const startBtn = await screen.findByRole('button', { name: 'Start Worker' });

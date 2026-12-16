@@ -397,12 +397,16 @@
 }
 
 .peer-row-actions-fixed {
-  min-width: 146px;
+  min-width: 176px;
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 6px;
+  gap: 8px;
   flex-shrink: 0;
+}
+
+.peer-run-job-btn {
+  white-space: nowrap;
 }
 
 .request-row {

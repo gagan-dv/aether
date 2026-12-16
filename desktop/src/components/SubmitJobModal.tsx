@@ -28,6 +28,7 @@ import { trackCardSpotlight } from '../utils/spotlight';
 interface SubmitJobModalProps {
   isOpen: boolean;
   preselectedWorkerId?: string | null;
+  initialPeerGpus?: PeerGpu[];
   onClose: () => void;
   onJobCreated: (job: JobDetail) => void;
   onGoToPeers?: () => void;
@@ -53,6 +54,7 @@ const MODAL_EXIT_MS = 160;
 export function SubmitJobModal({
   isOpen,
   preselectedWorkerId,
+  initialPeerGpus,
   onClose,
   onJobCreated,
   onGoToPeers,
@@ -81,6 +83,8 @@ export function SubmitJobModal({
   const closeTimerRef = useRef<number | null>(null);
   const isSubmittingRef = useRef(false);
   const draftJobRef = useRef<{ signature: string; created: CreateJobResponse } | null>(null);
+  const initialPeerGpusRef = useRef<PeerGpu[] | undefined>(initialPeerGpus);
+  initialPeerGpusRef.current = initialPeerGpus;
 
   const isBusy = stage !== 'idle';
 
@@ -111,6 +115,34 @@ export function SubmitJobModal({
     draftJobRef.current = null;
   }, []);
 
+  const applyAvailablePeers = useCallback(
+    (list: PeerGpu[]) => {
+      const available = list.filter((g) => g.availability === 'available');
+      setPeerGpus(available);
+
+      if (
+        preselectedWorkerId &&
+        available.some((g) => g.worker_id === preselectedWorkerId)
+      ) {
+        setTargetWorkerId(preselectedWorkerId);
+        setSelectedWorkerIds([preselectedWorkerId]);
+      } else if (available.length > 0) {
+        setTargetWorkerId((prev) =>
+          available.some((g) => g.worker_id === prev)
+            ? prev
+            : available[0].worker_id,
+        );
+        setSelectedWorkerIds((prev) =>
+          prev.filter((id) => available.some((g) => g.worker_id === id)),
+        );
+      } else {
+        setTargetWorkerId('');
+        setSelectedWorkerIds([]);
+      }
+    },
+    [preselectedWorkerId],
+  );
+
   useEffect(() => {
     if (!isOpen) {
       resetModalForm();
@@ -120,37 +152,24 @@ export function SubmitJobModal({
 
     setFormError(null);
     setStage('idle');
-    setIsLoadingPeers(true);
+
+    const seededPeers = initialPeerGpusRef.current;
+    const hasInitialPeers = Boolean(seededPeers && seededPeers.length > 0);
+    if (hasInitialPeers && seededPeers) {
+      applyAvailablePeers(seededPeers);
+      setIsLoadingPeers(false);
+    } else {
+      setIsLoadingPeers(true);
+    }
 
     void api
       .getAvailablePeerGpus()
       .then((list) => {
         if (!active) return;
-        const available = list.filter((g) => g.availability === 'available');
-        setPeerGpus(available);
-
-        if (
-          preselectedWorkerId &&
-          available.some((g) => g.worker_id === preselectedWorkerId)
-        ) {
-          setTargetWorkerId(preselectedWorkerId);
-          setSelectedWorkerIds([preselectedWorkerId]);
-        } else if (available.length > 0) {
-          setTargetWorkerId((prev) =>
-            available.some((g) => g.worker_id === prev)
-              ? prev
-              : available[0].worker_id,
-          );
-          setSelectedWorkerIds((prev) =>
-            prev.filter((id) => available.some((g) => g.worker_id === id)),
-          );
-        } else {
-          setTargetWorkerId('');
-          setSelectedWorkerIds([]);
-        }
+        applyAvailablePeers(list);
       })
       .catch((error) => {
-        if (!active) return;
+        if (!active || hasInitialPeers) return;
         setFormError(
           error instanceof ApiError
             ? error.message
@@ -164,7 +183,7 @@ export function SubmitJobModal({
     return () => {
       active = false;
     };
-  }, [isOpen, preselectedWorkerId, resetModalForm]);
+  }, [isOpen, applyAvailablePeers, resetModalForm]);
 
   useEffect(() => {
     if (!isOpen) {

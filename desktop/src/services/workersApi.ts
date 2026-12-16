@@ -121,7 +121,7 @@ export function toLocalGpuTelemetry(worker: BackendWorker | null): LocalGpuTelem
   };
 }
 
-function toLocalWorkerSummary(worker: BackendWorker | null): LocalWorkerSummary | null {
+export function toLocalWorkerSummary(worker: BackendWorker | null): LocalWorkerSummary | null {
   if (!worker) {
     return null;
   }

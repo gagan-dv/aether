@@ -1,40 +1,20 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { JobDetail, JobEvent, JobsListSnapshot, JobSummary, User } from '../types/aether';
+import { JobsView } from '../components/JobsView';
+import {
+  ClusterSyncProvider,
+  type ClusterSyncAdapter,
+} from '../context/ClusterSyncContext';
+import type {
+  JobDetail,
+  JobsListSnapshot,
+  JobStreamHandlers,
+  JobSummary,
+  User,
+} from '../types/aether';
 
-type StreamCallbacks = {
-  onConnectionChange?: (state: 'connected' | 'reconnecting' | 'stale' | 'closed') => void;
-  onEvent: (event: JobEvent) => void;
-  onStatus: (status: string) => void;
-  onError?: (message: string) => void;
-};
-
-let capturedStreamCallbacks: StreamCallbacks | null = null;
-
-const mockApi = {
-  listJobs: vi.fn<() => Promise<JobsListSnapshot>>(),
-  getJob: vi.fn<(jobId: string, signal?: AbortSignal) => Promise<JobDetail>>(),
-  getAllJobEvents: vi.fn(),
-  openJobLogStream: vi.fn((_jobId: string, callbacks: StreamCallbacks) => {
-    capturedStreamCallbacks = callbacks;
-    callbacks.onConnectionChange?.('connected');
-    return () => {};
-  }),
-  respondToJob: vi.fn(),
-  stopJob: vi.fn(),
-  downloadJobArtifact: vi.fn(),
-  previewJobArchive: vi.fn(),
-};
-
-vi.mock('../services/api', async () => {
-  const actual = await vi.importActual<typeof import('../services/api')>('../services/api');
-  return {
-    ...actual,
-    api: mockApi,
-  };
-});
-
-const { JobsView } = await import('../components/JobsView');
+let capturedStreamCallbacks: JobStreamHandlers | null = null;
+let adapter: ClusterSyncAdapter;
 
 const user: User = {
   id: 'user-sender',
@@ -114,46 +94,66 @@ const detail: JobDetail = {
 beforeEach(() => {
   capturedStreamCallbacks = null;
   vi.clearAllMocks();
-  mockApi.listJobs.mockResolvedValue({
-    sent_jobs: [summary],
-    received_jobs: [],
-  });
-  mockApi.getJob.mockResolvedValue(detail);
-  mockApi.getAllJobEvents.mockResolvedValue({
-    events: [],
-    hasMore: false,
-    nextAfterEventId: null,
-  });
+  adapter = {
+    listJobs: vi.fn<() => Promise<JobsListSnapshot>>().mockResolvedValue({
+      sent_jobs: [summary],
+      received_jobs: [],
+    }),
+    getJob: vi.fn<(jobId: string, signal?: AbortSignal) => Promise<JobDetail>>().mockResolvedValue(detail),
+    getAllJobEvents: vi.fn().mockResolvedValue({ events: [] }),
+    openJobLogStream: vi.fn((_jobId: string, callbacks: JobStreamHandlers) => {
+      capturedStreamCallbacks = callbacks;
+      callbacks.onConnectionChange?.('connected');
+      return () => {};
+    }),
+    respondToJob: vi.fn(),
+    stopJob: vi.fn(),
+    getAvailablePeerGpus: vi.fn().mockResolvedValue([]),
+    getFriendsSnapshot: vi.fn().mockResolvedValue({
+      friends: [],
+      incoming_requests: [],
+      outgoing_requests: [],
+    }),
+    getMyWorkersRaw: vi.fn().mockResolvedValue({
+      workers: [],
+      heartbeat_timeout_seconds: 30,
+    }),
+    toggleGpuSharing: vi.fn(),
+  };
 });
 
 afterEach(() => {
   cleanup();
 });
 
-describe('JobsView live Ranks and Refresh sync', () => {
+describe('JobsView live Ranks and Refresh sync via ClusterSyncContext', () => {
   it('coalesces real backend lifecycle events with a trailing debounce, ignores plain logs, and refreshes immediately on click', async () => {
+    const getJobMock = vi.mocked(adapter.getJob);
+    const listJobsMock = vi.mocked(adapter.listJobs);
+
     render(
-      <JobsView
-        user={user}
-        requestedJobId="job-ddp-1"
-        preselectedWorkerId={null}
-        openSubmitOnMount={false}
-        onConsumeIntent={vi.fn()}
-        onPendingApprovalCountChange={vi.fn()}
-        onNavigateToPeers={vi.fn()}
-      />,
+      <ClusterSyncProvider user={user} adapter={adapter} pollIntervalMs={60_000}>
+        <JobsView
+          user={user}
+          requestedJobId="job-ddp-1"
+          preselectedWorkerId={null}
+          openSubmitOnMount={false}
+          onConsumeIntent={vi.fn()}
+          onNavigateToPeers={vi.fn()}
+        />
+      </ClusterSyncProvider>,
     );
 
     await waitFor(() => {
-      expect(mockApi.openJobLogStream).toHaveBeenCalledWith('job-ddp-1', expect.any(Object));
+      expect(adapter.openJobLogStream).toHaveBeenCalledWith('job-ddp-1', expect.any(Object));
     });
     expect(capturedStreamCallbacks).not.toBeNull();
-    const initialGetJobCalls = mockApi.getJob.mock.calls.length;
-    const initialListCalls = mockApi.listJobs.mock.calls.length;
+    const initialGetJobCalls = getJobMock.mock.calls.length;
+    const initialListCalls = listJobsMock.mock.calls.length;
 
     // Plain log lines never trigger refreshes.
     act(() => {
-      capturedStreamCallbacks?.onEvent({
+      capturedStreamCallbacks?.onEvent?.({
         event_id: 'ev-1',
         seq: 1,
         worker_id: 'w-0',
@@ -164,12 +164,12 @@ describe('JobsView live Ranks and Refresh sync', () => {
       });
     });
     await new Promise((resolve) => setTimeout(resolve, 220));
-    expect(mockApi.getJob.mock.calls.length).toBe(initialGetJobCalls);
-    expect(mockApi.listJobs.mock.calls.length).toBe(initialListCalls);
+    expect(getJobMock.mock.calls.length).toBe(initialGetJobCalls);
+    expect(listJobsMock.mock.calls.length).toBe(initialListCalls);
 
     // Burst of real backend lifecycle events coalesces into a single debounced refresh.
     act(() => {
-      capturedStreamCallbacks?.onEvent({
+      capturedStreamCallbacks?.onEvent?.({
         event_id: 'ev-2',
         seq: 2,
         worker_id: 'w-0',
@@ -178,7 +178,7 @@ describe('JobsView live Ranks and Refresh sync', () => {
         message: 'Rank 0 claimed',
         created_at: '2026-12-16T00:00:04Z',
       });
-      capturedStreamCallbacks?.onEvent({
+      capturedStreamCallbacks?.onEvent?.({
         event_id: 'ev-3',
         seq: 3,
         worker_id: 'w-1',
@@ -187,7 +187,7 @@ describe('JobsView live Ranks and Refresh sync', () => {
         message: 'Peer approved',
         created_at: '2026-12-16T00:00:05Z',
       });
-      capturedStreamCallbacks?.onEvent({
+      capturedStreamCallbacks?.onEvent?.({
         event_id: 'ev-4',
         seq: 4,
         worker_id: 'w-1',
@@ -197,15 +197,15 @@ describe('JobsView live Ranks and Refresh sync', () => {
         created_at: '2026-12-16T00:00:06Z',
       });
     });
-    expect(mockApi.getJob.mock.calls.length).toBe(initialGetJobCalls);
+    expect(getJobMock.mock.calls.length).toBe(initialGetJobCalls);
     await waitFor(() => {
-      expect(mockApi.getJob.mock.calls.length).toBe(initialGetJobCalls + 1);
-      expect(mockApi.listJobs.mock.calls.length).toBe(initialListCalls + 1);
+      expect(getJobMock.mock.calls.length).toBe(initialGetJobCalls + 1);
+      expect(listJobsMock.mock.calls.length).toBe(initialListCalls + 1);
     });
 
     // Dead event strings previously in DETAIL_REFRESH_EVENT_TYPES do not trigger refreshes.
     act(() => {
-      capturedStreamCallbacks?.onEvent({
+      capturedStreamCallbacks?.onEvent?.({
         event_id: 'ev-5',
         seq: 5,
         worker_id: 'w-1',
@@ -216,13 +216,13 @@ describe('JobsView live Ranks and Refresh sync', () => {
       });
     });
     await new Promise((resolve) => setTimeout(resolve, 220));
-    expect(mockApi.getJob.mock.calls.length).toBe(initialGetJobCalls + 1);
+    expect(getJobMock.mock.calls.length).toBe(initialGetJobCalls + 1);
 
     // Top-right Refresh triggers both immediately.
     fireEvent.click(screen.getByRole('button', { name: 'Refresh training jobs' }));
     await waitFor(() => {
-      expect(mockApi.getJob.mock.calls.length).toBe(initialGetJobCalls + 2);
-      expect(mockApi.listJobs.mock.calls.length).toBe(initialListCalls + 2);
+      expect(getJobMock.mock.calls.length).toBe(initialGetJobCalls + 2);
+      expect(listJobsMock.mock.calls.length).toBe(initialListCalls + 2);
     });
   });
 });

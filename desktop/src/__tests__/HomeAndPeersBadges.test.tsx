@@ -1,30 +1,21 @@
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PeerGpusPanel } from '../components/PeerGpusPanel';
 import { PeersView } from '../components/PeersView';
 import { RecentJobsPanel } from '../components/RecentJobsPanel';
-import { api } from '../services/api';
+import {
+  ClusterSyncProvider,
+  type ClusterSyncAdapter,
+} from '../context/ClusterSyncContext';
 import type {
+  FriendsSnapshot,
+  JobDetail,
   JobSummary,
   PeerGpu,
   TrustedFriend,
   User,
 } from '../types/aether';
 import { resolvePeerStatus } from '../utils/peerStatus';
-
-vi.mock('../services/api', () => ({
-  ApiError: class ApiError extends Error {},
-  api: {
-    getFriendsSnapshot: vi.fn(),
-    getAvailablePeerGpus: vi.fn(),
-    lookupPeerByAetherId: vi.fn(),
-    sendFriendRequest: vi.fn(),
-    acceptFriendRequest: vi.fn(),
-    rejectFriendRequest: vi.fn(),
-    cancelFriendRequest: vi.fn(),
-    unfriend: vi.fn(),
-  },
-}));
 
 afterEach(() => {
   cleanup();
@@ -74,7 +65,28 @@ function makePeerGpu(overrides: Partial<PeerGpu> = {}): PeerGpu {
   };
 }
 
-describe('Unified peer status and Recent Jobs badge hierarchy', () => {
+function makeAdapter(
+  friends: FriendsSnapshot,
+  peerGpus: PeerGpu[],
+): ClusterSyncAdapter {
+  return {
+    listJobs: vi.fn().mockResolvedValue({ sent_jobs: [], received_jobs: [] }),
+    getJob: vi.fn().mockResolvedValue({} as JobDetail),
+    getAllJobEvents: vi.fn().mockResolvedValue({ events: [] }),
+    openJobLogStream: vi.fn(() => () => {}),
+    respondToJob: vi.fn(),
+    stopJob: vi.fn(),
+    getAvailablePeerGpus: vi.fn().mockResolvedValue(peerGpus),
+    getFriendsSnapshot: vi.fn().mockResolvedValue(friends),
+    getMyWorkersRaw: vi.fn().mockResolvedValue({
+      workers: [],
+      heartbeat_timeout_seconds: 30,
+    }),
+    toggleGpuSharing: vi.fn(),
+  };
+}
+
+describe('Unified peer status, Run Job actions, and Recent Jobs badge hierarchy', () => {
   it('computes identical Busy / Ready / Offline status from has_active_job and gpu availability', () => {
     const readyGpu = makePeerGpu({ availability: 'available' });
     const inUseGpu = makePeerGpu({ availability: 'in_use' });
@@ -93,7 +105,7 @@ describe('Unified peer status and Recent Jobs badge hierarchy', () => {
     expect(resolvePeerStatus({ gpu: offlineGpu, friend: activeFriend })).toBe('offline');
   });
 
-  it('shows Busy (never Ready/Available/Online · Shared) across Home PeerGpusPanel and PeersView when friend has a pending or active job', async () => {
+  it('shows Busy (never Ready/Available/Online · Shared) and hides Run Job across Home PeerGpusPanel and PeersView when active', async () => {
     const activeFriend = makeFriend({
       has_active_job: true,
       active_jobs_count: 1,
@@ -118,61 +130,79 @@ describe('Unified peer status and Recent Jobs badge hierarchy', () => {
     expect(screen.getByText('0 ready')).toBeTruthy();
     expect(screen.getByText('Busy')).toBeTruthy();
     expect(screen.queryByText('Available')).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Submit Job' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Run Job' })).toBeNull();
     expect(
       homePanelContainer.querySelector('.peer-status-pill.is-busy'),
     ).not.toBeNull();
     unmountHome();
 
-    vi.mocked(api.getFriendsSnapshot).mockResolvedValue({
-      friends: [activeFriend, offlineFriend],
-      incoming_requests: [],
-      outgoing_requests: [],
-    });
-    vi.mocked(api.getAvailablePeerGpus).mockResolvedValue([gpuAvailable]);
+    const adapter = makeAdapter(
+      {
+        friends: [activeFriend, offlineFriend],
+        incoming_requests: [],
+        outgoing_requests: [],
+      },
+      [gpuAvailable],
+    );
 
-    const { container: peersContainer } = render(<PeersView user={makeUser()} />);
+    const { container: peersContainer } = render(
+      <ClusterSyncProvider user={makeUser()} adapter={adapter} pollIntervalMs={60_000}>
+        <PeersView user={makeUser()} onSubmitJobToWorker={vi.fn()} />
+      </ClusterSyncProvider>,
+    );
 
     const busyBadges = await screen.findAllByText('Busy');
     expect(busyBadges).toHaveLength(1);
     expect(screen.getByText('Offline')).toBeTruthy();
     expect(screen.queryByText('Online · Shared')).toBeNull();
     expect(screen.queryByText('In Use')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Run Job' })).toBeNull();
     expect(
       peersContainer.querySelector('.peer-status-pill.is-busy'),
     ).not.toBeNull();
   });
 
-  it('shows Ready in both Home PeerGpusPanel and PeersView when idle and shared', async () => {
+  it('shows Ready and fires Run Job with worker_id in both Home PeerGpusPanel and PeersView', async () => {
     const idleFriend = makeFriend({ has_active_job: false });
     const gpuAvailable = makePeerGpu({ availability: 'available' });
+    const onRunFromHome = vi.fn();
 
     const { container: homeContainer, unmount: unmountHome } = render(
       <PeerGpusPanel
         peers={[gpuAvailable]}
         friends={[idleFriend]}
-        onSubmitJobToWorker={vi.fn()}
+        onSubmitJobToWorker={onRunFromHome}
       />,
     );
 
     expect(screen.getByText('1 ready')).toBeTruthy();
     expect(screen.getByText('Ready')).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Submit Job' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Run Job' }));
+    expect(onRunFromHome).toHaveBeenCalledWith('worker-rohan');
     expect(
       homeContainer.querySelector('.peer-status-pill.is-ready'),
     ).not.toBeNull();
     unmountHome();
 
-    vi.mocked(api.getFriendsSnapshot).mockResolvedValue({
-      friends: [idleFriend],
-      incoming_requests: [],
-      outgoing_requests: [],
-    });
-    vi.mocked(api.getAvailablePeerGpus).mockResolvedValue([gpuAvailable]);
+    const onRunFromPeers = vi.fn();
+    const adapter = makeAdapter(
+      {
+        friends: [idleFriend],
+        incoming_requests: [],
+        outgoing_requests: [],
+      },
+      [gpuAvailable],
+    );
 
-    const { container: peersContainer } = render(<PeersView user={makeUser()} />);
+    const { container: peersContainer } = render(
+      <ClusterSyncProvider user={makeUser()} adapter={adapter} pollIntervalMs={60_000}>
+        <PeersView user={makeUser()} onSubmitJobToWorker={onRunFromPeers} />
+      </ClusterSyncProvider>,
+    );
     const readyBadges = await screen.findAllByText('Ready');
     expect(readyBadges).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Run Job' }));
+    expect(onRunFromPeers).toHaveBeenCalledWith('worker-rohan');
     expect(
       peersContainer.querySelector('.peer-status-pill.is-ready'),
     ).not.toBeNull();

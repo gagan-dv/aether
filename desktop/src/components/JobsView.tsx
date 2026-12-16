@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -8,26 +8,16 @@ import {
   TerminalSquare,
   X,
 } from 'lucide-react';
-import {
-  ApiError,
-  api,
-  countPendingApprovals,
-  isTerminalJobStatus,
-  mergeJobsUnique,
-} from '../services/api';
-import type {
-  JobArtifact,
-  JobDetail,
-  JobEvent,
-  JobsListSnapshot,
-  JobStreamConnectionState,
-  JobSummary,
-  User,
-} from '../types/aether';
-import { JOB_STATUS_META, formatRelativeTime, isPendingJobStatus } from '../utils/format';
+import { useClusterSync } from '../context/ClusterSyncContext';
+import { api } from '../services/api';
+import { JOB_LIFECYCLE_EVENT_TYPES } from '../services/jobsApi';
+import type { JobArtifact, JobDetail, User } from '../types/aether';
+import { JOB_STATUS_META, formatRelativeTime } from '../utils/format';
 import { trackCardSpotlight } from '../utils/spotlight';
 import { JobDetailPanel } from './JobDetailPanel';
 import { SubmitJobModal } from './SubmitJobModal';
+
+export { JOB_LIFECYCLE_EVENT_TYPES };
 
 interface JobsViewProps {
   user: User;
@@ -35,47 +25,10 @@ interface JobsViewProps {
   preselectedWorkerId: string | null;
   openSubmitOnMount: boolean;
   onConsumeIntent: () => void;
-  onPendingApprovalCountChange: (count: number) => void;
   onNavigateToPeers: () => void;
 }
 
 type JobFilterTab = 'all' | 'sent' | 'received';
-
-const JOBS_POLL_MS = 5000;
-const STREAM_REFRESH_DEBOUNCE_MS = 150;
-
-export const JOB_LIFECYCLE_EVENT_TYPES: ReadonlySet<string> = new Set([
-  'job_created',
-  'upload_verified',
-  'upload_abandoned',
-  'peer_approved',
-  'approval_expired',
-  'job_approved',
-  'job_rejected',
-  'job_claimed',
-  'stop_requested',
-  'kill_switch_stopped',
-  'worker_lost',
-  'rank_completed',
-  'job_completed',
-  'job_failed',
-  'job_stopped',
-]);
-
-function appendOrMergeEvents(prev: JobEvent[], incoming: JobEvent[]): JobEvent[] {
-  if (incoming.length === 0) return prev;
-  if (
-    prev.length > 0 &&
-    incoming.length === 1 &&
-    incoming[0].seq > prev[prev.length - 1].seq
-  ) {
-    return [...prev, incoming[0]];
-  }
-  const bySeq = new Map<number, JobEvent>();
-  for (const item of prev) bySeq.set(item.seq, item);
-  for (const item of incoming) bySeq.set(item.seq, item);
-  return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
-}
 
 export function JobsView({
   user,
@@ -83,27 +36,31 @@ export function JobsView({
   preselectedWorkerId,
   openSubmitOnMount,
   onConsumeIntent,
-  onPendingApprovalCountChange,
   onNavigateToPeers,
 }: JobsViewProps) {
-  const [snapshot, setSnapshot] = useState<JobsListSnapshot | null>(null);
-  const [isLoadingList, setIsLoadingList] = useState(true);
-  const [listError, setListError] = useState<string | null>(null);
+  const {
+    jobsSnapshot: snapshot,
+    allJobs,
+    pendingApprovals,
+    peerGpus,
+    isInitialLoading: isLoadingList,
+    jobsError: listError,
+    selectedJobId,
+    selectJob,
+    jobDetail,
+    events,
+    streamState,
+    isLoadingDetail,
+    jobActionError: actionError,
+    busyJobIds,
+    refreshJobs,
+    refreshSelectedJob,
+    respondToJob,
+    stopJob,
+    registerCreatedJob,
+  } = useClusterSync();
 
   const [filterTab, setFilterTab] = useState<JobFilterTab>('all');
-  const [selectedJobId, setSelectedJobId] = useState<string | null>(
-    requestedJobId,
-  );
-  const [jobDetail, setJobDetail] = useState<JobDetail | null>(null);
-  const [isLoadingDetail, setIsLoadingDetail] = useState(false);
-
-  const [events, setEvents] = useState<JobEvent[]>([]);
-  const [streamState, setStreamState] =
-    useState<JobStreamConnectionState>('closed');
-
-  const [busyJobIds, setBusyJobIds] = useState<Record<string, boolean>>({});
-  const [actionError, setActionError] = useState<string | null>(null);
-
   const [isSubmitModalOpen, setIsSubmitModalOpen] = useState(
     openSubmitOnMount || Boolean(preselectedWorkerId),
   );
@@ -111,25 +68,9 @@ export function JobsView({
     preselectedWorkerId,
   );
 
-  const selectedJobIdRef = useRef<string | null>(selectedJobId);
-  selectedJobIdRef.current = selectedJobId;
-  const mountedRef = useRef(true);
-  const listEpochRef = useRef(0);
-  const detailEpochRef = useRef(0);
-  const busyJobIdsRef = useRef<Set<string>>(new Set());
-  const onPendingCountRef = useRef(onPendingApprovalCountChange);
-  onPendingCountRef.current = onPendingApprovalCountChange;
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
   useEffect(() => {
     if (requestedJobId) {
-      setSelectedJobId(requestedJobId);
+      selectJob(requestedJobId);
     }
     if (openSubmitOnMount || preselectedWorkerId) {
       setModalWorkerId(preselectedWorkerId);
@@ -143,243 +84,21 @@ export function JobsView({
     preselectedWorkerId,
     openSubmitOnMount,
     onConsumeIntent,
+    selectJob,
   ]);
 
-  const refreshJobsList = useCallback(async (initial = false) => {
-    const epoch = ++listEpochRef.current;
-    try {
-      const data = await api.listJobs();
-      if (!mountedRef.current || epoch !== listEpochRef.current) return;
-      setSnapshot(data);
-      setListError(null);
-      onPendingCountRef.current(countPendingApprovals(data));
-
-      setSelectedJobId((prev) => {
-        const merged = mergeJobsUnique(data);
-        const allIds = new Set(merged.map((j) => j.job_id));
-        if (prev && allIds.has(prev)) {
-          return prev;
-        }
-        const firstPending = data.received_jobs.find(
-          (j) => isPendingJobStatus(j.status) && j.approval_decision === 'pending',
-        );
-        if (firstPending) return firstPending.job_id;
-        return merged[0]?.job_id ?? null;
-      });
-    } catch (error) {
-      if (!mountedRef.current || epoch !== listEpochRef.current) return;
-      setListError(
-        error instanceof ApiError
-          ? error.message
-          : 'Unable to load training jobs right now.',
-      );
-    } finally {
-      if (mountedRef.current && initial) {
-        setIsLoadingList(false);
-      }
-    }
-  }, []);
-
+  // Keep a valid job selected when the snapshot loads or the selected job is removed.
   useEffect(() => {
-    void refreshJobsList(true);
-    const intervalId = window.setInterval(() => {
-      void refreshJobsList(false);
-    }, JOBS_POLL_MS);
-    return () => window.clearInterval(intervalId);
-  }, [refreshJobsList]);
-
-  const refreshDetail = useCallback(async (jobId: string, expectedEpoch?: number) => {
-    try {
-      const detail = await api.getJob(jobId);
-      if (
-        !mountedRef.current ||
-        selectedJobIdRef.current !== jobId ||
-        (expectedEpoch !== undefined && expectedEpoch !== detailEpochRef.current)
-      ) {
-        return;
-      }
-      setJobDetail(detail);
-      setActionError(null);
-    } catch {
-      // Preserve last loaded detail cleanly if transient network error occurs.
-    }
-  }, []);
-
-  useEffect(() => {
-    const epoch = ++detailEpochRef.current;
-    if (!selectedJobId) {
-      setJobDetail(null);
-      setEvents([]);
-      setStreamState('closed');
-      setActionError(null);
-      setIsLoadingDetail(false);
+    if (!snapshot || requestedJobId) return;
+    if (selectedJobId && allJobs.some((j) => j.job_id === selectedJobId)) {
       return;
     }
-
-    let active = true;
-    let closeStream: (() => void) | null = null;
-    let refreshTimerId: number | null = null;
-    const abortController = new AbortController();
-
-    const clearPendingRefresh = () => {
-      if (refreshTimerId !== null) {
-        window.clearTimeout(refreshTimerId);
-        refreshTimerId = null;
-      }
-    };
-
-    const runStreamRefresh = () => {
-      clearPendingRefresh();
-      if (!active || epoch !== detailEpochRef.current) return;
-      void refreshDetail(selectedJobId, epoch);
-      void refreshJobsList(false);
-    };
-
-    const scheduleStreamRefresh = () => {
-      if (refreshTimerId !== null) {
-        window.clearTimeout(refreshTimerId);
-      }
-      refreshTimerId = window.setTimeout(runStreamRefresh, STREAM_REFRESH_DEBOUNCE_MS);
-    };
-
-    setActionError(null);
-    setJobDetail(null);
-    setEvents([]);
-    setStreamState('closed');
-    setIsLoadingDetail(true);
-
-    void Promise.all([
-      api.getJob(selectedJobId, abortController.signal),
-      api.getAllJobEvents(selectedJobId, undefined, abortController.signal),
-    ])
-      .then(([detail, feedResult]) => {
-        if (!active || epoch !== detailEpochRef.current) return;
-        setJobDetail(detail);
-        setActionError(null);
-        setEvents((prev) => appendOrMergeEvents(prev, feedResult.events));
-
-        if (!isTerminalJobStatus(detail.status)) {
-          closeStream = api.openJobLogStream(selectedJobId, {
-            onConnectionChange: (state) => {
-              if (active && epoch === detailEpochRef.current) {
-                setStreamState(state);
-                if (state === 'connected') {
-                  setActionError((prev) =>
-                    prev === 'Log stream interrupted; reconnecting...' ? null : prev,
-                  );
-                }
-              }
-            },
-            onEvent: (ev) => {
-              if (!active || epoch !== detailEpochRef.current) return;
-              setEvents((prev) => appendOrMergeEvents(prev, [ev]));
-              if (JOB_LIFECYCLE_EVENT_TYPES.has(ev.event_type)) {
-                scheduleStreamRefresh();
-              }
-            },
-            onStatus: () => {
-              runStreamRefresh();
-            },
-            onError: (message) => {
-              if (active && epoch === detailEpochRef.current) {
-                setActionError(message);
-              }
-            },
-          });
-        } else {
-          setStreamState('closed');
-        }
-      })
-      .catch((error) => {
-        if (!active || epoch !== detailEpochRef.current) return;
-        if (error instanceof DOMException && error.name === 'AbortError') return;
-        setActionError(
-          error instanceof ApiError
-            ? error.message
-            : 'Unable to load job details.',
-        );
-      })
-      .finally(() => {
-        if (active && epoch === detailEpochRef.current) {
-          setIsLoadingDetail(false);
-        }
-      });
-
-    return () => {
-      active = false;
-      clearPendingRefresh();
-      abortController.abort();
-      closeStream?.();
-    };
-  }, [selectedJobId, refreshDetail, refreshJobsList]);
-
-  function markJobBusy(jobId: string, busy: boolean) {
-    if (busy) {
-      busyJobIdsRef.current.add(jobId);
-    } else {
-      busyJobIdsRef.current.delete(jobId);
+    if (pendingApprovals.length > 0) {
+      selectJob(pendingApprovals[0].job_id);
+      return;
     }
-    setBusyJobIds((prev) => {
-      if (busy) return { ...prev, [jobId]: true };
-      const next = { ...prev };
-      delete next[jobId];
-      return next;
-    });
-  }
-
-  async function handleRespond(
-    jobId: string,
-    decision: 'approved' | 'rejected',
-    approvalId?: string,
-  ) {
-    if (busyJobIdsRef.current.has(jobId)) return;
-    setActionError(null);
-    markJobBusy(jobId, true);
-    try {
-      const updated = await api.respondToJob(
-        jobId,
-        decision,
-        approvalId ? { approval_id: approvalId } : undefined,
-      );
-      if (mountedRef.current && selectedJobIdRef.current === jobId) {
-        setJobDetail(updated);
-      }
-      await refreshJobsList(false);
-    } catch (error) {
-      if (!mountedRef.current) return;
-      setActionError(
-        error instanceof ApiError
-          ? error.message
-          : `Unable to ${decision === 'approved' ? 'approve' : 'reject'} job.`,
-      );
-    } finally {
-      if (mountedRef.current) {
-        markJobBusy(jobId, false);
-      }
-    }
-  }
-
-  async function handleStop(jobId: string) {
-    if (busyJobIdsRef.current.has(jobId)) return;
-    setActionError(null);
-    markJobBusy(jobId, true);
-    try {
-      const updated = await api.stopJob(jobId);
-      if (mountedRef.current && selectedJobIdRef.current === jobId) {
-        setJobDetail(updated);
-      }
-      await refreshJobsList(false);
-    } catch (error) {
-      if (!mountedRef.current) return;
-      setActionError(
-        error instanceof ApiError ? error.message : 'Unable to stop job.',
-      );
-    } finally {
-      if (mountedRef.current) {
-        markJobBusy(jobId, false);
-      }
-    }
-  }
+    selectJob(allJobs[0]?.job_id ?? null);
+  }, [snapshot, requestedJobId, selectedJobId, allJobs, pendingApprovals, selectJob]);
 
   async function handleDownloadArtifact(artifact: JobArtifact, signal?: AbortSignal) {
     if (!artifact.download_url) return;
@@ -387,34 +106,15 @@ export function JobsView({
   }
 
   function handleJobCreated(created: JobDetail) {
-    listEpochRef.current += 1;
     setIsSubmitModalOpen(false);
     setModalWorkerId(null);
-    setSelectedJobId(created.job_id);
-    setJobDetail(created);
-    void refreshJobsList(false);
+    registerCreatedJob(created);
   }
 
   const handleRefresh = useCallback(() => {
-    void refreshJobsList(false);
-    const activeJobId = selectedJobIdRef.current;
-    if (activeJobId) {
-      void refreshDetail(activeJobId, detailEpochRef.current);
-    }
-  }, [refreshJobsList, refreshDetail]);
-
-  const allJobs = useMemo<JobSummary[]>(() => {
-    if (!snapshot) return [];
-    return mergeJobsUnique(snapshot);
-  }, [snapshot]);
-
-  const pendingApprovals = useMemo(
-    () =>
-      (snapshot?.received_jobs ?? []).filter(
-        (j) => isPendingJobStatus(j.status) && j.approval_decision === 'pending',
-      ),
-    [snapshot],
-  );
+    void refreshJobs();
+    void refreshSelectedJob();
+  }, [refreshJobs, refreshSelectedJob]);
 
   const visibleJobs = useMemo(() => {
     if (!snapshot) return [];
@@ -512,7 +212,7 @@ export function JobsView({
                   <button
                     type="button"
                     className="approval-row-info"
-                    onClick={() => setSelectedJobId(item.job_id)}
+                    onClick={() => selectJob(item.job_id)}
                   >
                     <div className="approval-row-top">
                       <span className="cell-primary">{item.job_name}</span>
@@ -556,7 +256,7 @@ export function JobsView({
                           ? 'Approve job for execution on your local GPU'
                           : 'Waiting for sender archive upload verification'
                       }
-                      onClick={() => void handleRespond(item.job_id, 'approved')}
+                      onClick={() => void respondToJob(item.job_id, 'approved')}
                     >
                       <Check size={13} strokeWidth={2} aria-hidden="true" />
                       <span>Approve</span>
@@ -565,7 +265,7 @@ export function JobsView({
                       type="button"
                       className="btn-danger-ghost"
                       disabled={rowBusy}
-                      onClick={() => void handleRespond(item.job_id, 'rejected')}
+                      onClick={() => void respondToJob(item.job_id, 'rejected')}
                     >
                       <X size={13} strokeWidth={2} aria-hidden="true" />
                       <span>Reject</span>
@@ -595,7 +295,7 @@ export function JobsView({
                 <button
                   type="button"
                   className="btn-secondary"
-                  onClick={() => void refreshJobsList(true)}
+                  onClick={() => void refreshJobs()}
                 >
                   <RefreshCw size={13} strokeWidth={2} aria-hidden="true" />
                   <span>Retry</span>
@@ -709,7 +409,7 @@ export function JobsView({
                     key={item.job_id}
                     type="button"
                     className={`job-list-row${isSelected ? ' is-selected' : ''}`}
-                    onClick={() => setSelectedJobId(item.job_id)}
+                    onClick={() => selectJob(item.job_id)}
                   >
                     <div className="job-list-row-top">
                       <span className="cell-primary">{item.job_name}</span>
@@ -761,12 +461,12 @@ export function JobsView({
           )}
           actionError={actionError}
           onApprove={(jobId, approvalId) =>
-            void handleRespond(jobId, 'approved', approvalId)
+            void respondToJob(jobId, 'approved', approvalId)
           }
           onReject={(jobId, approvalId) =>
-            void handleRespond(jobId, 'rejected', approvalId)
+            void respondToJob(jobId, 'rejected', approvalId)
           }
-          onStop={(jobId) => void handleStop(jobId)}
+          onStop={(jobId) => void stopJob(jobId)}
           onDownloadArtifact={handleDownloadArtifact}
         />
         </div>
@@ -775,6 +475,7 @@ export function JobsView({
       <SubmitJobModal
         isOpen={isSubmitModalOpen}
         preselectedWorkerId={modalWorkerId}
+        initialPeerGpus={peerGpus}
         onClose={() => {
           setIsSubmitModalOpen(false);
           setModalWorkerId(null);

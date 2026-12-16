@@ -99,6 +99,12 @@
   justify-content: center;
 }
 
+.nav-count-pill.is-peers {
+  background: var(--signal-indigo-dim);
+  border-color: var(--signal-indigo-border);
+  color: var(--signal-indigo-light);
+}
+
 .top-nav-right {
   display: flex;
   align-items: center;

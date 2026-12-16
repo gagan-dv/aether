@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
   Check,
@@ -6,19 +6,16 @@ import {
   ChevronUp,
   Inbox,
   Loader2,
+  Play,
   RefreshCw,
   Search,
   UserPlus,
   Users,
   X,
 } from 'lucide-react';
+import { useClusterSync } from '../context/ClusterSyncContext';
 import { ApiError, api } from '../services/api';
-import type {
-  FriendsSnapshot,
-  PeerGpu,
-  PeerLookupResult,
-  User,
-} from '../types/aether';
+import type { PeerLookupResult, User } from '../types/aether';
 import {
   formatCompactGpuName,
   formatRelativeTime,
@@ -30,6 +27,7 @@ import { PeerStatusBadge } from './PeerStatusBadge';
 
 interface PeersViewProps {
   user: User;
+  onSubmitJobToWorker?: (workerId: string) => void;
 }
 
 const AETHER_ID_REGEX = /^AETH-[A-Z0-9]{4}-[A-Z0-9]{4}$/;
@@ -46,12 +44,15 @@ function clearLookupFriendship(prev: PeerLookupResult): PeerLookupResult {
   };
 }
 
-export function PeersView({ user }: PeersViewProps) {
-  const [snapshot, setSnapshot] = useState<FriendsSnapshot | null>(null);
-  const [peerGpus, setPeerGpus] = useState<PeerGpu[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
-  const [isRefreshing, setIsRefreshing] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
+export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
+  const {
+    friendsSnapshot: snapshot,
+    peerGpus,
+    isInitialLoading: isLoading,
+    isRefreshing,
+    peersError: loadError,
+    refreshPeers,
+  } = useClusterSync();
 
   const [lookupInput, setLookupInput] = useState('');
   const [lookupError, setLookupError] = useState<string | null>(null);
@@ -65,42 +66,12 @@ export function PeersView({ user }: PeersViewProps) {
   const [confirmUnfriendId, setConfirmUnfriendId] = useState<string | null>(null);
   const [outgoingExpanded, setOutgoingExpanded] = useState(false);
 
-  const loadSeqRef = useRef(0);
   const lookupSeqRef = useRef(0);
   const lookupBusyRef = useRef(false);
   const inFlightIdsRef = useRef<Set<string>>(new Set());
 
-  const loadFriends = useCallback(async (showSkeleton = false) => {
-    const seq = ++loadSeqRef.current;
-    if (showSkeleton) {
-      setIsLoading(true);
-    } else {
-      setIsRefreshing(true);
-    }
-    setLoadError(null);
-    try {
-      const [data, livePeerGpus] = await Promise.all([
-        api.getFriendsSnapshot(),
-        api.getAvailablePeerGpus().catch(() => [] as PeerGpu[]),
-      ]);
-      if (seq !== loadSeqRef.current) return;
-      setSnapshot(data);
-      setPeerGpus(livePeerGpus);
-      setActionError(null);
-    } catch (error) {
-      if (seq !== loadSeqRef.current) return;
-      setLoadError(getErrorMessage(error, 'Unable to load peers right now.'));
-    } finally {
-      if (seq === loadSeqRef.current) {
-        setIsLoading(false);
-        setIsRefreshing(false);
-      }
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadFriends();
-  }, [loadFriends]);
+  const loadFriends = (showRefreshing = false) =>
+    refreshPeers({ showRefreshing });
 
   function setItemBusy(id: string, busy: boolean) {
     if (busy) {
@@ -391,7 +362,7 @@ export function PeersView({ user }: PeersViewProps) {
           <button
             type="button"
             className="btn-secondary header-refresh-btn"
-            onClick={() => void loadFriends(false)}
+            onClick={() => void loadFriends(true)}
             disabled={isRefreshing}
             aria-label="Refresh peers and GPUs"
           >
@@ -617,16 +588,30 @@ export function PeersView({ user }: PeersViewProps) {
                               </button>
                             </>
                           ) : (
-                            <button
-                              type="button"
-                              className="btn-danger-ghost"
-                              disabled={isBusy}
-                              onClick={() =>
-                                setConfirmUnfriendId(friend.friendship_id)
-                              }
-                            >
-                              Unfriend
-                            </button>
+                            <>
+                              {peerStatus === 'ready' && liveGpu && onSubmitJobToWorker ? (
+                                <button
+                                  type="button"
+                                  className="btn-indigo-sm peer-run-job-btn"
+                                  disabled={isBusy}
+                                  title={`Run job on ${liveGpu.worker_name}`}
+                                  onClick={() => onSubmitJobToWorker(liveGpu.worker_id)}
+                                >
+                                  <Play size={11} strokeWidth={2.2} aria-hidden="true" />
+                                  <span>Run Job</span>
+                                </button>
+                              ) : null}
+                              <button
+                                type="button"
+                                className="btn-danger-ghost"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  setConfirmUnfriendId(friend.friendship_id)
+                                }
+                              >
+                                Unfriend
+                              </button>
+                            </>
                           )}
                         </div>
                       </div>

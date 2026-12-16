@@ -1,4 +1,4 @@
-import { ServerOff } from 'lucide-react';
+import { Play, ServerOff } from 'lucide-react';
 import type { PeerGpu, TrustedFriend } from '../types/aether';
 import { formatVramMb } from '../utils/format';
 import { indexFriendsByAetherId, resolvePeerStatus } from '../utils/peerStatus';
@@ -64,9 +64,10 @@ export function PeerGpusList({
                     type="button"
                     className="btn-indigo-sm panel-action-stub"
                     onClick={() => onSubmitJobToWorker(peer.worker_id)}
-                    title={`Submit training job to ${peer.worker_name}`}
+                    title={`Run job on ${peer.worker_name}`}
                   >
-                    Submit Job
+                    <Play size={11} strokeWidth={2.2} aria-hidden="true" />
+                    <span>Run Job</span>
                   </button>
                 ) : null}
               </div>

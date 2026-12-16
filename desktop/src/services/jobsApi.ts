@@ -49,6 +49,24 @@ export function isTerminalJobStatus(status: JobStatus): boolean {
   return TERMINAL_JOB_STATUSES.has(status);
 }
 
+export const JOB_LIFECYCLE_EVENT_TYPES: ReadonlySet<string> = new Set([
+  'job_created',
+  'upload_verified',
+  'upload_abandoned',
+  'peer_approved',
+  'approval_expired',
+  'job_approved',
+  'job_rejected',
+  'job_claimed',
+  'stop_requested',
+  'kill_switch_stopped',
+  'worker_lost',
+  'rank_completed',
+  'job_completed',
+  'job_failed',
+  'job_stopped',
+]);
+
 export const jobsApi = {
   /**
    * Lists sent and received training jobs via GET /api/v1/jobs.

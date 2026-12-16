@@ -76,11 +76,6 @@ export function SettingsView({
 
   useEffect(() => {
     void onRefreshLocalWorker?.();
-    if (!onRefreshLocalWorker) return;
-    const intervalId = window.setInterval(() => {
-      void onRefreshLocalWorker();
-    }, 5000);
-    return () => window.clearInterval(intervalId);
   }, [onRefreshLocalWorker]);
 
   async function handleNameSubmit(event: FormEvent<HTMLFormElement>) {

@@ -6,39 +6,149 @@ import { PeersView } from './components/PeersView';
 import { RegisterView } from './components/RegisterView';
 import { SettingsView } from './components/SettingsView';
 import { TopNavBar } from './components/TopNavBar';
+import { ClusterSyncProvider, useClusterSync } from './context/ClusterSyncContext';
 import {
   api,
-  countPendingApprovals,
   getApiBaseUrl,
   resetApiBaseUrl,
   setApiBaseUrl,
   setUnauthorizedHandler,
 } from './services/api';
-import type {
-  ActiveNavId,
-  AppScreen,
-  AuthResponse,
-  LocalWorkerSummary,
-  User,
-} from './types/aether';
+import type { ActiveNavId, AppScreen, AuthResponse, User } from './types/aether';
 import type { ManagedWorkerStatus } from './vite-env';
 
-const BADGE_POLL_MS = 10000;
 const WORKER_STATUS_POLL_MS = 3000;
+
+interface AuthenticatedShellProps {
+  user: User;
+  activeNav: ActiveNavId;
+  onSelectNav: (nav: ActiveNavId) => void;
+  onLogout: () => void;
+  isLoggingOut: boolean;
+  managedWorkerStatus: ManagedWorkerStatus | null;
+  workerActionBusy: boolean;
+  onStartManagedWorker: (onStarted: () => void) => Promise<void>;
+  onStopManagedWorker: (onStopped: () => void) => Promise<void>;
+  requestedJobId: string | null;
+  preselectedWorkerId: string | null;
+  openSubmitOnMount: boolean;
+  onOpenJob: (jobId: string) => void;
+  onOpenNewJob: (workerId?: string | null) => void;
+  onConsumeJobIntent: () => void;
+  onSwitchServerUrl: (nextUrl: string | null) => Promise<void>;
+  onUserUpdated: (user: User) => void;
+}
+
+function AuthenticatedShell({
+  user,
+  activeNav,
+  onSelectNav,
+  onLogout,
+  isLoggingOut,
+  managedWorkerStatus,
+  workerActionBusy,
+  onStartManagedWorker,
+  onStopManagedWorker,
+  requestedJobId,
+  preselectedWorkerId,
+  openSubmitOnMount,
+  onOpenJob,
+  onOpenNewJob,
+  onConsumeJobIntent,
+  onSwitchServerUrl,
+  onUserUpdated,
+}: AuthenticatedShellProps) {
+  const {
+    pendingApprovalCount,
+    incomingFriendRequestCount,
+    localWorker,
+    refreshLocalWorker,
+  } = useClusterSync();
+
+  const handleStart = useCallback(
+    () =>
+      onStartManagedWorker(() => {
+        window.setTimeout(() => void refreshLocalWorker(), 600);
+        window.setTimeout(() => void refreshLocalWorker(), 1800);
+      }),
+    [onStartManagedWorker, refreshLocalWorker],
+  );
+
+  const handleStop = useCallback(
+    () =>
+      onStopManagedWorker(() => {
+        void refreshLocalWorker();
+      }),
+    [onStopManagedWorker, refreshLocalWorker],
+  );
+
+  return (
+    <div className="app-shell">
+      <TopNavBar
+        user={user}
+        activeNav={activeNav}
+        pendingApprovalCount={pendingApprovalCount}
+        incomingFriendRequestCount={incomingFriendRequestCount}
+        onSelectNav={onSelectNav}
+        onLogout={onLogout}
+        isLoggingOut={isLoggingOut}
+      />
+      <div className="workspace-frame">
+        <div className="workspace-inner">
+          {activeNav === 'peers' ? (
+            <PeersView
+              user={user}
+              onSubmitJobToWorker={(workerId) => onOpenNewJob(workerId)}
+            />
+          ) : activeNav === 'jobs' ? (
+            <JobsView
+              user={user}
+              requestedJobId={requestedJobId}
+              preselectedWorkerId={preselectedWorkerId}
+              openSubmitOnMount={openSubmitOnMount}
+              onConsumeIntent={onConsumeJobIntent}
+              onNavigateToPeers={() => onSelectNav('peers')}
+            />
+          ) : activeNav === 'settings' ? (
+            <SettingsView
+              user={user}
+              localWorker={localWorker}
+              managedWorkerStatus={managedWorkerStatus}
+              workerActionBusy={workerActionBusy}
+              onStartManagedWorker={handleStart}
+              onStopManagedWorker={handleStop}
+              onRefreshLocalWorker={refreshLocalWorker}
+              onSwitchServerUrl={onSwitchServerUrl}
+              onUserUpdated={onUserUpdated}
+            />
+          ) : (
+            <HomeView
+              user={user}
+              managedWorkerStatus={managedWorkerStatus}
+              workerActionBusy={workerActionBusy}
+              onStartManagedWorker={handleStart}
+              onStopManagedWorker={handleStop}
+              onSelectJob={onOpenJob}
+              onNewJob={() => onOpenNewJob(null)}
+              onSubmitJobToWorker={(workerId) => onOpenNewJob(workerId)}
+              onOpenPeers={() => onSelectNav('peers')}
+            />
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 export function App() {
   const [screen, setScreen] = useState<AppScreen>('login');
   const [activeNav, setActiveNav] = useState<ActiveNavId>('home');
   const [user, setUser] = useState<User | null>(null);
-  const [localWorker, setLocalWorker] = useState<LocalWorkerSummary | null>(
-    null,
-  );
   const [managedWorkerStatus, setManagedWorkerStatus] =
     useState<ManagedWorkerStatus | null>(null);
   const [workerActionBusy, setWorkerActionBusy] = useState(false);
   const [isHydrating, setIsHydrating] = useState(true);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
-  const [pendingApprovalCount, setPendingApprovalCount] = useState(0);
   const [requestedJobId, setRequestedJobId] = useState<string | null>(null);
   const [preselectedWorkerId, setPreselectedWorkerId] = useState<string | null>(
     null,
@@ -47,22 +157,11 @@ export function App() {
 
   const resetSessionState = useCallback(() => {
     setUser(null);
-    setLocalWorker(null);
-    setPendingApprovalCount(0);
     setRequestedJobId(null);
     setPreselectedWorkerId(null);
     setOpenSubmitOnMount(false);
     setActiveNav('home');
     setScreen('login');
-  }, []);
-
-  const refreshLocalWorker = useCallback(async () => {
-    try {
-      const worker = await api.getMyLocalWorker();
-      setLocalWorker(worker);
-    } catch {
-      // Preserve last known local worker state on transient poll failures.
-    }
   }, []);
 
   const syncManagedWorkerStatus = useCallback(async () => {
@@ -76,40 +175,45 @@ export function App() {
     }
   }, []);
 
-  const handleStartManagedWorker = useCallback(async () => {
-    const startFn = window.aetherWorker?.start;
-    const accessToken = api.getAccessToken();
-    if (!startFn || !accessToken || workerActionBusy) {
-      return;
-    }
-    setWorkerActionBusy(true);
-    try {
-      const next = await startFn({
-        apiUrl: getApiBaseUrl(),
-        accessToken,
-      });
-      setManagedWorkerStatus(next);
-      window.setTimeout(() => void refreshLocalWorker(), 600);
-      window.setTimeout(() => void refreshLocalWorker(), 1800);
-    } finally {
-      setWorkerActionBusy(false);
-    }
-  }, [workerActionBusy, refreshLocalWorker]);
+  const handleStartManagedWorker = useCallback(
+    async (onStarted: () => void) => {
+      const startFn = window.aetherWorker?.start;
+      const accessToken = api.getAccessToken();
+      if (!startFn || !accessToken || workerActionBusy) {
+        return;
+      }
+      setWorkerActionBusy(true);
+      try {
+        const next = await startFn({
+          apiUrl: getApiBaseUrl(),
+          accessToken,
+        });
+        setManagedWorkerStatus(next);
+        onStarted();
+      } finally {
+        setWorkerActionBusy(false);
+      }
+    },
+    [workerActionBusy],
+  );
 
-  const handleStopManagedWorker = useCallback(async () => {
-    const stopFn = window.aetherWorker?.stop;
-    if (!stopFn || workerActionBusy) {
-      return;
-    }
-    setWorkerActionBusy(true);
-    try {
-      const next = await stopFn();
-      setManagedWorkerStatus(next);
-      void refreshLocalWorker();
-    } finally {
-      setWorkerActionBusy(false);
-    }
-  }, [workerActionBusy, refreshLocalWorker]);
+  const handleStopManagedWorker = useCallback(
+    async (onStopped: () => void) => {
+      const stopFn = window.aetherWorker?.stop;
+      if (!stopFn || workerActionBusy) {
+        return;
+      }
+      setWorkerActionBusy(true);
+      try {
+        const next = await stopFn();
+        setManagedWorkerStatus(next);
+        onStopped();
+      } finally {
+        setWorkerActionBusy(false);
+      }
+    },
+    [workerActionBusy],
+  );
 
   useEffect(() => {
     void syncManagedWorkerStatus();
@@ -136,12 +240,6 @@ export function App() {
         if (active && existing) {
           setUser(existing.user);
           setScreen('home');
-          void api
-            .getMyLocalWorker()
-            .then((worker) => {
-              if (active) setLocalWorker(worker);
-            })
-            .catch(() => undefined);
         }
       } finally {
         if (active) {
@@ -162,41 +260,13 @@ export function App() {
     });
   }, [resetSessionState]);
 
-  useEffect(() => {
-    if (screen !== 'home' || !user || (activeNav !== 'peers' && activeNav !== 'settings')) {
-      return;
-    }
-    let active = true;
-    async function syncPendingBadge() {
-      try {
-        const snapshot = await api.listJobs();
-        if (active) {
-          setPendingApprovalCount(countPendingApprovals(snapshot));
-        }
-      } catch {
-        // Keep last badge count if poll fails transiently.
-      }
-    }
-    void syncPendingBadge();
-    const intervalId = window.setInterval(() => {
-      void syncPendingBadge();
-    }, BADGE_POLL_MS);
-    return () => {
-      active = false;
-      window.clearInterval(intervalId);
-    };
-  }, [screen, user, activeNav]);
-
   function handleAuthenticated(auth: AuthResponse) {
     setUser(auth.user);
-    setLocalWorker(null);
-    setPendingApprovalCount(0);
     setRequestedJobId(null);
     setPreselectedWorkerId(null);
     setOpenSubmitOnMount(false);
     setActiveNav('home');
     setScreen('home');
-    void refreshLocalWorker();
     void syncManagedWorkerStatus();
   }
 
@@ -261,58 +331,31 @@ export function App() {
 
   if (screen === 'home' && user) {
     return (
-      <div className="app-shell">
-        <TopNavBar
+      <ClusterSyncProvider
+        key={user.id}
+        user={user}
+        onOpenJob={handleOpenJob}
+      >
+        <AuthenticatedShell
           user={user}
           activeNav={activeNav}
-          pendingApprovalCount={pendingApprovalCount}
           onSelectNav={setActiveNav}
           onLogout={() => void handleLogout()}
           isLoggingOut={isLoggingOut}
+          managedWorkerStatus={managedWorkerStatus}
+          workerActionBusy={workerActionBusy}
+          onStartManagedWorker={handleStartManagedWorker}
+          onStopManagedWorker={handleStopManagedWorker}
+          requestedJobId={requestedJobId}
+          preselectedWorkerId={preselectedWorkerId}
+          openSubmitOnMount={openSubmitOnMount}
+          onOpenJob={handleOpenJob}
+          onOpenNewJob={handleOpenNewJob}
+          onConsumeJobIntent={handleConsumeJobIntent}
+          onSwitchServerUrl={handleSwitchServerUrl}
+          onUserUpdated={setUser}
         />
-        <div className="workspace-frame">
-          <div className="workspace-inner">
-            {activeNav === 'peers' ? (
-              <PeersView user={user} />
-            ) : activeNav === 'jobs' ? (
-              <JobsView
-                user={user}
-                requestedJobId={requestedJobId}
-                preselectedWorkerId={preselectedWorkerId}
-                openSubmitOnMount={openSubmitOnMount}
-                onConsumeIntent={handleConsumeJobIntent}
-                onPendingApprovalCountChange={setPendingApprovalCount}
-                onNavigateToPeers={() => setActiveNav('peers')}
-              />
-            ) : activeNav === 'settings' ? (
-              <SettingsView
-                user={user}
-                localWorker={localWorker}
-                managedWorkerStatus={managedWorkerStatus}
-                workerActionBusy={workerActionBusy}
-                onStartManagedWorker={handleStartManagedWorker}
-                onStopManagedWorker={handleStopManagedWorker}
-                onRefreshLocalWorker={refreshLocalWorker}
-                onSwitchServerUrl={handleSwitchServerUrl}
-                onUserUpdated={setUser}
-              />
-            ) : (
-              <HomeView
-                user={user}
-                managedWorkerStatus={managedWorkerStatus}
-                workerActionBusy={workerActionBusy}
-                onStartManagedWorker={handleStartManagedWorker}
-                onStopManagedWorker={handleStopManagedWorker}
-                onSelectJob={handleOpenJob}
-                onNewJob={() => handleOpenNewJob(null)}
-                onSubmitJobToWorker={(workerId) => handleOpenNewJob(workerId)}
-                onOpenPeers={() => setActiveNav('peers')}
-                onPendingApprovalCountChange={setPendingApprovalCount}
-              />
-            )}
-          </div>
-        </div>
-      </div>
+      </ClusterSyncProvider>
     );
   }
 
