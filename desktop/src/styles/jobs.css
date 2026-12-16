@@ -35,9 +35,9 @@
   border-radius: var(--radius-sm);
   border-bottom: 1px solid var(--border-subtle);
   transition:
-    background var(--duration-fast) var(--ease-hover),
+    background-color var(--duration-fast) var(--ease-hover),
     box-shadow var(--duration-fast) var(--ease-hover),
-    transform var(--duration-fast) var(--ease-out);
+    transform var(--duration-press) var(--ease-out);
 }
 
 .approval-row:last-child {
@@ -135,7 +135,12 @@
   gap: 6px;
   transition:
     background-color var(--duration-fast) var(--ease-hover),
-    color var(--duration-fast) var(--ease-hover);
+    color var(--duration-fast) var(--ease-hover),
+    transform var(--duration-press) var(--ease-out);
+}
+
+.jobs-filter-tab:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 .jobs-filter-tab.is-active {
@@ -146,6 +151,7 @@
 
 .tab-count {
   font-size: 12px;
+  font-variant-numeric: tabular-nums;
   color: var(--text-muted);
 }
 
@@ -177,10 +183,14 @@
   flex-direction: column;
   gap: 6px;
   transition:
-    background var(--duration-fast) var(--ease-hover),
+    background-color var(--duration-fast) var(--ease-hover),
     border-color var(--duration-fast) var(--ease-hover),
     box-shadow var(--duration-fast) var(--ease-hover),
-    transform var(--duration-fast) var(--ease-out);
+    transform var(--duration-press) var(--ease-out);
+}
+
+.job-list-row:active:not(:disabled) {
+  transform: scale(0.99);
 }
 
 .job-list-row.is-selected {
@@ -350,6 +360,7 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+  font-variant-numeric: tabular-nums;
 }
 
 .timing-cell:first-child {
@@ -645,7 +656,12 @@
   white-space: nowrap;
   transition:
     background-color var(--duration-fast) var(--ease-hover),
-    color var(--duration-fast) var(--ease-hover);
+    color var(--duration-fast) var(--ease-hover),
+    transform var(--duration-press) var(--ease-out);
+}
+
+.rank-filter-pill:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 .rank-filter-pill.is-active {
@@ -741,6 +757,15 @@
   color: var(--text-secondary);
   font-size: 12px;
   cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-hover),
+    border-color var(--duration-fast) var(--ease-hover),
+    color var(--duration-fast) var(--ease-hover),
+    transform var(--duration-press) var(--ease-out);
+}
+
+.code-file-pill:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 .code-file-pill.is-active {

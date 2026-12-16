@@ -48,6 +48,7 @@ const STAGE_LABEL: Record<Exclude<SubmitStage, 'idle'>, string> = {
 };
 
 const MAX_DDP_WORKERS = 8;
+const MODAL_EXIT_MS = 160;
 
 export function SubmitJobModal({
   isOpen,
@@ -76,6 +77,8 @@ export function SubmitJobModal({
   const [stage, setStage] = useState<SubmitStage>('idle');
   const [formError, setFormError] = useState<string | null>(null);
 
+  const [isClosing, setIsClosing] = useState(false);
+  const closeTimerRef = useRef<number | null>(null);
   const isSubmittingRef = useRef(false);
   const draftJobRef = useRef<{ signature: string; created: CreateJobResponse } | null>(null);
 
@@ -163,11 +166,42 @@ export function SubmitJobModal({
     };
   }, [isOpen, preselectedWorkerId, resetModalForm]);
 
+  useEffect(() => {
+    if (!isOpen) {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+      setIsClosing(false);
+    }
+  }, [isOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+      }
+    };
+  }, []);
+
   const handleRequestClose = useCallback(() => {
-    if (isBusy || isSubmittingRef.current) return;
-    resetModalForm();
-    onClose();
-  }, [isBusy, onClose, resetModalForm]);
+    if (isBusy || isSubmittingRef.current || isClosing) return;
+    const reduceMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    if (reduceMotion) {
+      resetModalForm();
+      onClose();
+      return;
+    }
+    setIsClosing(true);
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null;
+      setIsClosing(false);
+      resetModalForm();
+      onClose();
+    }, MODAL_EXIT_MS);
+  }, [isBusy, isClosing, onClose, resetModalForm]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -347,7 +381,7 @@ export function SubmitJobModal({
 
   return (
     <div
-      className="modal-backdrop"
+      className={`modal-backdrop${isClosing ? ' is-exiting' : ''}`}
       role="presentation"
       onClick={(e) => {
         if (e.target === e.currentTarget) {
@@ -356,7 +390,7 @@ export function SubmitJobModal({
       }}
     >
       <section
-        className="modal-dialog"
+        className={`modal-dialog${isClosing ? ' is-exiting' : ''}`}
         role="dialog"
         aria-modal="true"
         aria-labelledby="submit-job-modal-title"

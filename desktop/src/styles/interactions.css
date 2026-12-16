@@ -41,7 +41,7 @@
   .btn-sage:hover:not(:disabled)::after,
   .btn-sage-sm:hover:not(:disabled)::after {
     transform: translateX(260%) skewX(-20deg);
-    transition: transform 420ms var(--ease-out);
+    transition: transform 260ms var(--ease-out);
   }
 
   .btn-secondary:hover:not(:disabled) {
@@ -155,6 +155,11 @@
     border-color: var(--border-strong);
     color: var(--text-primary);
   }
+
+  .lan-discovery-pill:hover:not(:disabled) {
+    border-color: var(--signal-sage);
+    background-color: rgba(80, 250, 123, 0.24);
+  }
 }
 
 
@@ -163,28 +168,46 @@
     animation: none;
   }
 
+  /* Strip transform-based motion while keeping subtle opacity/color transitions for state clarity. */
   .issued-panel,
   .modal-dialog,
   .modal-backdrop,
+  .strip-switch-thumb {
+    transform: none;
+    transition: opacity 150ms ease, background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+  }
+
+  .modal-dialog.is-exiting {
+    transform: none;
+  }
+
   .bento-card::after,
   .auth-plate::after,
   .modal-dialog::after {
-    transform: none;
-    transition: none;
+    transition: opacity 150ms ease;
   }
 
   @starting-style {
     .issued-panel,
     .modal-dialog,
     .modal-backdrop {
-      opacity: 1;
+      opacity: 0;
       transform: none;
     }
   }
 
   .top-nav-tab,
-  .top-nav-logout-btn {
-    transition: none;
+  .top-nav-logout-btn,
+  .copy-pill-btn,
+  .copy-btn-fixed,
+  .strip-switch-btn,
+  .modal-close-btn,
+  .mode-segment-btn,
+  .jobs-filter-tab,
+  .rank-filter-pill,
+  .code-file-pill,
+  .lan-discovery-pill {
+    transition: opacity 150ms ease, background-color 150ms ease, border-color 150ms ease, color 150ms ease;
   }
 
   .btn-primary::after,
@@ -211,6 +234,16 @@
   .btn-secondary:active:not(:disabled),
   .copy-btn-fixed:active,
   .copy-pill-btn:active,
+  .top-nav-tab:active:not(:disabled),
+  .top-nav-logout-btn:active:not(:disabled),
+  .strip-switch-btn:active:not(:disabled),
+  .modal-close-btn:active:not(:disabled),
+  .mode-segment-btn:active:not(:disabled),
+  .jobs-filter-tab:active:not(:disabled),
+  .rank-filter-pill:active:not(:disabled),
+  .code-file-pill:active:not(:disabled),
+  .lan-discovery-pill:active:not(:disabled),
+  .outgoing-toggle-header:active,
   .btn-sage:active:not(:disabled),
   .btn-sage-sm:active:not(:disabled),
   .btn-danger-ghost:active:not(:disabled),
@@ -218,7 +251,9 @@
   .btn-ghost-sm:active:not(:disabled),
   .peer-spotlight-row:hover,
   .recent-job-row-btn:hover:not(:disabled),
+  .recent-job-row-btn:active:not(:disabled),
   .job-list-row:not(.is-selected):hover,
+  .job-list-row:active:not(:disabled),
   .approval-row:not(.is-selected):hover {
     transform: none;
   }

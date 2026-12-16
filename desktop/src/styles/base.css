@@ -200,7 +200,7 @@ a {
     box-shadow var(--duration-fast) var(--ease-hover),
     border-color var(--duration-fast) var(--ease-hover),
     opacity var(--duration-fast) var(--ease-hover),
-    transform var(--duration-fast) var(--ease-out);
+    transform var(--duration-press) var(--ease-out);
 }
 
 .btn-primary {
@@ -265,9 +265,9 @@ a {
   box-shadow: inset 0 1px 0 var(--border-specular);
   transition:
     border-color var(--duration-fast) var(--ease-hover),
-    background var(--duration-fast) var(--ease-hover),
+    background-color var(--duration-fast) var(--ease-hover),
     box-shadow var(--duration-fast) var(--ease-hover),
-    transform var(--duration-fast) var(--ease-out);
+    transform var(--duration-press) var(--ease-out);
 }
 
 .btn-secondary:active:not(:disabled) {

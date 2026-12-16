@@ -65,7 +65,11 @@
     background-color var(--duration-fast) var(--ease-hover),
     border-color var(--duration-fast) var(--ease-hover),
     color var(--duration-fast) var(--ease-hover),
-    transform var(--duration-fast) var(--ease-out);
+    transform var(--duration-press) var(--ease-out);
+}
+
+.top-nav-tab:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 .top-nav-tab.is-active {
@@ -89,6 +93,7 @@
   color: var(--signal-amber-bright);
   font-size: 12px;
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -141,7 +146,7 @@
     background-color var(--duration-fast) var(--ease-hover),
     color var(--duration-fast) var(--ease-hover),
     border-color var(--duration-fast) var(--ease-hover),
-    transform var(--duration-fast) var(--ease-out);
+    transform var(--duration-press) var(--ease-out);
 }
 
 .copy-pill-btn:active {
@@ -173,7 +178,11 @@
     background-color var(--duration-fast) var(--ease-hover),
     border-color var(--duration-fast) var(--ease-hover),
     color var(--duration-fast) var(--ease-hover),
-    transform var(--duration-fast) var(--ease-out);
+    transform var(--duration-press) var(--ease-out);
+}
+
+.top-nav-logout-btn:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 /* Main Workspace + Radial-Masked Technical Dot-Grid Backdrop */

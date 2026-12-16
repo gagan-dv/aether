@@ -599,7 +599,7 @@ select.field-input {
     background-color var(--duration-fast) var(--ease-hover),
     border-color var(--duration-fast) var(--ease-hover),
     color var(--duration-fast) var(--ease-hover),
-    transform var(--duration-fast) var(--ease-out);
+    transform var(--duration-press) var(--ease-out);
 }
 
 .copy-btn-fixed:active {

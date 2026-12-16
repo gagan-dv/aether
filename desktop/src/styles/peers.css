@@ -179,7 +179,7 @@
     border-color var(--duration-fast) var(--ease-hover),
     box-shadow var(--duration-fast) var(--ease-hover),
     opacity var(--duration-fast) var(--ease-hover),
-    transform var(--duration-fast) var(--ease-out);
+    transform var(--duration-press) var(--ease-out);
 }
 
 .btn-sage {
@@ -225,7 +225,7 @@
     background-color var(--duration-fast) var(--ease-hover),
     border-color var(--duration-fast) var(--ease-hover),
     opacity var(--duration-fast) var(--ease-hover),
-    transform var(--duration-fast) var(--ease-out);
+    transform var(--duration-press) var(--ease-out);
 }
 
 .btn-danger-ghost:active:not(:disabled) {
@@ -255,7 +255,7 @@
   transition:
     background-color var(--duration-fast) var(--ease-hover),
     opacity var(--duration-fast) var(--ease-hover),
-    transform var(--duration-fast) var(--ease-out);
+    transform var(--duration-press) var(--ease-out);
 }
 
 .btn-danger-solid:active:not(:disabled) {
@@ -286,7 +286,7 @@
     color var(--duration-fast) var(--ease-hover),
     border-color var(--duration-fast) var(--ease-hover),
     opacity var(--duration-fast) var(--ease-hover),
-    transform var(--duration-fast) var(--ease-out);
+    transform var(--duration-press) var(--ease-out);
 }
 
 .btn-ghost-sm:active:not(:disabled) {
@@ -356,8 +356,8 @@
   border-radius: var(--radius-sm);
   border-bottom: 1px solid var(--border-subtle);
   transition:
-    background var(--duration-fast) var(--ease-hover),
-    transform var(--duration-fast) var(--ease-out);
+    background-color var(--duration-fast) var(--ease-hover),
+    transform var(--duration-press) var(--ease-out);
 }
 
 .peer-list-row:last-child {
@@ -459,7 +459,13 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  transition: background-color var(--duration-fast) var(--ease-hover);
+  transition:
+    background-color var(--duration-fast) var(--ease-hover),
+    transform var(--duration-press) var(--ease-out);
+}
+
+.outgoing-toggle-header:active {
+  transform: scale(0.99);
 }
 
 .outgoing-cancel-btn {

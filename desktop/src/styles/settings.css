@@ -205,11 +205,14 @@
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
+  transition:
+    border-color var(--duration-fast) var(--ease-hover),
+    background-color var(--duration-fast) var(--ease-hover),
+    transform var(--duration-press) var(--ease-out);
 }
 
-.lan-discovery-pill:hover:not(:disabled) {
-  border-color: var(--signal-sage);
-  background: rgba(80, 250, 123, 0.24);
+.lan-discovery-pill:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 .lan-scan-btn {
