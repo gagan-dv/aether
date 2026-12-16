@@ -1,285 +1,198 @@
-import { Cpu, Network } from 'lucide-react';
-import type {
-  LocalGpuTelemetry,
-  PeerGpu,
-  TrustedFriend,
-  User,
-} from '../types/aether';
+import type { LocalGpuTelemetry, PeerGpu, TrustedFriend, User } from '../types/aether';
 import { formatCompactGpuName } from '../utils/format';
 import { resolvePeerStatus, selectFriendPeerGpu } from '../utils/peerStatus';
-import { trackCardSpotlight } from '../utils/spotlight';
 
 interface ClusterTopologyCardProps {
   user: User;
   localGpu: LocalGpuTelemetry;
   friends: TrustedFriend[];
   peerGpus: PeerGpu[];
-  onOpenPeers: () => void;
 }
 
-interface TopologyPeerNode {
+interface OrbitNode {
   key: string;
-  name: string;
-  gpuLabel: string;
-  statusTone: 'is-online' | 'is-busy' | 'is-offline';
+  label: string;
+  sublabel: string;
+  cx: number;
+  cy: number;
+  ctrlX: number;
+  ctrlY: number;
+  tone: 'ready' | 'busy' | 'offline' | 'ghost';
 }
 
-type OrbitalSlot = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
+const ORBIT_SLOTS = [
+  { cx: 140, cy: 100, ctrlX: 222, ctrlY: 168 },
+  { cx: 140, cy: 264, ctrlX: 232, ctrlY: 204 },
+  { cx: 500, cy: 100, ctrlX: 418, ctrlY: 168 },
+  { cx: 500, cy: 264, ctrlX: 408, ctrlY: 204 },
+] as const;
 
-const MAX_VISIBLE_ORBIT_PEERS = 4;
+const CENTER_X = 320;
+const CENTER_Y = 182;
 
-const SLOT_COORDS: Record<
-  OrbitalSlot,
-  {
-    anchorX: number;
-    anchorY: number;
-    ctrl1X: number;
-    ctrl1Y: number;
-    ctrl2X: number;
-    ctrl2Y: number;
-  }
-> = {
-  'top-left': {
-    anchorX: 118,
-    anchorY: 58,
-    ctrl1X: 170,
-    ctrl1Y: 86,
-    ctrl2X: 142,
-    ctrl2Y: 64,
-  },
-  'top-right': {
-    anchorX: 262,
-    anchorY: 58,
-    ctrl1X: 210,
-    ctrl1Y: 86,
-    ctrl2X: 238,
-    ctrl2Y: 64,
-  },
-  'bottom-left': {
-    anchorX: 118,
-    anchorY: 160,
-    ctrl1X: 170,
-    ctrl1Y: 132,
-    ctrl2X: 142,
-    ctrl2Y: 154,
-  },
-  'bottom-right': {
-    anchorX: 262,
-    anchorY: 160,
-    ctrl1X: 210,
-    ctrl1Y: 132,
-    ctrl2X: 238,
-    ctrl2Y: 154,
-  },
-};
-
-function selectOrbitalSlots(count: number): OrbitalSlot[] {
-  if (count <= 1) return ['top-left'];
-  if (count === 2) return ['top-left', 'bottom-right'];
-  if (count === 3) return ['top-left', 'top-right', 'bottom-left'];
-  return ['top-left', 'top-right', 'bottom-left', 'bottom-right'];
-}
-
+/**
+ * Animated Dracula-palette orbital SVG mesh showing Local Node and peer nodes.
+ */
 export function ClusterTopologyCard({
   user,
   localGpu,
   friends,
   peerGpus,
-  onOpenPeers,
 }: ClusterTopologyCardProps) {
-  const combinedNodes: TopologyPeerNode[] = [];
-  const coveredAetherIds = new Set<string>();
+  const combined: Array<{
+    key: string;
+    label: string;
+    sublabel: string;
+    tone: 'ready' | 'busy' | 'offline';
+  }> = [];
+  const covered = new Set<string>();
 
   for (const friend of friends) {
     const liveGpu = selectFriendPeerGpu(peerGpus, friend.aether_id);
-    coveredAetherIds.add(friend.aether_id);
-    const peerState = resolvePeerStatus({ gpu: liveGpu, friend });
-    const statusTone: TopologyPeerNode['statusTone'] =
-      peerState === 'ready'
-        ? 'is-online'
-        : peerState === 'busy'
-          ? 'is-busy'
-          : 'is-offline';
-
-    combinedNodes.push({
+    covered.add(friend.aether_id);
+    const state = resolvePeerStatus({ gpu: liveGpu, friend });
+    combined.push({
       key: friend.friendship_id,
-      name: friend.name,
-      gpuLabel: liveGpu
-        ? formatCompactGpuName(liveGpu.gpu_name)
-        : peerState === 'busy'
-          ? 'Busy'
-          : 'Offline',
-      statusTone,
+      label: friend.name,
+      sublabel: liveGpu ? formatCompactGpuName(liveGpu.gpu_name) : state === 'busy' ? 'Busy' : 'Offline',
+      tone: state === 'ready' ? 'ready' : state === 'busy' ? 'busy' : 'offline',
     });
   }
 
   for (const gpu of peerGpus) {
-    if (coveredAetherIds.has(gpu.owner_aether_id)) continue;
-    const peerState = resolvePeerStatus({ gpu });
-    combinedNodes.push({
+    if (covered.has(gpu.owner_aether_id)) continue;
+    const state = resolvePeerStatus({ gpu });
+    combined.push({
       key: gpu.id,
-      name: gpu.worker_name,
-      gpuLabel: formatCompactGpuName(gpu.gpu_name),
-      statusTone:
-        peerState === 'ready'
-          ? 'is-online'
-          : peerState === 'busy'
-            ? 'is-busy'
-            : 'is-offline',
+      label: gpu.owner_name,
+      sublabel: formatCompactGpuName(gpu.gpu_name),
+      tone: state === 'ready' ? 'ready' : state === 'busy' ? 'busy' : 'offline',
     });
   }
 
-  const sortedNodes = [...combinedNodes].sort((a, b) => {
-    const rank = { 'is-online': 0, 'is-busy': 1, 'is-offline': 2 };
-    return rank[a.statusTone] - rank[b.statusTone];
+  const ordered = [...combined].sort((a, b) => {
+    const rank = { ready: 0, busy: 1, offline: 2 };
+    return rank[a.tone] - rank[b.tone];
   });
 
-  const visibleNodes = sortedNodes.slice(0, MAX_VISIBLE_ORBIT_PEERS);
-  const hiddenCount = Math.max(0, sortedNodes.length - visibleNodes.length);
-  const onlineCount = sortedNodes.filter(
-    (n) => n.statusTone !== 'is-offline',
-  ).length;
-  const busyCount = sortedNodes.filter((n) => n.statusTone === 'is-busy').length;
-  const washClass =
-    busyCount > 0 ? ' is-wash-indigo' : onlineCount > 0 ? ' is-wash-emerald' : '';
-
-  const slots = selectOrbitalSlots(visibleNodes.length);
-  const placedNodes = visibleNodes.map((node, index) => ({
-    node,
-    slot: slots[index],
-  }));
+  const nodes: OrbitNode[] = ORBIT_SLOTS.map((slot, idx) => {
+    const peer = ordered[idx];
+    if (peer) {
+      return {
+        ...slot,
+        key: peer.key,
+        label: peer.label,
+        sublabel: peer.sublabel,
+        tone: peer.tone,
+      };
+    }
+    return {
+      ...slot,
+      key: `ghost-${idx}`,
+      label: `PEER-0${idx + 1}`,
+      sublabel: '',
+      tone: 'ghost',
+    };
+  });
 
   const localOnline = localGpu.worker_status !== 'offline';
   const localTone = !localOnline
-    ? 'is-offline'
+    ? 'offline'
     : localGpu.sharing_enabled
-      ? 'is-armed'
-      : 'is-standby';
+      ? 'ready'
+      : 'paused';
+  const localTitle = localGpu.worker_id ? 'Local Node' : user.node_label;
 
   return (
-    <section
-      className={`panel-card bento-card topology-card${washClass}`}
-      onMouseMove={trackCardSpotlight}
-      aria-label="Live peer cluster topology"
-    >
-      <div className="panel-header">
-        <div className="panel-title-group">
-          <h2 className="panel-title">Topology</h2>
-          <span className="panel-count mono-data">
-            {sortedNodes.length === 0
-              ? '0'
-              : `${onlineCount}/${sortedNodes.length} online`}
-          </span>
-        </div>
+    <div className="peer-mesh-stage" role="img" aria-label="Peer network orbital mesh">
+      <svg
+        className="peer-mesh-svg"
+        viewBox="0 0 640 364"
+        preserveAspectRatio="xMidYMid meet"
+        aria-hidden="true"
+      >
+        <defs>
+          <radialGradient id="mesh-hub-glow" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stopColor="#8BE9FD" stopOpacity="0.28" />
+            <stop offset="48%" stopColor="#BD93F9" stopOpacity="0.1" />
+            <stop offset="100%" stopColor="#282A36" stopOpacity="0" />
+          </radialGradient>
+        </defs>
 
-        <button
-          type="button"
-          className="btn-secondary panel-action-stub"
-          onClick={onOpenPeers}
-        >
-          Peers
-        </button>
-      </div>
+        {/* Concentric Dracula Cyan orbital rings */}
+        <circle cx={CENTER_X} cy={CENTER_Y} r="172" className="mesh-orbit-ring is-outer" />
+        <circle cx={CENTER_X} cy={CENTER_Y} r="126" className="mesh-orbit-ring" />
+        <circle cx={CENTER_X} cy={CENTER_Y} r="78" className="mesh-orbit-ring is-inner" />
+        <circle cx={CENTER_X} cy={CENTER_Y} r="110" fill="url(#mesh-hub-glow)" />
 
-      <div className="panel-body topology-body">
-        {visibleNodes.length === 0 ? (
-          <div className="empty-state topology-empty">
-            <div className="empty-icon-frame">
-              <Network size={18} strokeWidth={1.75} aria-hidden="true" />
-            </div>
-            <p className="empty-title">No peers in mesh</p>
-          </div>
-        ) : (
-          <>
-            <div className="topology-stage">
-              <svg
-                className="topology-lines"
-                viewBox="0 0 380 218"
-                preserveAspectRatio="none"
-                aria-hidden="true"
+        {/* Subtle axes */}
+        <line x1="60" y1={CENTER_Y} x2="580" y2={CENTER_Y} className="mesh-axis" />
+        <line x1={CENTER_X} y1="14" x2={CENTER_X} y2="350" className="mesh-axis" />
+
+        {/* Curved orbital links & animated pulses */}
+        {nodes.map((node, idx) => {
+          const pathD = `M ${CENTER_X} ${CENTER_Y} Q ${node.ctrlX} ${node.ctrlY} ${node.cx} ${node.cy}`;
+          const isPulseActive = node.tone === 'ready' || node.tone === 'busy' || node.tone === 'ghost';
+          return (
+            <g key={`link-${node.key}`}>
+              <path d={pathD} className={`mesh-link is-${node.tone}`} />
+              {isPulseActive ? (
+                <path
+                  d={pathD}
+                  className={`mesh-link-pulse is-${node.tone}`}
+                  style={{
+                    animationDuration: `${(3.6 + idx * 0.45).toFixed(2)}s`,
+                    animationDelay: `${(-idx * 0.8).toFixed(2)}s`,
+                  }}
+                />
+              ) : null}
+            </g>
+          );
+        })}
+
+        {/* Peer orbital nodes */}
+        {nodes.map((node) => (
+          <g key={node.key} className={`mesh-peer-node is-${node.tone}`}>
+            <circle cx={node.cx} cy={node.cy} r="28" className="mesh-node-ring-outer" />
+            <circle cx={node.cx} cy={node.cy} r="18" className="mesh-node-ring-inner" />
+            <circle cx={node.cx} cy={node.cy} r="6.5" className="mesh-node-core" />
+            <text
+              x={node.cx}
+              y={node.cy + 46}
+              textAnchor="middle"
+              className="mesh-node-label"
+            >
+              {node.label}
+            </text>
+            {node.sublabel ? (
+              <text
+                x={node.cx}
+                y={node.cy + 62}
+                textAnchor="middle"
+                className="mesh-node-sublabel"
               >
-                <circle cx="190" cy="109" r="46" className="topology-orbit-ring" />
-                <circle cx="190" cy="109" r="78" className="topology-orbit-ring" />
-                <circle cx="190" cy="109" r="112" className="topology-orbit-ring is-outer" />
-                <line x1="16" y1="109" x2="364" y2="109" className="topology-axis-line" />
-                <line x1="190" y1="8" x2="190" y2="210" className="topology-axis-line" />
-
-                {placedNodes.map(({ node, slot }) => {
-                  const coords = SLOT_COORDS[slot];
-                  const pathD = `M 190 109 C ${coords.ctrl1X} ${coords.ctrl1Y}, ${coords.ctrl2X} ${coords.ctrl2Y}, ${coords.anchorX} ${coords.anchorY}`;
-                  const isLive = node.statusTone !== 'is-offline';
-
-                  return (
-                    <g key={node.key}>
-                      <path
-                        d={pathD}
-                        className={`topology-edge ${node.statusTone}`}
-                      />
-                      {isLive ? (
-                        <path
-                          d={pathD}
-                          className={`topology-edge-flow ${node.statusTone}`}
-                        />
-                      ) : null}
-                      <circle
-                        cx={coords.anchorX}
-                        cy={coords.anchorY}
-                        r="3"
-                        className={`topology-edge-dot ${node.statusTone}`}
-                      />
-                    </g>
-                  );
-                })}
-              </svg>
-
-              {placedNodes.map(({ node, slot }) => (
-                <div
-                  key={node.key}
-                  className={`topology-peer-pill ${node.statusTone} slot-${slot}`}
-                >
-                  <span
-                    className={`topology-dot ${node.statusTone}`}
-                    aria-hidden="true"
-                  />
-                  <div className="topology-peer-copy">
-                    <span className="topology-peer-name">{node.name}</span>
-                    <span
-                      className={`topology-peer-gpu${
-                        node.statusTone !== 'is-offline' ? ' mono-data' : ''
-                      }`}
-                    >
-                      {node.gpuLabel}
-                    </span>
-                  </div>
-                </div>
-              ))}
-
-              <div className={`topology-hub-node ${localTone}`}>
-                <div className="topology-hub-badge">
-                  <Cpu size={15} strokeWidth={1.85} aria-hidden="true" />
-                </div>
-                <span className="topology-hub-name mono-data">
-                  {localGpu.worker_id ? localGpu.worker_name : user.node_label}
-                </span>
-                <span className="topology-hub-sub">
-                  {localGpu.sharing_enabled && localOnline
-                    ? 'Armed'
-                    : localOnline
-                      ? 'Local Hub'
-                      : 'Offline'}
-                </span>
-              </div>
-            </div>
-
-            {hiddenCount > 0 ? (
-              <div className="topology-overflow-note mono-data">
-                +{hiddenCount} additional accepted peer
-                {hiddenCount === 1 ? '' : 's'}
-              </div>
+                {node.sublabel}
+              </text>
             ) : null}
-          </>
-        )}
-      </div>
-    </section>
+          </g>
+        ))}
+
+        {/* Local Node center hub */}
+        <g className={`mesh-hub-node is-${localTone}`}>
+          <circle cx={CENTER_X} cy={CENTER_Y} r="36" className="mesh-hub-ring-outer" />
+          <circle cx={CENTER_X} cy={CENTER_Y} r="25" className="mesh-hub-ring-mid" />
+          <circle cx={CENTER_X} cy={CENTER_Y} r="15" className="mesh-hub-fill" />
+          <circle cx={CENTER_X} cy={CENTER_Y} r="6.5" className="mesh-hub-core" />
+          <text
+            x={CENTER_X}
+            y={CENTER_Y + 56}
+            textAnchor="middle"
+            className="mesh-hub-label"
+          >
+            {localTitle}
+          </text>
+        </g>
+      </svg>
+    </div>
   );
 }

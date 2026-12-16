@@ -42,6 +42,25 @@ interface JobsViewProps {
 type JobFilterTab = 'all' | 'sent' | 'received';
 
 const JOBS_POLL_MS = 5000;
+const STREAM_REFRESH_DEBOUNCE_MS = 150;
+
+export const JOB_LIFECYCLE_EVENT_TYPES: ReadonlySet<string> = new Set([
+  'job_created',
+  'upload_verified',
+  'upload_abandoned',
+  'peer_approved',
+  'approval_expired',
+  'job_approved',
+  'job_rejected',
+  'job_claimed',
+  'stop_requested',
+  'kill_switch_stopped',
+  'worker_lost',
+  'rank_completed',
+  'job_completed',
+  'job_failed',
+  'job_stopped',
+]);
 
 function appendOrMergeEvents(prev: JobEvent[], incoming: JobEvent[]): JobEvent[] {
   if (incoming.length === 0) return prev;
@@ -199,7 +218,29 @@ export function JobsView({
 
     let active = true;
     let closeStream: (() => void) | null = null;
+    let refreshTimerId: number | null = null;
     const abortController = new AbortController();
+
+    const clearPendingRefresh = () => {
+      if (refreshTimerId !== null) {
+        window.clearTimeout(refreshTimerId);
+        refreshTimerId = null;
+      }
+    };
+
+    const runStreamRefresh = () => {
+      clearPendingRefresh();
+      if (!active || epoch !== detailEpochRef.current) return;
+      void refreshDetail(selectedJobId, epoch);
+      void refreshJobsList(false);
+    };
+
+    const scheduleStreamRefresh = () => {
+      if (refreshTimerId !== null) {
+        window.clearTimeout(refreshTimerId);
+      }
+      refreshTimerId = window.setTimeout(runStreamRefresh, STREAM_REFRESH_DEBOUNCE_MS);
+    };
 
     setActionError(null);
     setJobDetail(null);
@@ -232,11 +273,12 @@ export function JobsView({
             onEvent: (ev) => {
               if (!active || epoch !== detailEpochRef.current) return;
               setEvents((prev) => appendOrMergeEvents(prev, [ev]));
+              if (JOB_LIFECYCLE_EVENT_TYPES.has(ev.event_type)) {
+                scheduleStreamRefresh();
+              }
             },
             onStatus: () => {
-              if (!active || epoch !== detailEpochRef.current) return;
-              void refreshDetail(selectedJobId, epoch);
-              void refreshJobsList(false);
+              runStreamRefresh();
             },
             onError: (message) => {
               if (active && epoch === detailEpochRef.current) {
@@ -265,6 +307,7 @@ export function JobsView({
 
     return () => {
       active = false;
+      clearPendingRefresh();
       abortController.abort();
       closeStream?.();
     };
@@ -352,6 +395,14 @@ export function JobsView({
     void refreshJobsList(false);
   }
 
+  const handleRefresh = useCallback(() => {
+    void refreshJobsList(false);
+    const activeJobId = selectedJobIdRef.current;
+    if (activeJobId) {
+      void refreshDetail(activeJobId, detailEpochRef.current);
+    }
+  }, [refreshJobsList, refreshDetail]);
+
   const allJobs = useMemo<JobSummary[]>(() => {
     if (!snapshot) return [];
     return mergeJobsUnique(snapshot);
@@ -397,7 +448,7 @@ export function JobsView({
           <button
             type="button"
             className="btn-secondary header-refresh-btn jobs-refresh-btn"
-            onClick={() => void refreshJobsList(false)}
+            onClick={handleRefresh}
             aria-label="Refresh training jobs"
           >
             <RefreshCw size={13} strokeWidth={1.75} aria-hidden="true" />
@@ -529,10 +580,6 @@ export function JobsView({
 
       {!isLoadingList && allJobs.length === 0 ? (
         <div className="jobs-empty-shell bento-matrix-shell">
-          <span className="bento-crosshair is-top-left" aria-hidden="true" />
-          <span className="bento-crosshair is-top-right" aria-hidden="true" />
-          <span className="bento-crosshair is-bottom-left" aria-hidden="true" />
-          <span className="bento-crosshair is-bottom-right" aria-hidden="true" />
           <section
             className="panel-card bento-card jobs-empty-card"
             onMouseMove={trackCardSpotlight}
@@ -584,10 +631,6 @@ export function JobsView({
         </div>
       ) : (
         <div className="jobs-workbench bento-matrix-shell">
-        <span className="bento-crosshair is-top-left" aria-hidden="true" />
-        <span className="bento-crosshair is-top-right" aria-hidden="true" />
-        <span className="bento-crosshair is-bottom-left" aria-hidden="true" />
-        <span className="bento-crosshair is-bottom-right" aria-hidden="true" />
         <section
           className="panel-card bento-card jobs-list-card"
           onMouseMove={trackCardSpotlight}

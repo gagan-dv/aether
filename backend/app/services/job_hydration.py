@@ -12,6 +12,7 @@ from app.models.artifact import Artifact
 from app.models.gpu_device import GpuDevice
 from app.models.job import Job
 from app.models.job_approval import JobApproval
+from app.models.job_event import JobEvent
 from app.models.job_worker import JobWorker
 from app.models.user import User
 from app.models.worker import Worker
@@ -21,10 +22,14 @@ from app.schemas.jobs import (
     DdpBackend,
     JobApprovalResponse,
     JobDetailResponse,
+    JobEventItemResponse,
+    JobEventsFeedResponse,
     JobListItemResponse,
+    JobsListResponse,
     JobWorkerResponse,
     PhaseTimingsPayload,
 )
+from app.services.job_validation import JobServiceError
 from app.services.storage_service import StorageService
 
 
@@ -410,4 +415,168 @@ async def load_job_detail(
         artifacts,
         storage=storage,
         include_download_urls=include_download_urls,
+    )
+
+
+async def get_job_for_participant(
+    db: AsyncSession,
+    job_id: UUID,
+    user_id: UUID,
+    *,
+    for_update: bool = False,
+) -> tuple[Job, JobApproval | None]:
+    """Load a job verifying the caller is sender or an assigned approver."""
+    stmt = select(Job).where(Job.job_id == job_id)
+    if for_update:
+        stmt = stmt.with_for_update()
+    job = await db.scalar(stmt)
+    if job is None:
+        raise JobServiceError(status_code=404, message="Training job not found.", code="JOB_NOT_FOUND")
+
+    approval_stmt = (
+        select(JobApproval)
+        .where(JobApproval.job_id == job.job_id)
+        .order_by(JobApproval.approval_id.asc())
+    )
+    if for_update:
+        approval_stmt = approval_stmt.with_for_update()
+    approvals = list((await db.scalars(approval_stmt)).all())
+
+    caller_approval = next((a for a in approvals if a.approver_user_id == user_id), None)
+    if job.sender_user_id != user_id and caller_approval is None:
+        raise JobServiceError(
+            status_code=403,
+            message="You are not authorized to access this job.",
+            code="FORBIDDEN",
+        )
+    return job, caller_approval or (approvals[0] if approvals else None)
+
+
+async def list_jobs_for_user(db: AsyncSession, current_user: User) -> JobsListResponse:
+    """List sent and received jobs for the authenticated user, newest first."""
+    viewer_id = current_user.user_id
+    sent_rows = list(
+        (
+            await db.scalars(
+                select(Job)
+                .where(Job.sender_user_id == viewer_id)
+                .order_by(Job.created_at.desc())
+            )
+        ).all()
+    )
+    raw_received = list(
+        (
+            await db.scalars(
+                select(Job)
+                .join(JobApproval, JobApproval.job_id == Job.job_id)
+                .where(JobApproval.approver_user_id == viewer_id)
+                .order_by(Job.created_at.desc())
+            )
+        ).all()
+    )
+    received_rows: list[Job] = []
+    seen_received: set[UUID] = set()
+    for row in raw_received:
+        if row.job_id not in seen_received:
+            seen_received.add(row.job_id)
+            received_rows.append(row)
+
+    combined = {j.job_id: j for j in [*sent_rows, *received_rows]}
+    ctx_map = await hydrate_jobs_map(db, list(combined.values()), viewer_user_id=viewer_id)
+    return JobsListResponse(
+        sent_jobs=[to_job_list_item(job, ctx_map[job.job_id]) for job in sent_rows],
+        received_jobs=[to_job_list_item(job, ctx_map[job.job_id]) for job in received_rows],
+    )
+
+
+async def get_job_detail(
+    db: AsyncSession,
+    current_user: User,
+    job_id: UUID,
+    *,
+    storage: StorageService,
+    include_download_urls: bool = True,
+) -> JobDetailResponse:
+    """Return full job detail + presigned download URLs for authorized sender or approver."""
+    viewer_id = current_user.user_id
+    job, _approval = await get_job_for_participant(db, job_id, viewer_id)
+    return await load_job_detail(
+        db,
+        job,
+        storage=storage,
+        include_download_urls=include_download_urls,
+        viewer_user_id=viewer_id,
+    )
+
+
+async def list_job_events_feed(
+    db: AsyncSession,
+    current_user: User,
+    job_id: UUID,
+    *,
+    after_event_id: UUID | None = None,
+    limit: int = 200,
+) -> JobEventsFeedResponse:
+    """Cursor-paginated chronological log and event stream for job sender or approver."""
+    job, _approval = await get_job_for_participant(db, job_id, current_user.user_id)
+
+    after_seq = 0
+    if after_event_id is not None:
+        cursor_seq = await db.scalar(
+            select(JobEvent.seq).where(
+                JobEvent.job_id == job.job_id,
+                JobEvent.event_id == after_event_id,
+            )
+        )
+        if cursor_seq is None:
+            raise JobServiceError(
+                status_code=404,
+                message="Cursor after_event_id not found for this job.",
+                code="CURSOR_NOT_FOUND",
+            )
+        after_seq = int(cursor_seq)
+
+    rank_rows = (
+        await db.execute(
+            select(JobWorker.worker_id, JobWorker.worker_rank).where(
+                JobWorker.job_id == job.job_id
+            )
+        )
+    ).all()
+    rank_by_worker_id = {wid: int(rank) for wid, rank in rank_rows}
+
+    rows = list(
+        (
+            await db.scalars(
+                select(JobEvent)
+                .where(JobEvent.job_id == job.job_id, JobEvent.seq > after_seq)
+                .order_by(JobEvent.seq.asc())
+                .limit(limit + 1)
+            )
+        ).all()
+    )
+    has_more = len(rows) > limit
+    page_rows = rows[:limit]
+
+    items = [
+        JobEventItemResponse(
+            event_id=str(ev.event_id),
+            seq=ev.seq,
+            worker_id=str(ev.worker_id) if ev.worker_id is not None else None,
+            worker_rank=(
+                rank_by_worker_id.get(ev.worker_id) if ev.worker_id is not None else None
+            ),
+            event_type=ev.event_type,
+            message=ev.message,
+            created_at=ev.created_at,
+        )
+        for ev in page_rows
+    ]
+    next_cursor = items[-1].event_id if items else (str(after_event_id) if after_event_id else None)
+    return JobEventsFeedResponse(
+        job_id=str(job.job_id),
+        job_status=job.status,  # type: ignore[arg-type]
+        events=items,
+        has_more=has_more,
+        next_after_event_id=next_cursor,
     )

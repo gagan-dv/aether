@@ -13,6 +13,9 @@ import docker
 from docker.errors import APIError, NotFound
 import pytest
 
+from deps_staging import build_deps_container_spec, ensure_pip_wheel_cache_dir
+import docker_launcher
+from docker_launcher import build_distributed_env, build_train_container_spec, resolve_interface_for_host
 from runner import (
     ContainerJobRunner,
     InsufficientVramError,
@@ -791,3 +794,159 @@ def test_distributed_container_env_and_network_policy(tmp_path: Path) -> None:
     assert parsed.api_url == "http://10.0.0.2:8000"
     assert parsed.advertised_host == "100.64.0.10"
     assert parsed.ddp_interface == "tailscale0"
+
+
+def test_resolve_interface_for_host_and_ddp_pinning(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        docker_launcher.subprocess,
+        "run",
+        lambda *_args, **_kwargs: MagicMock(
+            returncode=0,
+            stdout=(
+                '[{"ifname":"lo","addr_info":[{"local":"127.0.0.1"}]},'
+                '{"ifname":"docker0","addr_info":[{"local":"172.17.0.1"}]},'
+                '{"ifname":"br-abc123","addr_info":[{"local":"172.18.0.1"}]},'
+                '{"ifname":"wlp3s0","addr_info":[{"local":"192.168.1.42"}]},'
+                '{"ifname":"tailscale0","addr_info":[{"local":"100.64.0.10"}]}]'
+            ),
+        ),
+    )
+    assert resolve_interface_for_host("100.64.0.10") == "tailscale0"
+    assert resolve_interface_for_host("192.168.1.42") == "wlp3s0"
+    assert resolve_interface_for_host("127.0.0.1") is None
+    assert resolve_interface_for_host("172.17.0.1") is None
+    assert resolve_interface_for_host("172.18.0.1") is None
+
+    # Auto-resolved interface pins both GLOO and NCCL alongside NCCL_IB_DISABLE=1.
+    env = build_distributed_env(
+        world_size=2,
+        worker_rank=0,
+        master_addr="100.64.0.10",
+        master_port=29500,
+        ddp_backend="auto",
+        ddp_interface=None,
+        advertise_host="100.64.0.10",
+    )
+    assert env["NCCL_SOCKET_IFNAME"] == "tailscale0"
+    assert env["GLOO_SOCKET_IFNAME"] == "tailscale0"
+    assert env["NCCL_IB_DISABLE"] == "1"
+
+    from agent import parse_args
+
+    parsed_auto = parse_args(["--api-url", "http://100.64.0.1:8000", "--advertise-host", "100.64.0.10"])
+    assert parsed_auto.ddp_interface == "tailscale0"
+
+    parsed_override = parse_args(
+        ["--api-url", "http://100.64.0.1:8000", "--advertise-host", "100.64.0.10", "--ddp-interface", "eth0"]
+    )
+    assert parsed_override.ddp_interface == "eth0"
+
+    # Real _list_host_interface_ips skips lo and docker/bridge/veth entries.
+    monkeypatch.undo()
+    real_ifaces = docker_launcher._list_host_interface_ips()
+    assert all(not docker_launcher._is_virtual_or_loopback_interface(name) for name, _ in real_ifaces)
+
+
+def test_persistent_pip_wheel_cache_spec_and_offline_reuse(tmp_path: Path) -> None:
+    cache_dir = tmp_path / "pip-wheels"
+    ensured = ensure_pip_wheel_cache_dir(cache_dir, user="10001:10001")
+    assert ensured == cache_dir.resolve()
+    assert ensured.is_dir()
+
+    symlink_cache = tmp_path / "pip-wheels-link"
+    symlink_cache.symlink_to(cache_dir)
+    with pytest.raises(RunnerError, match="symlink"):
+        ensure_pip_wheel_cache_dir(symlink_cache, user="10001:10001")
+
+    input_dir = tmp_path / "in"
+    deps_dir = tmp_path / "deps"
+    out_dir = tmp_path / "out"
+    input_dir.mkdir()
+    deps_dir.mkdir()
+    out_dir.mkdir()
+
+    stage1 = build_deps_container_spec(
+        image="aether-trainer:latest",
+        container_name="deps-spec-check",
+        req_rel="requirements.txt",
+        input_dir=input_dir,
+        deps_dir=deps_dir,
+        pip_cache_dir=ensured,
+        user="10001:10001",
+        tmpfs_size="256m",
+        mem_limit="2g",
+        nano_cpus=2_000_000_000,
+        pids_limit=128,
+        labels={"aether.managed": "true"},
+    )
+    assert stage1["environment"]["PIP_CACHE_DIR"] == "/pip-cache"
+    assert "PIP_NO_CACHE_DIR" not in stage1["environment"]
+    assert stage1["volumes"][str(ensured)] == {"bind": "/pip-cache", "mode": "rw"}
+
+    stage2 = build_train_container_spec(
+        image="aether-trainer:latest",
+        container_name="train-spec-check",
+        entry_rel="train.py",
+        command_args=(),
+        input_dir=input_dir,
+        output_dir=out_dir,
+        deps_dir=deps_dir,
+        gpu_index=0,
+        training_mode="single",
+        ddp_env={},
+        extra_env={},
+        user="10001:10001",
+        tmpfs_size="256m",
+        mem_limit="4g",
+        nano_cpus=4_000_000_000,
+        pids_limit=64,
+        shm_size="512m",
+        labels={"aether.managed": "true"},
+    )
+    assert stage2["network_mode"] == "none"
+    assert stage2["volumes"][str(deps_dir)] == {"bind": "/workspace/deps", "mode": "ro"}
+    assert str(ensured) not in stage2["volumes"]
+
+    # Real 2-run cache warm -> offline cache hit verification
+    src = tmp_path / "job_src"
+    src.mkdir()
+    (src / "requirements.txt").write_text("einops==0.8.0\n", encoding="utf-8")
+    (src / "train.py").write_text("import einops\nprint(f'EINOPS_OK={einops.__version__}')\n", encoding="utf-8")
+
+    runner = ContainerJobRunner(config=RunnerConfig(pip_cache_dir=cache_dir))
+    first_setup: list[str] = []
+    res1 = runner.run(
+        JobRunConfig(
+            job_id="wheel-cache-warm",
+            entry_file="train.py",
+            source_dir=src,
+            requirements_file="requirements.txt",
+            run_safety_scan=False,
+            timeout_seconds=90.0,
+        ),
+        on_setup_log=first_setup.append,
+    )
+    assert res1.status == "completed", f"err={res1.error_message} setup={first_setup} logs={res1.logs}"
+    assert any("Downloading" in line for line in first_setup), f"Expected initial download, got: {first_setup}"
+    assert list((cache_dir / "wheels").glob("einops-*.whl"))
+
+    second_setup: list[str] = []
+    res2 = runner.run(
+        JobRunConfig(
+            job_id="wheel-cache-hit",
+            entry_file="train.py",
+            source_dir=src,
+            requirements_file="requirements.txt",
+            run_safety_scan=False,
+            timeout_seconds=90.0,
+        ),
+        on_setup_log=second_setup.append,
+    )
+    assert res2.status == "completed", f"err={res2.error_message} setup={second_setup} logs={res2.logs}"
+    assert any("Cache hit: installing" in line and "offline" in line for line in second_setup), (
+        f"Expected offline cache hit log, got: {second_setup}"
+    )
+    assert _list_aether_containers("wheel-cache-warm") == []
+    assert _list_aether_containers("wheel-cache-hit") == []
+    # Clean UID-10001 files created inside tmp_path cache dir so pytest tmp cleanup succeeds.
+    ContainerJobRunner.remove_tree_safe(cache_dir)

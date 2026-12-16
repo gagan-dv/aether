@@ -538,10 +538,6 @@ export function PeersView({ user }: PeersViewProps) {
         </section>
       ) : (
         <div className="peers-panels bento-matrix-shell">
-          <span className="bento-crosshair is-top-left" aria-hidden="true" />
-          <span className="bento-crosshair is-top-right" aria-hidden="true" />
-          <span className="bento-crosshair is-bottom-left" aria-hidden="true" />
-          <span className="bento-crosshair is-bottom-right" aria-hidden="true" />
           <section
             className="panel-card bento-card peers-friends-card"
             onMouseMove={trackCardSpotlight}

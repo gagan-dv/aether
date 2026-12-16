@@ -11,11 +11,8 @@ from app.models.gpu_device import GpuDevice
 from app.models.job_worker import JobWorker
 from app.models.user import User
 from app.models.worker import Worker
-from app.services.job_lifecycle import (
-    cleanup_job_prefixes,
-    reconcile_worker_jobs_on_lifecycle,
-    stop_active_jobs_for_worker,
-)
+from app.services.job_state_machine import job_transaction
+from app.services.job_validation import is_worker_online
 from app.services.storage_service import StorageService
 from app.schemas.workers import (
     AvailablePeerGpuResponse,
@@ -32,17 +29,6 @@ from app.schemas.workers import (
 
 class WorkerServiceError(AppServiceError):
     """Domain error raised during worker registration, heartbeats, and sharing updates."""
-
-
-def is_worker_online(
-    worker: Worker,
-    now: datetime,
-    timeout_seconds: int,
-) -> bool:
-    """Return True only when a worker's DB status is online and heartbeat is fresh."""
-    if worker.status != "online" or worker.last_seen is None:
-        return False
-    return (now - worker.last_seen) <= timedelta(seconds=timeout_seconds)
 
 
 def _to_gpu_response(
@@ -213,14 +199,12 @@ async def register_worker(
             existing.advertised_host = payload.advertised_host or "127.0.0.1"
             existing.ddp_interface = payload.ddp_interface
             gpus = await _sync_registered_gpus(db, existing, payload)
-            prefixes_to_clean = await reconcile_worker_jobs_on_lifecycle(
-                db,
-                existing,
-                now=now,
-                reason="Worker re-registered before previous job finished.",
-            )
-            await db.commit()
-            await cleanup_job_prefixes(storage, prefixes_to_clean)
+            async with job_transaction(db, storage) as tx:
+                await tx.reconcile_worker_jobs(
+                    existing,
+                    now=now,
+                    reason="Worker re-registered before previous job finished.",
+                )
             await db.refresh(existing)
             for gpu in gpus:
                 await db.refresh(gpu)
@@ -310,27 +294,23 @@ async def record_worker_heartbeat(
         if update_item.temperature_c is not None:
             target_gpu.temperature_c = update_item.temperature_c
 
-    prefixes_to_clean: list[str] = []
-    if payload.status == "offline":
-        prefixes_to_clean = await reconcile_worker_jobs_on_lifecycle(
-            db,
-            worker,
-            now=now,
-            reason="Worker disconnected cleanly while job execution was incomplete.",
-        )
-
-    cancelling_rows = list(
-        (
-            await db.scalars(
-                select(JobWorker).where(
-                    JobWorker.worker_id == worker.worker_id,
-                    JobWorker.status == "cancelling",
-                )
+    async with job_transaction(db, storage) as tx:
+        if payload.status == "offline":
+            await tx.reconcile_worker_jobs(
+                worker,
+                now=now,
+                reason="Worker disconnected cleanly while job execution was incomplete.",
             )
-        ).all()
-    )
-    await db.commit()
-    await cleanup_job_prefixes(storage, prefixes_to_clean)
+        cancelling_rows = list(
+            (
+                await db.scalars(
+                    select(JobWorker).where(
+                        JobWorker.worker_id == worker.worker_id,
+                        JobWorker.status == "cancelling",
+                    )
+                )
+            ).all()
+        )
     await db.refresh(worker)
     online = is_worker_online(worker, datetime.now(UTC), timeout_seconds)
 
@@ -360,11 +340,9 @@ async def set_worker_sharing(
     worker = await get_owned_worker(db, worker_id, current_user.user_id, for_update=True)
     now = datetime.now(UTC)
     worker.sharing_enabled = sharing_enabled
-    prefixes_to_clean: list[str] = []
-    if not sharing_enabled:
-        prefixes_to_clean = await stop_active_jobs_for_worker(db, worker, now)
-    await db.commit()
-    await cleanup_job_prefixes(storage, prefixes_to_clean)
+    async with job_transaction(db, storage) as tx:
+        if not sharing_enabled:
+            await tx.stop_active_jobs_for_worker(worker, now=now)
     await db.refresh(worker)
     gpus = await _load_worker_gpus(db, worker.worker_id)
     return _to_worker_response(

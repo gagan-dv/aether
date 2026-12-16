@@ -398,6 +398,7 @@ def execute_claimed_job(
                         master_port=master_port,
                         ddp_backend=ddp_backend,
                         ddp_interface=config.ddp_interface,
+                        advertise_host=config.advertised_host,
                     ),
                     on_log=lambda line: events.enqueue("log", line),
                     on_setup_log=lambda line: events.enqueue("setup", line),

@@ -1,4 +1,4 @@
-"""Worker-side single-GPU and DDP execution lifecycle: claiming, events, artifacts, completion."""
+"""Worker-side job execution lifecycle: SKIP LOCKED claiming, events, artifacts, completion."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.exceptions import AppServiceError
 from app.models.artifact import Artifact
 from app.models.job import Job
 from app.models.job_event import JobEvent
@@ -18,81 +19,30 @@ from app.models.worker import Worker
 from app.schemas.jobs import (
     ArtifactPresignRequest,
     ArtifactPresignResponse,
-    CompletedArtifactInput,
     JobCompleteRequest,
     JobDetailResponse,
     JobEventsBatchRequest,
     JobEventsBatchResponse,
     WorkerJobClaimResponse,
 )
-from app.services.job_lifecycle import cancel_sibling_workers, cleanup_job_prefixes
-from app.services.job_queries import (
-    JobServiceError,
+from app.services.job_hydration import get_job_ddp_context, load_job_detail
+from app.services.job_state_machine import (
+    cancel_sibling_workers,
     find_accepted_friendship,
-    get_job_ddp_context,
-    load_job_detail,
+    reclaim_job_prefixes,
+)
+from app.services.job_validation import (
+    ACTIVE_WORKER_STATUSES,
+    JobServiceError,
+    assert_worker_completable,
+    is_worker_finalized,
+    mark_worker_finalized,
+    mutate_runtime_metadata,
+    resolve_rank_final_status,
+    validate_declared_artifacts,
     validate_relative_path,
-    validate_sha256,
 )
 from app.services.storage_service import StorageService, StorageServiceError
-from app.services.worker_service import get_owned_worker
-
-
-def _error(status_code: int, message: str, code: str, field: str | None = None) -> JobServiceError:
-    return JobServiceError(status_code=status_code, message=message, code=code, field=field)
-
-
-def _is_worker_finalized(job: Job, job_worker: JobWorker) -> bool:
-    meta = dict(job.runtime_metadata or {})
-    finalized = meta.get("finalized_workers") if isinstance(meta.get("finalized_workers"), dict) else {}
-    return (
-        job_worker.finished_at is not None
-        or str(job_worker.worker_id) in finalized
-        or (job.training_mode == "single" and bool(meta.get("execution_finalized", False)))
-    )
-
-
-def _assert_worker_completable(job: Job, job_worker: JobWorker) -> None:
-    if (
-        job_worker.started_at is None
-        or _is_worker_finalized(job, job_worker)
-        or job.status not in {"running", "stopped", "failed"}
-        or job_worker.status not in {"running", "cancelling"}
-    ):
-        raise _error(409, f"Job in status '{job.status}' is already finalized or unclaimed.", "JOB_ALREADY_TERMINAL")
-
-
-def _resolve_rank_final_status(job: Job, requested_status: str) -> str:
-    if job.status == "stopped":
-        return "stopped"
-    if job.status == "failed":
-        return "failed" if requested_status == "failed" else "stopped"
-    return requested_status
-
-
-def _validate_declared_artifacts(
-    job_id: UUID,
-    artifacts: list[CompletedArtifactInput],
-) -> list[tuple[str, str, str, str, int]]:
-    expected_prefix = f"jobs/{job_id}/output/"
-    validated: list[tuple[str, str, str, str, int]] = []
-    seen_keys: set[str] = set()
-    for item in artifacts:
-        if not item.storage_key.startswith(expected_prefix):
-            raise _error(422, f"Output artifact storage_key must start with '{expected_prefix}'.", "INVALID_STORAGE_KEY")
-        if item.storage_key in seen_keys:
-            continue
-        seen_keys.add(item.storage_key)
-        validated.append(
-            (
-                validate_relative_path(item.artifact_name, "artifact_name"),
-                item.artifact_type.strip(),
-                item.storage_key,
-                validate_sha256(item.file_hash, "file_hash"),
-                item.size_bytes,
-            )
-        )
-    return validated
 
 
 async def _verify_artifacts_in_storage(
@@ -104,10 +54,34 @@ async def _verify_artifacts_in_storage(
             head = await asyncio.to_thread(storage.get_object_metadata, storage_key)
         except StorageServiceError as exc:
             if exc.status_code == 404:
-                raise _error(409, f"Declared output artifact '{rel_name}' does not exist in storage.", "OUTPUT_ARTIFACT_MISSING") from exc
+                raise JobServiceError(
+                    status_code=409,
+                    message=f"Declared output artifact '{rel_name}' does not exist in storage.",
+                    code="OUTPUT_ARTIFACT_MISSING",
+                ) from exc
             raise
         if head.size_bytes != expected_size:
-            raise _error(409, f"Output artifact '{rel_name}' size mismatch: expected {expected_size} bytes, found {head.size_bytes}.", "OUTPUT_ARTIFACT_SIZE_MISMATCH")
+            raise JobServiceError(
+                status_code=409,
+                message=(
+                    f"Output artifact '{rel_name}' size mismatch: "
+                    f"expected {expected_size} bytes, found {head.size_bytes}."
+                ),
+                code="OUTPUT_ARTIFACT_SIZE_MISMATCH",
+            )
+
+
+async def _get_owned_worker_for_update(
+    db: AsyncSession,
+    worker_id: UUID,
+    owner_user_id: UUID,
+) -> Worker:
+    worker = await db.scalar(select(Worker).where(Worker.worker_id == worker_id).with_for_update())
+    if worker is None:
+        raise AppServiceError(status_code=404, message="Worker not found.", code="WORKER_NOT_FOUND")
+    if worker.owner_user_id != owner_user_id:
+        raise AppServiceError(status_code=403, message="You do not own this worker.", code="FORBIDDEN")
+    return worker
 
 
 async def _get_job_for_assigned_worker(
@@ -119,7 +93,7 @@ async def _get_job_for_assigned_worker(
     for_update: bool = False,
 ) -> tuple[Job, JobWorker, Worker]:
     if await db.scalar(select(Job.job_id).where(Job.job_id == job_id)) is None:
-        raise _error(404, "Training job not found.", "JOB_NOT_FOUND")
+        raise JobServiceError(status_code=404, message="Training job not found.", code="JOB_NOT_FOUND")
 
     rows = (
         await db.execute(
@@ -130,19 +104,19 @@ async def _get_job_for_assigned_worker(
         )
     ).all()
     if not rows:
-        raise _error(404, "Worker assignment not found for this job.", "WORKER_ASSIGNMENT_NOT_FOUND")
+        raise JobServiceError(status_code=404, message="Worker assignment not found for this job.", code="WORKER_ASSIGNMENT_NOT_FOUND")
 
     if worker_id is not None:
         matched = next(((jw, w) for jw, w in rows if w.worker_id == worker_id), None)
         if matched is None:
-            raise _error(404, "Worker assignment not found for this job.", "WORKER_ASSIGNMENT_NOT_FOUND")
+            raise JobServiceError(status_code=404, message="Worker assignment not found for this job.", code="WORKER_ASSIGNMENT_NOT_FOUND")
         if matched[1].owner_user_id != owner_user_id:
-            raise _error(403, "Only the assigned worker owner may update execution state.", "FORBIDDEN")
+            raise JobServiceError(status_code=403, message="Only the assigned worker owner may update execution state.", code="FORBIDDEN")
         target_worker_id = matched[1].worker_id
     else:
         owned = [(jw, w) for jw, w in rows if w.owner_user_id == owner_user_id]
         if not owned:
-            raise _error(403, "Only the assigned worker owner may update execution state.", "FORBIDDEN")
+            raise JobServiceError(status_code=403, message="Only the assigned worker owner may update execution state.", code="FORBIDDEN")
         active = next(
             ((jw, w) for jw, w in owned if jw.finished_at is None and jw.status in {"running", "cancelling", "assigned"}),
             owned[0],
@@ -160,7 +134,7 @@ async def _get_job_for_assigned_worker(
 
     worker, job, job_worker = await db.scalar(worker_stmt), await db.scalar(job_stmt), await db.scalar(jw_stmt)
     if worker is None or job is None or job_worker is None:
-        raise _error(404, "Training job or worker assignment not found.", "JOB_NOT_FOUND")
+        raise JobServiceError(status_code=404, message="Training job or worker assignment not found.", code="JOB_NOT_FOUND")
     return job, job_worker, worker
 
 
@@ -172,8 +146,7 @@ async def claim_next_worker_job(
     storage: StorageService,
 ) -> WorkerJobClaimResponse:
     """Atomically claim the oldest valid approved/running rank assignment for a worker."""
-    caller_user_id = current_user.user_id
-    worker = await get_owned_worker(db, worker_id, caller_user_id, for_update=True)
+    worker = await _get_owned_worker_for_update(db, worker_id, current_user.user_id)
     target_worker_id = worker.worker_id
     now = datetime.now(UTC)
     worker.status = "online"
@@ -189,7 +162,7 @@ async def claim_next_worker_job(
         .join(Job, Job.job_id == JobWorker.job_id)
         .where(
             JobWorker.worker_id == target_worker_id,
-            JobWorker.status.in_(("running", "cancelling")),
+            JobWorker.status.in_(ACTIVE_WORKER_STATUSES),
             JobWorker.finished_at.is_(None),
             Job.status.in_(("approved", "running", "stopped", "failed")),
         )
@@ -223,12 +196,7 @@ async def claim_next_worker_job(
             break
 
         job, job_worker = row
-        friendship = await find_accepted_friendship(
-            db,
-            job.sender_user_id,
-            worker.owner_user_id,
-        )
-        if friendship is None:
+        if await find_accepted_friendship(db, job.sender_user_id, worker.owner_user_id) is None:
             prefixes_to_clean.extend(
                 await cancel_sibling_workers(
                     db,
@@ -244,10 +212,7 @@ async def claim_next_worker_job(
             continue
 
         input_artifact = await db.scalar(
-            select(Artifact).where(
-                Artifact.job_id == job.job_id,
-                Artifact.artifact_type == "input_archive",
-            )
+            select(Artifact).where(Artifact.job_id == job.job_id, Artifact.artifact_type == "input_archive")
         )
         if input_artifact is None:
             prefixes_to_clean.extend(
@@ -276,33 +241,29 @@ async def claim_next_worker_job(
                 message=f"Rank {job_worker.worker_rank} claimed by worker '{worker.worker_name}'.",
             )
         )
-        claimed_job = job
-        claimed_job_worker = job_worker
-        claimed_input = input_artifact
+        claimed_job, claimed_job_worker, claimed_input = job, job_worker, input_artifact
         break
 
     if claimed_job is None or claimed_job_worker is None or claimed_input is None:
         await db.commit()
-        await cleanup_job_prefixes(storage, prefixes_to_clean)
+        await reclaim_job_prefixes(storage, prefixes_to_clean)
         return WorkerJobClaimResponse(job=None)
 
     claimed_rank = claimed_job_worker.worker_rank
     claimed_mode = claimed_job.training_mode
     claimed_world_size = claimed_job.world_size
     ddp_backend, master_addr, master_port = get_job_ddp_context(claimed_job)
-    input_storage_key = claimed_input.storage_key
-    input_sha256 = claimed_input.file_hash
-    archive_filename = claimed_input.artifact_name
+    input_storage_key, input_sha256, archive_filename = (
+        claimed_input.storage_key,
+        claimed_input.file_hash,
+        claimed_input.artifact_name,
+    )
 
     await db.commit()
-    await cleanup_job_prefixes(storage, prefixes_to_clean)
+    await reclaim_job_prefixes(storage, prefixes_to_clean)
     await db.refresh(claimed_job)
 
-    input_download_url = await asyncio.to_thread(
-        storage.generate_presigned_get_url,
-        input_storage_key,
-        expires_in=900,
-    )
+    input_download_url = await asyncio.to_thread(storage.generate_presigned_get_url, input_storage_key, expires_in=900)
     detail = await load_job_detail(db, claimed_job, viewer_worker_id=target_worker_id)
     return WorkerJobClaimResponse(
         job=detail,
@@ -326,24 +287,19 @@ async def append_worker_events(
 ) -> JobEventsBatchResponse:
     """Persist worker log/status events while running/cancelling and return stop signal."""
     job, job_worker, worker = await _get_job_for_assigned_worker(
-        db,
-        job_id,
-        current_user.user_id,
-        worker_id=payload.worker_id,
-        for_update=True,
+        db, job_id, current_user.user_id, worker_id=payload.worker_id, for_update=True
     )
     if (
         job_worker.started_at is None
         or job.status not in {"running", "stopped", "failed"}
-        or _is_worker_finalized(job, job_worker)
-        or job_worker.status not in {"running", "cancelling"}
+        or is_worker_finalized(job, job_worker)
+        or job_worker.status not in ACTIVE_WORKER_STATUSES
     ):
         raise JobServiceError(
             status_code=409,
             message=f"Cannot append events for finalized or unstarted job in status '{job.status}'.",
             code="JOB_ALREADY_TERMINAL",
         )
-
     for entry in payload.events:
         db.add(
             JobEvent(
@@ -353,7 +309,6 @@ async def append_worker_events(
                 message=entry.message if entry.message != "" else " ",
             )
         )
-
     should_stop = (
         job.status in {"stopped", "failed"}
         or job_worker.status == "cancelling"
@@ -373,16 +328,12 @@ async def presign_job_output_artifact(
 ) -> ArtifactPresignResponse:
     """Generate a RustFS presigned PUT URL for an output artifact uploaded by Rank 0."""
     job, job_worker, worker = await _get_job_for_assigned_worker(
-        db,
-        job_id,
-        current_user.user_id,
-        worker_id=payload.worker_id,
-        for_update=True,
+        db, job_id, current_user.user_id, worker_id=payload.worker_id, for_update=True
     )
     if (
         job_worker.started_at is None
         or job.status != "running"
-        or _is_worker_finalized(job, job_worker)
+        or is_worker_finalized(job, job_worker)
         or job_worker.status != "running"
     ):
         raise JobServiceError(
@@ -391,11 +342,7 @@ async def presign_job_output_artifact(
             code="JOB_NOT_RUNNING",
         )
     if not worker.sharing_enabled:
-        raise JobServiceError(
-            status_code=409,
-            message="Worker GPU sharing is disabled.",
-            code="SHARING_DISABLED",
-        )
+        raise JobServiceError(status_code=409, message="Worker GPU sharing is disabled.", code="SHARING_DISABLED")
     if job.training_mode == "distributed" and job_worker.worker_rank != 0:
         raise JobServiceError(
             status_code=400,
@@ -407,7 +354,6 @@ async def presign_job_output_artifact(
     storage_key = f"jobs/{job.job_id}/output/{rel_name}"
     content_type = payload.content_type
     await db.rollback()
-
     await asyncio.to_thread(storage.ensure_bucket_exists)
     upload_url = await asyncio.to_thread(
         storage.generate_presigned_put_url,
@@ -429,14 +375,9 @@ async def complete_worker_job(
     """Finalize one worker rank idempotently, enforce Rank-0 artifacts and DDP completion quorum."""
     caller_user_id = current_user.user_id
     job, job_worker, worker = await _get_job_for_assigned_worker(
-        db,
-        job_id,
-        caller_user_id,
-        worker_id=payload.worker_id,
-        for_update=True,
+        db, job_id, caller_user_id, worker_id=payload.worker_id, for_update=True
     )
-    _assert_worker_completable(job, job_worker)
-
+    assert_worker_completable(job, job_worker)
     if job.training_mode == "distributed" and job_worker.worker_rank != 0 and payload.artifacts:
         raise JobServiceError(
             status_code=400,
@@ -445,46 +386,30 @@ async def complete_worker_job(
             field="artifacts",
         )
 
-    rank_final_status = _resolve_rank_final_status(job, payload.status)
-    validated_artifacts = (
-        _validate_declared_artifacts(job.job_id, payload.artifacts)
-        if rank_final_status == "completed"
-        else []
-    )
+    rank_final_status = resolve_rank_final_status(job, payload.status)
+    validated_artifacts = validate_declared_artifacts(job.job_id, payload.artifacts) if rank_final_status == "completed" else []
     target_worker_id = worker.worker_id
 
     if validated_artifacts:
         await db.rollback()
         await _verify_artifacts_in_storage(storage, validated_artifacts)
         job, job_worker, worker = await _get_job_for_assigned_worker(
-            db,
-            job_id,
-            caller_user_id,
-            worker_id=target_worker_id,
-            for_update=True,
+            db, job_id, caller_user_id, worker_id=target_worker_id, for_update=True
         )
-        _assert_worker_completable(job, job_worker)
-        rank_final_status = _resolve_rank_final_status(job, payload.status)
+        assert_worker_completable(job, job_worker)
+        rank_final_status = resolve_rank_final_status(job, payload.status)
 
     now = datetime.now(UTC)
-    meta = dict(job.runtime_metadata or {})
-    finalized_workers = (
-        dict(meta.get("finalized_workers"))
-        if isinstance(meta.get("finalized_workers"), dict)
-        else {}
-    )
-    finalized_workers[str(target_worker_id)] = True
-    meta["finalized_workers"] = finalized_workers
 
-    if job.status == "running" or job_worker.worker_rank == 0:
-        meta["phase_timings"] = payload.phase_timings.model_dump()
-        meta["cuda_oom_detected"] = (
-            bool(meta.get("cuda_oom_detected", False)) or payload.cuda_oom_detected
-        )
-    if payload.error_message and job.status != "failed":
-        meta["error_message"] = payload.error_message
-    job.runtime_metadata = meta
+    def _record_rank_meta(meta: dict[str, object]) -> None:
+        mark_worker_finalized(meta, target_worker_id)
+        if job.status == "running" or job_worker.worker_rank == 0:
+            meta["phase_timings"] = payload.phase_timings.model_dump()
+            meta["cuda_oom_detected"] = bool(meta.get("cuda_oom_detected", False)) or payload.cuda_oom_detected
+        if payload.error_message and job.status != "failed":
+            meta["error_message"] = payload.error_message
 
+    mutate_runtime_metadata(job, _record_rank_meta)
     summary_msg = payload.error_message or (
         f"Rank {job_worker.worker_rank} finished with status '{rank_final_status}' "
         f"({len(validated_artifacts)} output artifact(s))."
@@ -505,7 +430,14 @@ async def complete_worker_job(
         )
     else:
         all_workers = list(
-            (await db.scalars(select(JobWorker).where(JobWorker.job_id == job.job_id).order_by(JobWorker.worker_rank.asc()).with_for_update())).all()
+            (
+                await db.scalars(
+                    select(JobWorker)
+                    .where(JobWorker.job_id == job.job_id)
+                    .order_by(JobWorker.worker_rank.asc())
+                    .with_for_update()
+                )
+            ).all()
         )
         job_worker.status = rank_final_status
         job_worker.finished_at = now
@@ -524,22 +456,17 @@ async def complete_worker_job(
                     for rel_name, artifact_type, storage_key, file_hash, size_bytes in validated_artifacts
                 ]
             )
-            all_completed = all(jw.status == "completed" for jw in all_workers)
-            if all_completed:
+            if all(jw.status == "completed" for jw in all_workers):
                 job.status = "completed"
                 job.completed_at = now
-                meta = dict(job.runtime_metadata or {})
-                meta["execution_finalized"] = True
-                job.runtime_metadata = meta
+                mutate_runtime_metadata(job, lambda meta: meta.__setitem__("execution_finalized", True))
                 prefixes_to_clean = [f"jobs/{job.job_id}/input/"]
                 event_type = "job_completed"
             else:
                 event_type = "rank_completed"
         else:
             if all(jw.finished_at is not None for jw in all_workers):
-                meta = dict(job.runtime_metadata or {})
-                meta["execution_finalized"] = True
-                job.runtime_metadata = meta
+                mutate_runtime_metadata(job, lambda meta: meta.__setitem__("execution_finalized", True))
                 prefixes_to_clean = [f"jobs/{job.job_id}/"]
             event_type = f"job_{rank_final_status}"
 
@@ -547,7 +474,7 @@ async def complete_worker_job(
 
     final_job_status = job.status
     await db.commit()
-    await cleanup_job_prefixes(storage, prefixes_to_clean)
+    await reclaim_job_prefixes(storage, prefixes_to_clean)
     await db.refresh(job)
     return await load_job_detail(
         db,

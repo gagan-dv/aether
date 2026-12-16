@@ -23,7 +23,7 @@ from app.models.job_worker import JobWorker
 from app.models.user import User
 from app.models.worker import Worker
 from app.schemas.jobs import ArchiveFileEntry, JobArchivePreviewResponse
-from app.services.job_queries import JobServiceError
+from app.services.job_validation import JobServiceError
 from app.services.storage_service import StorageService, StorageServiceError
 
 MAX_LISTED_FILES = 200

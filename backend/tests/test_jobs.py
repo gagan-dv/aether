@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 import hashlib
+import importlib.util
 import io
+from pathlib import Path
+import sys
 import zipfile
 from uuid import UUID, uuid4
 
@@ -15,7 +18,8 @@ from app.core.database import get_db
 from app.main import create_app
 from app.models.job import Job
 from app.models.worker import Worker
-from app.services.job_lifecycle import sweep_stale_jobs_and_workers
+from app.services import job_preview
+from app.services.job_sweeper import sweep_stale_jobs_and_workers
 from app.services.storage_service import StorageService, StorageServiceError
 from tests.conftest import TEST_DATABASE_URL, auth_headers, register_user
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -1746,3 +1750,19 @@ async def test_pre_approval_code_preview_safety_and_binary_guards(
     finally:
         for key in s3_keys:
             storage.delete_object(key)
+
+
+def test_job_preview_ast_policy_matches_worker_safety() -> None:
+    safety_path = Path(__file__).resolve().parents[2] / "worker" / "safety.py"
+    spec = importlib.util.spec_from_file_location("worker_safety_parity", safety_path)
+    assert spec is not None and spec.loader is not None
+    worker_safety = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = worker_safety
+    try:
+        spec.loader.exec_module(worker_safety)
+    finally:
+        sys.modules.pop(spec.name, None)
+
+    assert job_preview._BLOCKED_MODULES == worker_safety.BLOCKED_MODULES
+    assert job_preview._BLOCKED_BUILTINS == worker_safety.BLOCKED_BUILTINS
+    assert job_preview._BLOCKED_OS_ATTRS == worker_safety.BLOCKED_OS_ATTRS

@@ -18,7 +18,7 @@ from app.schemas.workers import (
     WorkerResponse,
     WorkerSharingUpdate,
 )
-from app.services.job_service import claim_next_worker_job
+from app.services.job_worker_ops import claim_next_worker_job
 from app.services.storage_service import StorageService, get_storage_service
 from app.services.worker_service import (
     list_available_peer_gpus,

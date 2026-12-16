@@ -69,6 +69,22 @@ export function setApiBaseUrl(url: string): string {
 }
 
 /**
+ * Returns true when a valid custom control-plane base URL is persisted in localStorage.
+ */
+export function hasCustomApiBaseUrl(): boolean {
+  try {
+    const raw = window.localStorage.getItem(API_BASE_URL_STORAGE_KEY);
+    if (!raw) {
+      return false;
+    }
+    normalizeApiBaseUrl(raw);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Clears any custom control-plane base URL and returns DEFAULT_API_BASE_URL.
  */
 export function resetApiBaseUrl(): string {
@@ -78,6 +94,69 @@ export function resetApiBaseUrl(): string {
     // Ignore storage access errors when clearing override.
   }
   return DEFAULT_API_BASE_URL;
+}
+
+function tryNormalizeApiBaseUrl(rawUrl: string): string | null {
+  try {
+    return normalizeApiBaseUrl(rawUrl);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Picks the best valid discovered control-plane URL, preferring non-loopback LAN hosts.
+ */
+export function selectDiscoveredServerUrl(servers: unknown): string | null {
+  if (!Array.isArray(servers) || servers.length === 0) {
+    return null;
+  }
+
+  let firstLoopback: string | null = null;
+  for (const entry of servers) {
+    const rawUrl = (entry as { url?: unknown } | null)?.url;
+    if (typeof rawUrl !== 'string') {
+      continue;
+    }
+    const normalized = tryNormalizeApiBaseUrl(rawUrl);
+    if (!normalized) {
+      continue;
+    }
+    const hostname = new URL(normalized).hostname;
+    const isLoopback = hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1';
+    if (!isLoopback) {
+      return normalized;
+    }
+    firstLoopback ??= normalized;
+  }
+  return firstLoopback;
+}
+
+/**
+ * Silently scans the LAN for a control plane when no custom server URL is saved,
+ * persisting the best discovered URL unless aborted or overridden while scanning.
+ */
+export async function autoDiscoverLanServerUrl(
+  signal?: AbortSignal,
+): Promise<string | null> {
+  if (typeof window === 'undefined' || signal?.aborted || hasCustomApiBaseUrl()) {
+    return null;
+  }
+  const scanFn = window.aetherDiscovery?.scan;
+  if (typeof scanFn !== 'function') {
+    return null;
+  }
+
+  try {
+    const servers = await scanFn();
+    if (signal?.aborted || hasCustomApiBaseUrl()) {
+      return null;
+    }
+    const selected = selectDiscoveredServerUrl(servers);
+    return selected ? setApiBaseUrl(selected) : null;
+  } catch {
+    return null;
+  }
 }
 
 /**

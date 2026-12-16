@@ -1,7 +1,5 @@
 export type AppScreen = 'login' | 'register' | 'home';
 
-export type SidebarNavId = 'home' | 'peers' | 'jobs' | 'settings';
-
 export type ActiveNavId = 'home' | 'peers' | 'jobs' | 'settings';
 
 export interface User {

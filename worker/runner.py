@@ -109,6 +109,7 @@ class RunnerConfig:
     deps_pids_limit: int = 128
     deps_nano_cpus: int = 2_000_000_000
     deps_timeout_seconds: float = 120.0
+    pip_cache_dir: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,6 +138,7 @@ class JobRunConfig:
     master_port: int | None = None
     ddp_backend: Literal["auto", "nccl", "gloo"] = "auto"
     ddp_interface: str | None = None
+    advertise_host: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,6 +310,7 @@ class ContainerJobRunner:
                     master_port=job.master_port,
                     ddp_backend=job.ddp_backend,
                     ddp_interface=job.ddp_interface,
+                    advertise_host=job.advertise_host,
                 )
                 if job.training_mode == "distributed"
                 else {}
@@ -329,6 +332,7 @@ class ContainerJobRunner:
                 timeout_seconds=self.config.deps_timeout_seconds,
                 base_labels=base_labels,
                 on_setup_log=on_setup_log or on_log,
+                pip_cache_dir=self.config.pip_cache_dir,
             )
             if deps_failure is not None:
                 t_setup = round(time.monotonic() - setup_start, 4)

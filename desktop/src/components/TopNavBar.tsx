@@ -1,6 +1,5 @@
 import {
   Activity,
-  Cpu,
   Home,
   LogOut,
   Network,
@@ -10,7 +9,7 @@ import type { ActiveNavId, User } from '../types/aether';
 import { BrandMark } from './BrandMark';
 import { CopyIdControl } from './CopyIdControl';
 
-interface SidebarProps {
+interface TopNavBarProps {
   user: User;
   activeNav: ActiveNavId;
   pendingApprovalCount?: number;
@@ -19,36 +18,34 @@ interface SidebarProps {
   isLoggingOut: boolean;
 }
 
-interface SidebarNavItem {
+interface TopNavItem {
   id: ActiveNavId;
   label: string;
   icon: typeof Home;
 }
 
-const NAV_ITEMS: SidebarNavItem[] = [
+const NAV_ITEMS: TopNavItem[] = [
   { id: 'home', label: 'Home', icon: Home },
   { id: 'peers', label: 'Peers & GPUs', icon: Network },
   { id: 'jobs', label: 'Jobs', icon: Activity },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 
-export function Sidebar({
+/**
+ * Edge-to-edge floating top pill navigation bar.
+ */
+export function TopNavBar({
   user,
   activeNav,
   pendingApprovalCount = 0,
   onSelectNav,
   onLogout,
   isLoggingOut,
-}: SidebarProps) {
-  const activeIndex = Math.max(
-    0,
-    NAV_ITEMS.findIndex((item) => item.id === activeNav),
-  );
-
+}: TopNavBarProps) {
   return (
-    <aside className="sidebar" aria-label="Primary navigation">
-      <div>
-        <div className="sidebar-brand">
+    <header className="top-nav-shell">
+      <div className="top-nav-bar">
+        <div className="top-nav-left">
           <div className="brand-lockup">
             <BrandMark />
             <span className="brand-name">Aether</span>
@@ -56,12 +53,7 @@ export function Sidebar({
           <span className="node-env-tag">v0.1</span>
         </div>
 
-        <nav className="sidebar-nav">
-          <div
-            className="nav-active-pill"
-            style={{ transform: `translateY(${activeIndex * 46}px)` }}
-            aria-hidden="true"
-          />
+        <nav className="top-nav-pill" aria-label="Primary navigation">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const isActive = item.id === activeNav;
@@ -72,12 +64,10 @@ export function Sidebar({
                 onClick={() => onSelectNav(item.id)}
                 aria-current={isActive ? 'page' : undefined}
                 title={item.label}
-                className={`nav-btn${isActive ? ' is-active' : ''}`}
+                className={`top-nav-tab${isActive ? ' is-active' : ''}`}
               >
-                <span className="nav-btn-left">
-                  <Icon size={15} strokeWidth={1.75} aria-hidden="true" />
-                  <span>{item.label}</span>
-                </span>
+                <Icon size={14} strokeWidth={1.75} aria-hidden="true" />
+                <span>{item.label}</span>
                 {item.id === 'jobs' && pendingApprovalCount > 0 ? (
                   <span
                     className="nav-count-pill mono-data"
@@ -90,41 +80,30 @@ export function Sidebar({
             );
           })}
         </nav>
-      </div>
 
-      <div className="sidebar-footer">
-        <div className="sidebar-user-meta">
-          <span className="sidebar-user-name">{user.name}</span>
-          <span className="sidebar-user-node">
-            <Cpu
-              size={11}
-              strokeWidth={1.75}
-              style={{ display: 'inline', verticalAlign: '-1px', marginRight: '5px' }}
-              aria-hidden="true"
+        <div className="top-nav-right">
+          <div className="top-nav-id-pill">
+            <span className="top-nav-id-text mono-data">{user.aether_id}</span>
+            <CopyIdControl
+              value={user.aether_id}
+              variant="pill"
+              idleLabel="Copy"
             />
-            {user.node_label}
-          </span>
-        </div>
+          </div>
 
-        <div className="sidebar-id-pill">
-          <span className="sidebar-id-text mono-data">{user.aether_id}</span>
-          <CopyIdControl
-            value={user.aether_id}
-            variant="pill"
-            idleLabel="Copy"
-          />
+          <button
+            type="button"
+            className="top-nav-logout-btn"
+            onClick={onLogout}
+            disabled={isLoggingOut}
+            aria-label={isLoggingOut ? 'Signing out...' : 'Logout'}
+            title={isLoggingOut ? 'Signing out...' : 'Logout'}
+          >
+            <LogOut size={14} strokeWidth={1.75} aria-hidden="true" />
+            <span>{isLoggingOut ? 'Signing out...' : 'Logout'}</span>
+          </button>
         </div>
-
-        <button
-          type="button"
-          className="logout-btn"
-          onClick={onLogout}
-          disabled={isLoggingOut}
-        >
-          <LogOut size={14} strokeWidth={1.75} aria-hidden="true" />
-          <span>{isLoggingOut ? 'Signing out...' : 'Logout'}</span>
-        </button>
       </div>
-    </aside>
+    </header>
   );
 }

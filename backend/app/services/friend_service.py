@@ -12,10 +12,8 @@ from app.models.job import Job
 from app.models.job_worker import JobWorker
 from app.models.user import User
 from app.models.worker import Worker
-from app.services.job_lifecycle import (
-    cancel_unclaimed_jobs_between_users,
-    cleanup_job_prefixes,
-)
+from app.services.job_state_machine import job_transaction
+from app.services.job_validation import ACTIVE_JOB_STATUSES
 from app.services.storage_service import StorageService
 from app.schemas.friends import (
     FriendActionResponse,
@@ -28,7 +26,6 @@ from app.schemas.friends import (
 )
 
 AETHER_ID_PATTERN = re.compile(r"^AETH-[A-Z0-9]{4}-[A-Z0-9]{4}$")
-_ACTIVE_JOB_STATUSES: tuple[str, ...] = ("pending", "pending_approval", "approved", "running")
 
 
 class FriendServiceError(AppServiceError):
@@ -315,7 +312,7 @@ async def list_friends(
             await db.execute(
                 select(Job.sender_user_id, Job.job_id).where(
                     Job.sender_user_id.in_(accepted_peer_ids),
-                    Job.status.in_(_ACTIVE_JOB_STATUSES),
+                    Job.status.in_(ACTIVE_JOB_STATUSES),
                 )
             )
         ).all()
@@ -329,7 +326,7 @@ async def list_friends(
                 .join(Job, Job.job_id == JobWorker.job_id)
                 .where(
                     Worker.owner_user_id.in_(accepted_peer_ids),
-                    Job.status.in_(_ACTIVE_JOB_STATUSES),
+                    Job.status.in_(ACTIVE_JOB_STATUSES),
                 )
             )
         ).all()
@@ -467,14 +464,12 @@ async def remove_friend_or_cancel_request(
         return "Friend request cancelled"
 
     if friendship.status == "accepted":
-        prefixes_to_clean = await cancel_unclaimed_jobs_between_users(
-            db,
-            friendship.requester_id,
-            friendship.receiver_id,
-        )
-        await db.delete(friendship)
-        await db.commit()
-        await cleanup_job_prefixes(storage, prefixes_to_clean)
+        async with job_transaction(db, storage) as tx:
+            await tx.cancel_unclaimed_jobs_between_users(
+                friendship.requester_id,
+                friendship.receiver_id,
+            )
+            await db.delete(friendship)
         return "Friend removed"
 
     raise FriendServiceError(

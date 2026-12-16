@@ -23,6 +23,7 @@ from api_client import (
     WorkerControlPlaneClient,
     truncate_error as _truncate_error,
 )
+from docker_launcher import resolve_interface_for_host
 from gpu_probe import GpuProbeError, probe_gpus
 from job_executor import (
     MAX_EVENT_BUFFER as _MAX_EVENT_BUFFER,
@@ -170,6 +171,8 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
         resolve_outbound_ipv4(normalized_api_url) if auto_detected else raw_advertise
     )
     ddp_interface = (args.ddp_interface or "").strip() or None if args.ddp_interface else None
+    if ddp_interface is None:
+        ddp_interface = resolve_interface_for_host(advertised_host)
 
     return WorkerConfig(
         api_url=normalized_api_url,
@@ -206,8 +209,9 @@ def run_agent(
 
     if config.advertise_host_auto_detected:
         logger.info(
-            "Auto-detected advertise_host=%s for api_url=%s",
+            "Auto-detected advertise_host=%s (ddp_interface=%s) for api_url=%s",
             config.advertised_host,
+            config.ddp_interface,
             config.api_url,
         )
 

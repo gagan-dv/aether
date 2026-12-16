@@ -1,0 +1,623 @@
+/* Auth Stage with Dot-Grid Atmospheric Backdrop */
+.auth-stage {
+  position: relative;
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background-color: var(--bg-canvas);
+  background-image: radial-gradient(
+    560px 300px at 50% 0%,
+    rgba(189, 147, 249, 0.14) 0%,
+    transparent 72%
+  );
+  overflow: hidden;
+}
+
+.auth-stage::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background-image: radial-gradient(
+    rgba(248, 248, 242, 0.14) 1px,
+    transparent 1px
+  );
+  background-size: 22px 22px;
+  -webkit-mask-image: radial-gradient(
+    ellipse 78% 72% at 50% 45%,
+    rgba(0, 0, 0, 0.72),
+    transparent 100%
+  );
+  mask-image: radial-gradient(
+    ellipse 78% 72% at 50% 45%,
+    rgba(0, 0, 0, 0.72),
+    transparent 100%
+  );
+  pointer-events: none;
+  z-index: 0;
+}
+
+/* Animated Running GPUs Schematic Backdrop (Auth Stage) */
+.auth-gpu-backdrop {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 1;
+}
+
+.auth-gpu-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.auth-gpu-vignette {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(
+    ellipse 28% 36% at 50% 50%,
+    rgba(30, 31, 41, 0.88) 0%,
+    rgba(30, 31, 41, 0.54) 48%,
+    rgba(30, 31, 41, 0.04) 76%,
+    rgba(30, 31, 41, 0.22) 100%
+  );
+  pointer-events: none;
+}
+
+.gpu-axis-line {
+  stroke: rgba(98, 114, 164, 0.1);
+  stroke-width: 1;
+  stroke-dasharray: 4 10;
+}
+
+.gpu-frame-rail {
+  stroke: rgba(248, 248, 242, 0.09);
+  stroke-width: 1;
+}
+
+.gpu-ring-static {
+  fill: none;
+  stroke: rgba(248, 248, 242, 0.12);
+  stroke-width: 1;
+}
+
+.gpu-ring-dashed {
+  fill: none;
+  stroke: rgba(189, 147, 249, 0.32);
+  stroke-width: 1.5;
+  stroke-dasharray: 12 18 4 18;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: gpuRingSpin 48s linear infinite;
+}
+
+.gpu-ring-outer {
+  fill: none;
+  stroke: rgba(98, 114, 164, 0.22);
+  stroke-width: 1;
+  stroke-dasharray: 2 14;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: gpuRingSpinReverse 64s linear infinite;
+}
+
+.gpu-trace-base {
+  fill: none;
+  stroke: rgba(98, 114, 164, 0.28);
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+}
+
+.gpu-trace-packet {
+  fill: none;
+  stroke: rgba(189, 147, 249, 0.88);
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-dasharray: 28 174;
+  animation: gpuPacketStream 4.6s linear infinite;
+}
+
+.gpu-trace-pad {
+  fill: rgba(189, 147, 249, 0.52);
+  stroke: rgba(248, 248, 242, 0.32);
+  stroke-width: 1;
+}
+
+.gpu-bracket {
+  fill: rgba(33, 34, 44, 0.72);
+  stroke: rgba(248, 248, 242, 0.14);
+  stroke-width: 1;
+}
+
+.gpu-bracket-hole {
+  fill: var(--bg-canvas);
+  stroke: rgba(248, 248, 242, 0.16);
+  stroke-width: 0.75;
+}
+
+.gpu-shroud-outer {
+  fill: var(--bg-recessed);
+  fill-opacity: 0.9;
+  stroke: rgba(248, 248, 242, 0.16);
+  stroke-width: 1.25;
+}
+
+.gpu-shroud-inner {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.05);
+  stroke-width: 1;
+}
+
+.gpu-shroud-specular {
+  stroke: rgba(255, 255, 255, 0.14);
+  stroke-width: 1;
+}
+
+.gpu-heatsink-fin {
+  stroke: rgba(248, 248, 242, 0.085);
+  stroke-width: 0.75;
+}
+
+.gpu-heatsink-rail {
+  stroke: rgba(248, 248, 242, 0.06);
+  stroke-width: 0.75;
+}
+
+.gpu-vent-frame {
+  fill: none;
+  stroke: rgba(248, 248, 242, 0.075);
+  stroke-width: 1;
+}
+
+.gpu-xbridge-body {
+  fill: var(--bg-recessed);
+  fill-opacity: 0.94;
+}
+
+.gpu-xbridge-chrome {
+  fill: none;
+  stroke: rgba(248, 248, 242, 0.16);
+  stroke-width: 1.15;
+}
+
+.gpu-xbridge-glow {
+  fill: none;
+  stroke: var(--signal-cyan);
+  stroke-opacity: 0.16;
+  stroke-width: 3.5;
+  stroke-linecap: round;
+}
+
+.gpu-xbridge-accent {
+  fill: none;
+  stroke: var(--signal-cyan);
+  stroke-opacity: 0.48;
+  stroke-width: 1.15;
+  stroke-linecap: round;
+}
+
+.gpu-xbridge-seam {
+  stroke: rgba(248, 248, 242, 0.14);
+  stroke-width: 0.9;
+}
+
+.gpu-xbridge-core {
+  fill: var(--signal-sage);
+  fill-opacity: 0.72;
+}
+
+.gpu-fan-bezel {
+  fill: rgba(33, 34, 44, 0.78);
+  stroke: rgba(248, 248, 242, 0.16);
+  stroke-width: 1;
+}
+
+.gpu-fan-stator {
+  fill: none;
+  stroke: rgba(189, 147, 249, 0.2);
+  stroke-width: 0.9;
+  stroke-dasharray: 2 7;
+}
+
+.gpu-fan-well {
+  fill: var(--bg-canvas);
+  stroke: rgba(248, 248, 242, 0.14);
+  stroke-width: 1;
+}
+
+.gpu-fan-rotor {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: gpuRotorSpin 14s linear infinite;
+}
+
+.gpu-fan-rotor.is-reverse {
+  animation-direction: reverse;
+}
+
+.gpu-fan-blade {
+  fill: rgba(98, 114, 164, 0.22);
+  stroke: rgba(248, 248, 242, 0.22);
+  stroke-width: 0.75;
+}
+
+.gpu-fan-hub {
+  fill: var(--bg-recessed);
+  stroke: rgba(248, 248, 242, 0.22);
+  stroke-width: 1;
+}
+
+.gpu-fan-hub-ring {
+  fill: none;
+  stroke: rgba(189, 147, 249, 0.45);
+  stroke-width: 0.9;
+}
+
+.gpu-fan-hub-dot {
+  fill: rgba(248, 248, 242, 0.48);
+}
+
+.gpu-fastener {
+  fill: rgba(248, 248, 242, 0.22);
+}
+
+.gpu-pcie-tab {
+  fill: rgba(33, 34, 44, 0.85);
+  stroke: rgba(248, 248, 242, 0.18);
+  stroke-width: 1;
+}
+
+.gpu-pcie-pin {
+  stroke: rgba(248, 248, 242, 0.18);
+  stroke-width: 2;
+}
+
+@keyframes gpuRotorSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes gpuRingSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes gpuRingSpinReverse {
+  from {
+    transform: rotate(360deg);
+  }
+  to {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes gpuPacketStream {
+  from {
+    stroke-dashoffset: 202;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.auth-plate {
+  position: relative;
+  z-index: 2;
+  width: 100%;
+  max-width: 446px;
+  overflow: hidden;
+  background-color: var(--bg-plate);
+  background-image:
+    radial-gradient(280px 140px at 85% 0%, rgba(189, 147, 249, 0.14), transparent 74%),
+    linear-gradient(180deg, var(--bg-plate-top) 0%, var(--bg-plate-bottom) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-auth);
+  padding: 24px 26px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.auth-plate::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.24) 0%,
+    rgba(255, 255, 255, 0.08) 50%,
+    rgba(255, 255, 255, 0.03) 100%
+  );
+  -webkit-mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.auth-plate::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: radial-gradient(
+    360px circle at var(--mouse-x, 50%) var(--mouse-y, 20%),
+    rgba(189, 147, 249, 0.14),
+    rgba(248, 248, 242, 0.04) 42%,
+    transparent 74%
+  );
+  opacity: 0;
+  transition: opacity 180ms var(--ease-hover);
+  pointer-events: none;
+  z-index: 0;
+}
+
+.auth-plate > * {
+  position: relative;
+  z-index: 1;
+}
+
+.auth-brand-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.brand-lockup {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.brand-name {
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--text-primary);
+}
+
+.node-env-tag {
+  font-size: 12px;
+  color: var(--text-secondary);
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-recessed);
+}
+
+.auth-heading-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.auth-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.auth-heading {
+  font-size: 24px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  line-height: 1.2;
+  color: var(--text-primary);
+}
+
+.auth-subtitle {
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.auth-form .form-alert-slot {
+  min-height: 18px;
+}
+
+.field-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.field-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.field-input {
+  width: 100%;
+  height: 40px;
+  padding: 0 12px;
+  background: linear-gradient(180deg, var(--bg-recessed) 0%, var(--bg-recessed) 100%);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  color: var(--text-primary);
+  font-size: 14px;
+  line-height: 1.45;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  transition:
+    border-color var(--duration-fast) var(--ease-hover),
+    box-shadow var(--duration-fast) var(--ease-hover),
+    background-color var(--duration-fast) var(--ease-hover);
+}
+
+.field-input::placeholder {
+  color: var(--text-muted);
+}
+
+.field-input:focus {
+  outline: none;
+  border-color: var(--signal-indigo-bright);
+  box-shadow: 0 0 0 3px var(--signal-indigo-dim);
+  background: var(--bg-canvas);
+}
+
+.field-input.has-error {
+  border-color: var(--signal-crimson);
+}
+
+.field-input:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+select.field-input {
+  padding-right: 32px;
+  text-overflow: ellipsis;
+}
+
+.field-error-slot {
+  min-height: 16px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--signal-crimson-ink);
+}
+
+.field-error {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--signal-crimson-ink);
+}
+
+.form-alert-slot {
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+}
+
+.form-alert {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  background: var(--signal-crimson-dim);
+  border: 1px solid var(--signal-crimson-border);
+  color: var(--signal-crimson-ink);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+
+/* Issued Aether ID confirmation state */
+.issued-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  opacity: 1;
+  transform: translateY(0);
+  transition:
+    opacity var(--duration-view) var(--ease-out),
+    transform var(--duration-view) var(--ease-out);
+}
+
+@starting-style {
+  .issued-panel {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+
+.issued-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--signal-sage-dim);
+  border: 1px solid var(--signal-sage-border);
+  color: var(--signal-sage-bright);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.issued-id-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 14px 14px 16px;
+  background-color: var(--bg-recessed);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.issued-id-value {
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--text-primary);
+}
+
+.copy-btn-fixed {
+  min-width: 102px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: linear-gradient(180deg, var(--bg-elevated) 0%, var(--bg-surface) 100%);
+  color: var(--signal-indigo-light);
+  font-size: 13px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  box-shadow: inset 0 1px 0 var(--border-specular);
+  transition:
+    background-color var(--duration-fast) var(--ease-hover),
+    border-color var(--duration-fast) var(--ease-hover),
+    color var(--duration-fast) var(--ease-hover),
+    transform var(--duration-fast) var(--ease-out);
+}
+
+.copy-btn-fixed:active {
+  transform: scale(0.97);
+}
+
+.copy-btn-fixed.is-copied {
+  background: var(--signal-sage-dim);
+  border-color: var(--signal-sage-border);
+  color: var(--signal-sage-bright);
+}
+
+.issued-note {
+  font-size: 13px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-recessed);
+  border: 1px solid var(--border-subtle);
+}

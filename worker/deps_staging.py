@@ -3,17 +3,27 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import logging
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
+import stat
+import subprocess
 from typing import Any
 
+from deps_prep import has_wheel_error_marker
 from docker_launcher import (
     ContainerOutcome,
     DockerContainerExecutor,
     RunnerError,
     build_container_name,
 )
+
+logger = logging.getLogger("aether.deps_staging")
+DEFAULT_PIP_WHEEL_CACHE_DIR = Path.home() / ".cache" / "aether" / "pip-wheels"
+DEPS_PREP_SCRIPT_PATH = Path(__file__).resolve().with_name("deps_prep.py")
+DEPS_PREP_CONTAINER_PATH = "/opt/aether/deps_prep.py"
 
 _MAX_REQUIREMENT_ENTRIES = 50
 _MAX_REQUIREMENT_LINE_LEN = 200
@@ -39,71 +49,121 @@ _PEP508_EXTRAS_RE = rf"(?:\[\s*{_PEP508_NAME_RE}(?:\s*,\s*{_PEP508_NAME_RE})*\s*
 _PEP508_VER_RE = r"[A-Za-z0-9.*+_!-]+"
 _PEP508_SPEC_RE = rf"(?:\s*(?:===|==|~=|!=|<=|>=|<|>)\s*{_PEP508_VER_RE}(?:\s*,\s*(?:===|==|~=|!=|<=|>=|<|>)\s*{_PEP508_VER_RE})*)?"
 _VALID_REQUIREMENT_RE = re.compile(rf"^{_PEP508_NAME_RE}{_PEP508_EXTRAS_RE}{_PEP508_SPEC_RE}$")
-_WHEEL_ERROR_MARKERS = (
-    "only-binary",
-    "no matching distribution found",
-    "could not find a version that satisfies",
-)
-_DEPS_PREP_SCRIPT = """
-import json
-import subprocess
-import sys
 
-req_path = sys.argv[1]
-dry = subprocess.run(
-    [
-        sys.executable, "-m", "pip", "install",
-        "--dry-run", "--quiet", "--report", "/tmp/pip-report.json",
-        "--break-system-packages", "--no-cache-dir", "--disable-pip-version-check",
-        "--only-binary=:all:", "-r", req_path,
-    ],
-    capture_output=True,
-    text=True,
-)
-if dry.returncode != 0:
-    msg = (dry.stderr or dry.stdout or "pip dependency resolution failed").strip()
-    print(msg, file=sys.stderr, flush=True)
-    lower = msg.lower()
-    if (
-        "only-binary" in lower
-        or "no matching distribution" in lower
-        or "could not find a version" in lower
-    ):
-        print(
-            "AETHER_HINT: Package lacks a compatible binary wheel (.whl) under --only-binary=:all:.",
-            file=sys.stderr,
-            flush=True,
+
+def _parse_uid_gid(user: str) -> tuple[int, int] | None:
+    parts = user.strip().split(":", 1)
+    if len(parts) != 2:
+        return None
+    try:
+        return int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+
+
+def _is_shared_parent_dir(parent: Path) -> bool:
+    shared_roots = {Path("/"), Path("/tmp"), Path("/var/tmp"), Path.home().resolve()}
+    return parent.resolve() in shared_roots
+
+
+def _ensure_private_cache_parent(parent: Path) -> None:
+    """Enforce owner-only 0o700 permissions on the wheel cache parent directory."""
+    if _is_shared_parent_dir(parent):
+        raise RunnerError(
+            f"Refusing to relax wheel cache permissions under shared directory '{parent}'. "
+            "Place pip_cache_dir inside a private (0700) subdirectory or chown it to the container user."
         )
-    sys.exit(dry.returncode)
+    parent_stat = parent.stat()
+    if hasattr(os, "geteuid") and parent_stat.st_uid != os.geteuid():
+        raise RunnerError(
+            f"Pip wheel cache parent directory is not owned by the current user: {parent}"
+        )
+    if (stat.S_IMODE(parent_stat.st_mode) & 0o077) == 0:
+        return
+    try:
+        os.chmod(parent, 0o700)
+    except OSError as exc:
+        raise RunnerError(
+            f"Failed to enforce 0700 permissions on pip wheel cache parent '{parent}': {exc}"
+        ) from exc
+    if (stat.S_IMODE(parent.stat().st_mode) & 0o077) != 0:
+        raise RunnerError(
+            f"Pip wheel cache parent directory '{parent}' must not expose group/other permissions."
+        )
 
-with open("/tmp/pip-report.json", encoding="utf-8") as handle:
-    report = json.load(handle)
 
-pins = [
-    f"{item['metadata']['name']}=={item['metadata']['version']}"
-    for item in report.get("install", [])
-    if isinstance(item, dict) and isinstance(item.get("metadata"), dict)
-]
-if not pins:
-    print("[deps] All requirements already satisfied by base trainer image.", flush=True)
-    sys.exit(0)
+def _grant_container_user_acl(target: Path, target_uid: int) -> None:
+    """Grant scoped rwx access only to host owner and target_uid via POSIX ACL (zero other bits)."""
+    setfacl_bin = shutil.which("setfacl")
+    if setfacl_bin is None:
+        raise RunnerError(
+            f"Pip wheel cache '{target}' is not owned by UID {target_uid} and 'setfacl' is unavailable. "
+            f"Run 'sudo chown -R {target_uid}:{target_uid} {target}' instead of using world-writable permissions."
+        )
+    host_uid = os.geteuid() if hasattr(os, "geteuid") else None
+    if host_uid is not None:
+        acl_spec = (
+            f"u:{host_uid}:rwx,u:{target_uid}:rwx,m::rwx,"
+            f"d:u:{host_uid}:rwx,d:u:{target_uid}:rwx,d:m::rwx"
+        )
+    else:
+        acl_spec = f"u:{target_uid}:rwx,m::rwx,d:u:{target_uid}:rwx,d:m::rwx"
+    try:
+        os.chmod(target, 0o700)
+        proc = subprocess.run(
+            [setfacl_bin, "-m", acl_spec, str(target)],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RunnerError(
+            f"Failed to apply scoped ACL for UID {target_uid} on pip wheel cache '{target}': {exc}"
+        ) from exc
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "setfacl failed").strip()
+        raise RunnerError(
+            f"Cannot grant UID {target_uid} access to pip wheel cache '{target}' without 0777: {detail}"
+        )
 
-with open("/tmp/resolved-requirements.txt", "w", encoding="utf-8") as handle:
-    handle.write("\\n".join(pins) + "\\n")
 
-print(f"[deps] Installing {len(pins)} wheel(s): {', '.join(pins)}", flush=True)
-inst = subprocess.run(
-    [
-        sys.executable, "-m", "pip", "install",
-        "--no-cache-dir", "--disable-pip-version-check",
-        "--only-binary=:all:", "--no-deps",
-        "--target", "/workspace/deps",
-        "-r", "/tmp/resolved-requirements.txt",
-    ],
-    check=False,
-)
-sys.exit(inst.returncode)
-""".strip()
+def ensure_pip_wheel_cache_dir(
+    cache_dir: Path | None = None,
+    *,
+    user: str = "10001:10001",
+) -> Path:
+    """Ensure the persistent host pip wheel cache exists with fail-closed non-world-writable permissions."""
+    target = (cache_dir or DEFAULT_PIP_WHEEL_CACHE_DIR).expanduser()
+    if target.is_symlink():
+        raise RunnerError(f"Pip wheel cache directory cannot be a symlink: {target}")
+    if target.parent.exists() and _is_shared_parent_dir(target.parent) and not target.exists():
+        raise RunnerError(
+            f"Refusing to relax wheel cache permissions under shared directory '{target.parent}'. "
+            "Place pip_cache_dir inside a private (0700) subdirectory or chown it to the container user."
+        )
+    target.mkdir(parents=True, exist_ok=True)
+    target = target.resolve()
+    if not target.is_dir():
+        raise RunnerError(f"Pip wheel cache path is not a directory: {target}")
+
+    parsed_ids = _parse_uid_gid(user)
+    if parsed_ids is None:
+        raise RunnerError(f"Invalid container user specification for pip wheel cache: {user!r}")
+    target_uid, target_gid = parsed_ids
+
+    st = target.stat()
+    if st.st_uid == target_uid and st.st_gid == target_gid:
+        return target
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        _ensure_private_cache_parent(target.parent)
+        os.chown(target, target_uid, target_gid)
+        os.chmod(target, 0o755)
+        return target
+
+    _ensure_private_cache_parent(target.parent)
+    _grant_container_user_acl(target, target_uid)
+    return target
 
 
 class RequirementsValidationError(RunnerError, ValueError):
@@ -247,7 +307,7 @@ def format_deps_failure_message(
 ) -> str:
     """Format actionable pip wheel error messages when Stage-1 dependency staging fails."""
     joined_logs = "\n".join(logs_snapshot[-12:])
-    if any(marker in joined_logs.lower() for marker in _WHEEL_ERROR_MARKERS):
+    if has_wheel_error_marker(joined_logs):
         return (
             f"Dependency installation failed (exit code {exit_code}): "
             "requested package lacks a binary wheel compatible with --only-binary=:all:."
@@ -262,6 +322,7 @@ def build_deps_container_spec(
     req_rel: str,
     input_dir: Path,
     deps_dir: Path,
+    pip_cache_dir: Path,
     user: str,
     tmpfs_size: str,
     mem_limit: str,
@@ -273,14 +334,14 @@ def build_deps_container_spec(
     return {
         "image": image,
         "name": container_name,
-        "command": ["python", "-c", _DEPS_PREP_SCRIPT, f"/workspace/project/{req_rel}"],
+        "command": ["python", DEPS_PREP_CONTAINER_PATH, f"/workspace/project/{req_rel}"],
         "working_dir": "/workspace/project",
         "user": user,
         "environment": {
             "PYTHONUNBUFFERED": "1",
             "HOME": "/tmp",
             "XDG_CACHE_HOME": "/tmp/.cache",
-            "PIP_NO_CACHE_DIR": "1",
+            "PIP_CACHE_DIR": "/pip-cache",
             "PIP_DISABLE_PIP_VERSION_CHECK": "1",
         },
         "cap_drop": ["ALL"],
@@ -290,6 +351,8 @@ def build_deps_container_spec(
         "volumes": {
             str(input_dir): {"bind": "/workspace/project", "mode": "ro"},
             str(deps_dir): {"bind": "/workspace/deps", "mode": "rw"},
+            str(pip_cache_dir): {"bind": "/pip-cache", "mode": "rw"},
+            str(DEPS_PREP_SCRIPT_PATH): {"bind": DEPS_PREP_CONTAINER_PATH, "mode": "ro"},
         },
         "device_requests": None,
         "mem_limit": mem_limit,
@@ -315,6 +378,7 @@ def stage_job_dependencies(
     timeout_seconds: float,
     base_labels: dict[str, str],
     on_setup_log: Callable[[str], None] | None,
+    pip_cache_dir: Path | None = None,
 ) -> tuple[Path | None, list[str], ContainerOutcome | None, str]:
     """Validate requirements_file and run ephemeral CPU-only Stage-1 wheel installation."""
     if not requirements_file or not requirements_file.strip():
@@ -334,6 +398,7 @@ def stage_job_dependencies(
     if not req_entries:
         return deps_dir, [], None, ""
 
+    resolved_cache_dir = ensure_pip_wheel_cache_dir(pip_cache_dir, user=user)
     deps_container_name = build_container_name(job_id, stage="deps")
     create_kwargs = build_deps_container_spec(
         image=image,
@@ -341,6 +406,7 @@ def stage_job_dependencies(
         req_rel=req_rel,
         input_dir=input_dir,
         deps_dir=deps_dir,
+        pip_cache_dir=resolved_cache_dir,
         user=user,
         tmpfs_size=tmpfs_size,
         mem_limit=mem_limit,

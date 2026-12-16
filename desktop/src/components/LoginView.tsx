@@ -1,15 +1,11 @@
-import { useState, type FormEvent } from 'react';
-import { AlertCircle, Loader2, Server } from 'lucide-react';
-import {
-  ApiError,
-  DEFAULT_API_BASE_URL,
-  api,
-  getApiBaseUrl,
-} from '../services/api';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { AlertCircle, Loader2 } from 'lucide-react';
+import { ApiError, api } from '../services/api';
+import { autoDiscoverLanServerUrl } from '../services/config';
 import type { AuthResponse } from '../types/aether';
 import { trackCardSpotlight } from '../utils/spotlight';
 import { BrandMark } from './BrandMark';
-import { ServerUrlControl } from './ServerUrlControl';
+import { RunningGpusBackdrop } from './RunningGpusBackdrop';
 
 interface LoginViewProps {
   onCompleteAuth: (auth: AuthResponse) => void;
@@ -42,9 +38,19 @@ export function LoginView({
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
   const [formError, setFormError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const discoveryAbortRef = useRef<AbortController | null>(null);
 
-  const [showServerPanel, setShowServerPanel] = useState(false);
-  const [activeServerUrl, setActiveServerUrl] = useState(() => getApiBaseUrl());
+  useEffect(() => {
+    const controller = new AbortController();
+    discoveryAbortRef.current = controller;
+    void autoDiscoverLanServerUrl(controller.signal);
+    return () => {
+      controller.abort();
+      if (discoveryAbortRef.current === controller) {
+        discoveryAbortRef.current = null;
+      }
+    };
+  }, []);
 
   function handleBlur(field: FieldKey) {
     setTouched((prev) => ({ ...prev, [field]: true }));
@@ -82,6 +88,7 @@ export function LoginView({
       return;
     }
 
+    discoveryAbortRef.current?.abort();
     setIsSubmitting(true);
     try {
       const response = await api.login({
@@ -107,10 +114,9 @@ export function LoginView({
     }
   }
 
-  const isCustomHost = activeServerUrl !== DEFAULT_API_BASE_URL;
-
   return (
     <main className="auth-stage">
+      <RunningGpusBackdrop />
       <section
         className="auth-plate"
         onMouseMove={trackCardSpotlight}
@@ -121,36 +127,7 @@ export function LoginView({
             <BrandMark />
             <span className="brand-name">Aether</span>
           </div>
-
-          <button
-            type="button"
-            className={`auth-server-toggle${
-              showServerPanel || isCustomHost ? ' is-active' : ''
-            }`}
-            aria-expanded={showServerPanel}
-            aria-controls="login-server-panel"
-            disabled={isSubmitting}
-            onClick={() => {
-              setShowServerPanel((prev) => !prev);
-            }}
-          >
-            <Server size={13} strokeWidth={1.75} aria-hidden="true" />
-            <span>Server URL</span>
-          </button>
         </div>
-
-        {showServerPanel ? (
-          <ServerUrlControl
-            inputId="login-server-url"
-            panelId="login-server-panel"
-            variant="drawer"
-            disabled={isSubmitting}
-            onActiveUrlChange={(url) => {
-              setActiveServerUrl(url);
-              setFormError(null);
-            }}
-          />
-        ) : null}
 
         <div className="auth-heading-group">
           <h1 className="auth-heading">Sign in to Aether</h1>

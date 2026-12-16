@@ -172,15 +172,7 @@ export function SettingsView({
       </header>
 
       <div className="settings-bento-matrix bento-matrix-shell">
-        <span className="bento-crosshair is-top-left" aria-hidden="true" />
-        <span className="bento-crosshair is-top-right" aria-hidden="true" />
-        <span className="bento-crosshair is-bottom-left" aria-hidden="true" />
-        <span className="bento-crosshair is-bottom-right" aria-hidden="true" />
-
         <div className="settings-bento-top">
-          <span className="bento-crosshair is-seam-left" aria-hidden="true" />
-          <span className="bento-crosshair is-seam-right" aria-hidden="true" />
-
           <section
             className="panel-card bento-card settings-card"
             onMouseMove={trackCardSpotlight}

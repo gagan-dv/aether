@@ -1,4 +1,86 @@
-import type { JobStatus } from '../types/aether';
+import type { JobStatus, JobSummary, LocalGpuTelemetry, WorkerStatus } from '../types/aether';
+
+export const WORKER_STATUS_META: Record<
+  WorkerStatus,
+  { label: string; dotTone: 'is-ready' | 'is-busy' | 'is-paused' | 'is-offline' }
+> = {
+  online_ready: { label: 'Online', dotTone: 'is-ready' },
+  busy: { label: 'Busy', dotTone: 'is-busy' },
+  sharing_paused: { label: 'Paused', dotTone: 'is-paused' },
+  offline: { label: 'Offline', dotTone: 'is-offline' },
+};
+
+export interface JobCountsSummary {
+  pending: number;
+  running: number;
+  done: number;
+}
+
+export function summarizeJobCounts(jobs: JobSummary[]): JobCountsSummary {
+  let pending = 0;
+  let running = 0;
+  let done = 0;
+  for (const job of jobs) {
+    if (isPendingJobStatus(job.status)) pending += 1;
+    else if (job.status === 'running') running += 1;
+    else if (job.status === 'completed') done += 1;
+  }
+  return { pending, running, done };
+}
+
+export interface LocalGpuMetrics {
+  hasWorker: boolean;
+  totalVram: number;
+  availableVram: number;
+  usedVram: number;
+  usedVramPct: number;
+  utilPct: number;
+  tempLabel: string;
+  gpuLabel: string;
+  workerStatus: WorkerStatus;
+  statusLabel: string;
+  statusDotTone: 'is-ready' | 'is-busy' | 'is-paused' | 'is-offline';
+  isOffline: boolean;
+  isSharingEnabled: boolean;
+}
+
+export function deriveLocalGpuMetrics(telemetry: LocalGpuTelemetry | null): LocalGpuMetrics {
+  const hasWorker = Boolean(telemetry?.worker_id);
+  const totalVram = telemetry?.total_vram_mb ?? 0;
+  const availableVram = telemetry?.available_vram_mb ?? 0;
+  const usedVram = hasWorker && totalVram > 0 ? Math.max(0, totalVram - availableVram) : 0;
+  const usedVramPct =
+    hasWorker && totalVram > 0
+      ? Math.max(0, Math.min(100, Math.round((usedVram / totalVram) * 100)))
+      : 0;
+  const utilPct = hasWorker
+    ? Math.max(0, Math.min(100, telemetry?.utilization_percent ?? 0))
+    : 0;
+  const tempLabel =
+    telemetry?.temperature_c !== null && telemetry?.temperature_c !== undefined
+      ? `${telemetry.temperature_c}°C`
+      : '--°C';
+  const gpuLabel = hasWorker
+    ? formatCompactGpuName(telemetry?.gpu_name ?? 'GPU')
+    : 'No GPU';
+  const workerStatus: WorkerStatus = telemetry?.worker_status ?? 'offline';
+  const statusMeta = WORKER_STATUS_META[workerStatus];
+  return {
+    hasWorker,
+    totalVram,
+    availableVram,
+    usedVram,
+    usedVramPct,
+    utilPct,
+    tempLabel,
+    gpuLabel,
+    workerStatus,
+    statusLabel: statusMeta.label,
+    statusDotTone: statusMeta.dotTone,
+    isOffline: workerStatus === 'offline',
+    isSharingEnabled: Boolean(telemetry?.sharing_enabled),
+  };
+}
 
 export const JOB_STATUS_META: Record<
   JobStatus,
@@ -23,34 +105,6 @@ export function isPendingJobStatus(status: JobStatus): boolean {
 
 export function formatVramMb(mb: number): string {
   return `${mb.toLocaleString('en-US')} MB`;
-}
-
-export function formatVramPair(availableMb: number, totalMb: number): {
-  mbLabel: string;
-  gbLabel: string;
-} {
-  const availGb = (availableMb / 1024).toFixed(1);
-  const totalGb = (totalMb / 1024).toFixed(1);
-  return {
-    mbLabel: `${availableMb.toLocaleString('en-US')} / ${totalMb.toLocaleString('en-US')} MB`,
-    gbLabel: `${availGb} / ${totalGb} GB free`,
-  };
-}
-
-export function computeVramSegments(
-  availableMb: number,
-  totalMb: number,
-  segmentCount = 24,
-): { usedSegments: number; freeSegments: number } {
-  if (totalMb <= 0) {
-    return { usedSegments: 0, freeSegments: segmentCount };
-  }
-  const usedRatio = Math.max(0, Math.min(1, (totalMb - availableMb) / totalMb));
-  const usedSegments = Math.round(usedRatio * segmentCount);
-  return {
-    usedSegments,
-    freeSegments: Math.max(0, segmentCount - usedSegments),
-  };
 }
 
 export function formatRelativeTime(isoTimestamp: string): string {

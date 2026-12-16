@@ -5,7 +5,7 @@ import { LoginView } from './components/LoginView';
 import { PeersView } from './components/PeersView';
 import { RegisterView } from './components/RegisterView';
 import { SettingsView } from './components/SettingsView';
-import { Sidebar } from './components/Sidebar';
+import { TopNavBar } from './components/TopNavBar';
 import {
   api,
   countPendingApprovals,
@@ -262,7 +262,7 @@ export function App() {
   if (screen === 'home' && user) {
     return (
       <div className="app-shell">
-        <Sidebar
+        <TopNavBar
           user={user}
           activeNav={activeNav}
           pendingApprovalCount={pendingApprovalCount}
