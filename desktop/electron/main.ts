@@ -24,7 +24,7 @@ function createMainWindow(): void {
     height: 800,
     minWidth: 960,
     minHeight: 680,
-    backgroundColor: '#06070B',
+    backgroundColor: '#1E1F29',
     title: 'Aether',
     autoHideMenuBar: true,
     webPreferences: {
