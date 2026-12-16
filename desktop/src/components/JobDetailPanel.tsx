@@ -5,6 +5,7 @@ import {
   Check,
   Download,
   FileCode2,
+  FileText,
   Loader2,
   Package,
   Square,
@@ -69,6 +70,58 @@ const DDP_BACKEND_LABEL: Record<DdpBackend, string> = {
   nccl: 'NCCL',
   gloo: 'Gloo',
 };
+
+function sanitizeLogFilename(jobName: string, jobId: string): string {
+  const slug = jobName
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48) || 'job';
+  return `${slug}-${jobId.slice(0, 8)}-logs.txt`;
+}
+
+export function formatJobLogsExport(job: JobDetail, events: JobEvent[]): string {
+  const headerLines = [
+    `Aether Training Log Export`,
+    `Job: ${job.job_name} (${job.job_id})`,
+    `Status: ${job.status}`,
+    `Mode: ${job.training_mode}${job.training_mode === 'distributed' ? ` (world_size=${job.world_size}, backend=${job.ddp_backend})` : ''}`,
+    `Entry File: ${job.entry_file}`,
+    `Sender: ${job.sender_name} (${job.sender_aether_id})`,
+    `Target: ${job.training_mode === 'distributed' ? `${job.world_size} workers` : `${job.target_worker_name ?? 'worker'} (${job.target_gpu_name ?? 'GPU'})`}`,
+    `Exported At: ${new Date().toISOString()}`,
+    `Events: ${events.length}`,
+    '------------------------------------------------------------------------',
+  ];
+
+  const ordered = [...events].sort((a, b) => a.seq - b.seq);
+  const bodyLines = ordered.map((ev) => {
+    const rankTag =
+      ev.worker_rank !== null && ev.worker_rank !== undefined
+        ? `[R${ev.worker_rank}]`
+        : '[SYS]';
+    const tag = getEventTag(ev.event_type).label;
+    return `${ev.created_at} ${rankTag} [${tag}] ${ev.message}`;
+  });
+
+  return [...headerLines, ...bodyLines].join('\n') + '\n';
+}
+
+function triggerTextDownload(filename: string, content: string): void {
+  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const anchor = document.createElement('a');
+    anchor.href = objectUrl;
+    anchor.download = filename;
+    anchor.style.display = 'none';
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+  } finally {
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+  }
+}
 
 function formatEventTime(iso: string): string {
   const parsed = new Date(iso);
@@ -506,6 +559,26 @@ export function JobDetailPanel({
         </div>
 
         <div className="job-detail-actions">
+          <button
+            type="button"
+            className="btn-secondary job-export-logs-btn"
+            disabled={events.length === 0}
+            title={
+              events.length === 0
+                ? 'No events recorded yet'
+                : 'Export full timestamped event and rank log stream'
+            }
+            onClick={() =>
+              triggerTextDownload(
+                sanitizeLogFilename(job.job_name, job.job_id),
+                formatJobLogsExport(job, events),
+              )
+            }
+          >
+            <FileText size={13} strokeWidth={1.85} aria-hidden="true" />
+            <span>Download Logs (.txt)</span>
+          </button>
+
           {hasInputArtifact ? (
             <button
               type="button"

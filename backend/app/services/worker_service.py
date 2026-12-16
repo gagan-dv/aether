@@ -1,4 +1,7 @@
+import asyncio
 from datetime import UTC, datetime, timedelta
+import ipaddress
+import time
 from uuid import UUID
 
 from sqlalchemy import and_, delete, or_, select
@@ -20,11 +23,43 @@ from app.schemas.workers import (
     GpuDeviceResponse,
     GpuDeviceStatus,
     MyWorkersResponse,
+    PeerNetworkClass,
+    PeerReachabilityResponse,
     WorkerHeartbeatRequest,
     WorkerHeartbeatResponse,
     WorkerRegisterRequest,
     WorkerResponse,
 )
+
+_TAILSCALE_V4 = ipaddress.ip_network("100.64.0.0/10")
+_TAILSCALE_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+
+
+def _clean_optional_text(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    return cleaned or None
+
+
+def classify_peer_network(host: str | None) -> PeerNetworkClass:
+    """Classify a peer host into Tailscale Mesh, LAN, or WAN."""
+    if not host:
+        return "lan"
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        lowered = host.lower()
+        if lowered.endswith(".ts.net"):
+            return "tailscale"
+        if lowered in {"localhost"} or lowered.endswith(".local"):
+            return "lan"
+        return "wan"
+    if (ip.version == 4 and ip in _TAILSCALE_V4) or (ip.version == 6 and ip in _TAILSCALE_V6):
+        return "tailscale"
+    if ip.is_private or ip.is_loopback or ip.is_link_local:
+        return "lan"
+    return "wan"
 
 
 class WorkerServiceError(AppServiceError):
@@ -47,6 +82,7 @@ def _to_gpu_response(
         available_vram_mb=gpu.available_vram_mb,
         utilization_percent=gpu.utilization_percent,
         temperature_c=gpu.temperature_c,
+        compute_capability=gpu.compute_capability,
         status=effective_status,
     )
 
@@ -68,6 +104,9 @@ def _to_worker_response(
         sharing_enabled=worker.sharing_enabled,
         last_seen=worker.last_seen,
         cuda_version=worker.cuda_version,
+        driver_version=worker.driver_version,
+        pytorch_version=worker.pytorch_version,
+        cuda_runtime_version=worker.cuda_runtime_version,
         listen_port=worker.listen_port,
         advertised_host=worker.advertised_host,
         ddp_interface=worker.ddp_interface,
@@ -129,6 +168,8 @@ async def _sync_registered_gpus(
             gpu.available_vram_mb = item.available_vram_mb
             gpu.utilization_percent = item.utilization_percent
             gpu.temperature_c = item.temperature_c
+            if item.compute_capability is not None:
+                gpu.compute_capability = _clean_optional_text(item.compute_capability)
             gpu.status = item.status
         return existing_gpus
 
@@ -152,6 +193,7 @@ async def _sync_registered_gpus(
             available_vram_mb=item.available_vram_mb,
             utilization_percent=item.utilization_percent,
             temperature_c=item.temperature_c,
+            compute_capability=_clean_optional_text(item.compute_capability),
             status=item.status,
         )
         db.add(gpu)
@@ -193,7 +235,13 @@ async def register_worker(
             existing.status = "online"
             existing.last_seen = now
             if payload.cuda_version is not None:
-                existing.cuda_version = payload.cuda_version.strip() or None
+                existing.cuda_version = _clean_optional_text(payload.cuda_version)
+            if payload.driver_version is not None:
+                existing.driver_version = _clean_optional_text(payload.driver_version)
+            if payload.pytorch_version is not None:
+                existing.pytorch_version = _clean_optional_text(payload.pytorch_version)
+            if payload.cuda_runtime_version is not None:
+                existing.cuda_runtime_version = _clean_optional_text(payload.cuda_runtime_version)
             if payload.listen_port is not None:
                 existing.listen_port = payload.listen_port
             existing.advertised_host = payload.advertised_host or "127.0.0.1"
@@ -222,7 +270,10 @@ async def register_worker(
             status="online",
             sharing_enabled=False,
             last_seen=now,
-            cuda_version=payload.cuda_version.strip() if payload.cuda_version else None,
+            cuda_version=_clean_optional_text(payload.cuda_version),
+            driver_version=_clean_optional_text(payload.driver_version),
+            pytorch_version=_clean_optional_text(payload.pytorch_version),
+            cuda_runtime_version=_clean_optional_text(payload.cuda_runtime_version),
             listen_port=payload.listen_port,
             advertised_host=payload.advertised_host or "127.0.0.1",
             ddp_interface=payload.ddp_interface,
@@ -272,6 +323,12 @@ async def record_worker_heartbeat(
         worker.advertised_host = payload.advertised_host
     if "ddp_interface" in payload.model_fields_set:
         worker.ddp_interface = payload.ddp_interface
+    if payload.driver_version is not None:
+        worker.driver_version = _clean_optional_text(payload.driver_version)
+    if payload.pytorch_version is not None:
+        worker.pytorch_version = _clean_optional_text(payload.pytorch_version)
+    if payload.cuda_runtime_version is not None:
+        worker.cuda_runtime_version = _clean_optional_text(payload.cuda_runtime_version)
 
     gpus = await _load_worker_gpus(db, worker.worker_id)
     gpus_by_id = {gpu.gpu_id: gpu for gpu in gpus}
@@ -293,6 +350,8 @@ async def record_worker_heartbeat(
         target_gpu.status = update_item.status
         if update_item.temperature_c is not None:
             target_gpu.temperature_c = update_item.temperature_c
+        if update_item.compute_capability is not None:
+            target_gpu.compute_capability = _clean_optional_text(update_item.compute_capability)
 
     async with job_transaction(db, storage) as tx:
         if payload.status == "offline":
@@ -459,7 +518,100 @@ async def list_available_peer_gpus(
                 utilization_percent=gpu.utilization_percent,
                 status=gpu.status,  # type: ignore[arg-type]
                 last_seen=worker.last_seen,  # type: ignore[arg-type]
+                advertised_host=worker.advertised_host,
+                listen_port=worker.listen_port,
+                cuda_version=worker.cuda_version,
+                driver_version=worker.driver_version,
+                pytorch_version=worker.pytorch_version,
+                cuda_runtime_version=worker.cuda_runtime_version,
+                compute_capability=gpu.compute_capability,
             )
             for gpu, worker, owner in rows
         ]
     )
+
+
+async def probe_peer_reachability(
+    db: AsyncSession,
+    current_user: User,
+    worker_id: UUID,
+    *,
+    timeout_seconds: float = 1.5,
+) -> PeerReachabilityResponse:
+    """Probe TCP RTT to an authorized friend's (or own) worker advertised host without accepting user IPs."""
+    worker = await db.scalar(select(Worker).where(Worker.worker_id == worker_id))
+    if worker is None:
+        raise WorkerServiceError(
+            status_code=404,
+            message="Worker not found.",
+            code="WORKER_NOT_FOUND",
+        )
+    if worker.owner_user_id != current_user.user_id:
+        friend_ids = await _accepted_friend_ids(db, current_user.user_id)
+        if worker.owner_user_id not in friend_ids:
+            raise WorkerServiceError(
+                status_code=404,
+                message="Worker not found.",
+                code="WORKER_NOT_FOUND",
+            )
+
+    worker_id_str = str(worker.worker_id)
+    host = worker.advertised_host
+    port = worker.listen_port or 8765
+    network_class = classify_peer_network(host)
+    await db.rollback()
+    if not host:
+        return PeerReachabilityResponse(
+            worker_id=worker_id_str,
+            advertised_host=None,
+            listen_port=port,
+            network_class=network_class,
+            reachable=False,
+            latency_ms=None,
+            probe_mode="missing_host",
+        )
+
+    started = time.perf_counter()
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port),
+            timeout=timeout_seconds,
+        )
+        elapsed_ms = max(1, round((time.perf_counter() - started) * 1000))
+        writer.close()
+        try:
+            await asyncio.wait_for(writer.wait_closed(), timeout=0.5)
+        except (OSError, TimeoutError):
+            pass
+        del reader
+        return PeerReachabilityResponse(
+            worker_id=worker_id_str,
+            advertised_host=host,
+            listen_port=port,
+            network_class=network_class,
+            reachable=True,
+            latency_ms=elapsed_ms,
+            probe_mode="tcp_connect",
+        )
+    except ConnectionRefusedError:
+        # Remote TCP stack answered with RST, confirming host reachability while DDP port is idle.
+        elapsed_ms = max(1, round((time.perf_counter() - started) * 1000))
+        return PeerReachabilityResponse(
+            worker_id=worker_id_str,
+            advertised_host=host,
+            listen_port=port,
+            network_class=network_class,
+            reachable=True,
+            latency_ms=elapsed_ms,
+            probe_mode="tcp_rst",
+        )
+    except (OSError, TimeoutError):
+        return PeerReachabilityResponse(
+            worker_id=worker_id_str,
+            advertised_host=host,
+            listen_port=port,
+            network_class=network_class,
+            reachable=False,
+            latency_ms=None,
+            probe_mode="unreachable",
+        )

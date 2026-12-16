@@ -130,6 +130,14 @@ export interface LocalWorkerSummary {
   advertised_host: string | null;
   ddp_interface: string | null;
   listen_port: number | null;
+  gpu_name?: string | null;
+  total_vram_mb?: number | null;
+  available_vram_mb?: number | null;
+  cuda_version?: string | null;
+  driver_version?: string | null;
+  pytorch_version?: string | null;
+  cuda_runtime_version?: string | null;
+  compute_capability?: string | null;
 }
 
 export interface LocalGpuTelemetry {
@@ -140,6 +148,10 @@ export interface LocalGpuTelemetry {
   hostname: string | null;
   advertised_host: string | null;
   cuda_version: string;
+  driver_version?: string | null;
+  pytorch_version?: string | null;
+  cuda_runtime_version?: string | null;
+  compute_capability?: string | null;
   available_vram_mb: number;
   total_vram_mb: number;
   utilization_percent: number;
@@ -164,6 +176,25 @@ export interface PeerGpu {
   availability: PeerAvailability;
   last_seen: string;
   advertised_host?: string | null;
+  listen_port?: number | null;
+  cuda_version?: string | null;
+  driver_version?: string | null;
+  pytorch_version?: string | null;
+  cuda_runtime_version?: string | null;
+  compute_capability?: string | null;
+}
+
+export type PeerNetworkClass = 'lan' | 'tailscale' | 'wan';
+
+export interface PeerReachabilityResult {
+  worker_id: string;
+  advertised_host: string | null;
+  listen_port: number | null;
+  network_class: PeerNetworkClass;
+  reachable: boolean;
+  latency_ms: number | null;
+  probe_mode: 'tcp_connect' | 'tcp_rst' | 'unreachable' | 'missing_host';
+  control_plane_rtt_ms?: number;
 }
 
 export type TrainingMode = 'single' | 'distributed';

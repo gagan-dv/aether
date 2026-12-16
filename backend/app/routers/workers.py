@@ -12,6 +12,7 @@ from app.schemas.jobs import WorkerJobClaimResponse
 from app.schemas.workers import (
     AvailablePeerGpusResponse,
     MyWorkersResponse,
+    PeerReachabilityResponse,
     WorkerHeartbeatRequest,
     WorkerHeartbeatResponse,
     WorkerRegisterRequest,
@@ -23,6 +24,7 @@ from app.services.storage_service import StorageService, get_storage_service
 from app.services.worker_service import (
     list_available_peer_gpus,
     list_my_workers,
+    probe_peer_reachability,
     record_worker_heartbeat,
     register_worker,
     set_worker_sharing,
@@ -112,3 +114,14 @@ async def get_available_gpus(
     user, _claims = auth
     timeout = get_settings().worker_heartbeat_timeout_seconds
     return await list_available_peer_gpus(db, user, timeout)
+
+
+@gpus_router.get("/{worker_id}/reachability", response_model=PeerReachabilityResponse)
+async def check_peer_gpu_reachability(
+    worker_id: UUID,
+    auth: tuple[User, TokenClaims] = Depends(require_auth),
+    db: AsyncSession = Depends(get_db),
+) -> PeerReachabilityResponse:
+    """Run a pre-flight TCP reachability check against an authorized peer worker's advertised host."""
+    user, _claims = auth
+    return await probe_peer_reachability(db, user, worker_id)

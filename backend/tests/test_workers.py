@@ -439,3 +439,102 @@ async def test_worker_advertised_host_and_ddp_interface_validation_and_defaults(
             headers=alice_h,
         )
     ).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_gpu_hardware_runtime_telemetry_and_peer_reachability(
+    client: httpx.AsyncClient,
+) -> None:
+    alice = await register_user(client, "Alice Runtime", "alice-rt@aether.dev")
+    bob = await register_user(client, "Bob Runtime", "bob-rt@aether.dev")
+    stranger = await register_user(client, "Eve Outsider", "eve-rt@aether.dev")
+    alice_h = auth_headers(alice["token"])
+    bob_h = auth_headers(bob["token"])
+    stranger_h = auth_headers(stranger["token"])
+
+    # Become friends (Alice <-> Bob).
+    req = (
+        await client.post(
+            "/api/v1/friends/requests",
+            json={"aether_id": bob["aether_id"]},
+            headers=alice_h,
+        )
+    ).json()
+    assert (
+        await client.post(
+            f"/api/v1/friends/requests/{req['friendship_id']}/respond",
+            json={"decision": "accepted"},
+            headers=bob_h,
+        )
+    ).status_code == 200
+
+    # Register Bob's worker with extended hardware + runtime telemetry.
+    reg_payload = _sample_register_payload("bob-rt-node", "bob-rt.local")
+    reg_payload["advertised_host"] = "100.64.0.42"
+    reg_payload["listen_port"] = 59999
+    reg_payload["driver_version"] = "570.133.20"
+    reg_payload["pytorch_version"] = "2.6.0+cu124"
+    reg_payload["cuda_runtime_version"] = "CUDA 12.4"
+    reg_payload["gpu_devices"][0]["compute_capability"] = "8.6"
+    reg = await client.post("/api/v1/workers/register", json=reg_payload, headers=bob_h)
+    assert reg.status_code == 200, reg.text
+    reg_body = reg.json()
+    bob_wid = reg_body["worker_id"]
+    assert reg_body["driver_version"] == "570.133.20"
+    assert reg_body["pytorch_version"] == "2.6.0+cu124"
+    assert reg_body["cuda_runtime_version"] == "CUDA 12.4"
+    assert reg_body["gpus"][0]["compute_capability"] == "8.6"
+
+    # Enable sharing so Alice sees Bob in /api/v1/gpus/available with full telemetry.
+    assert (
+        await client.patch(
+            f"/api/v1/workers/{bob_wid}/sharing",
+            json={"sharing_enabled": True},
+            headers=bob_h,
+        )
+    ).status_code == 200
+    avail = (await client.get("/api/v1/gpus/available", headers=alice_h)).json()["gpus"]
+    assert len(avail) == 1
+    assert avail[0]["advertised_host"] == "100.64.0.42"
+    assert avail[0]["listen_port"] == 59999
+    assert avail[0]["driver_version"] == "570.133.20"
+    assert avail[0]["pytorch_version"] == "2.6.0+cu124"
+    assert avail[0]["cuda_runtime_version"] == "CUDA 12.4"
+    assert avail[0]["compute_capability"] == "8.6"
+
+    # Partial heartbeat omitting new fields preserves existing values.
+    hb_keep = await client.post(
+        f"/api/v1/workers/{bob_wid}/heartbeat",
+        json={"gpu_devices": []},
+        headers=bob_h,
+    )
+    assert hb_keep.status_code == 200
+    assert hb_keep.json()["gpus"][0]["compute_capability"] == "8.6"
+
+    # Stranger receives 404 from reachability endpoint.
+    stranger_probe = await client.get(
+        f"/api/v1/gpus/{bob_wid}/reachability",
+        headers=stranger_h,
+    )
+    assert stranger_probe.status_code == 404
+
+    # Friend probing Tailscale host returns classified tailscale network.
+    ts_probe = await client.get(f"/api/v1/gpus/{bob_wid}/reachability", headers=alice_h)
+    assert ts_probe.status_code == 200
+    ts_body = ts_probe.json()
+    assert ts_body["network_class"] == "tailscale"
+    assert ts_body["advertised_host"] == "100.64.0.42"
+
+    # Localhost worker produces fast LAN TCP RST reachability when port is idle.
+    hb_lan = await client.post(
+        f"/api/v1/workers/{bob_wid}/heartbeat",
+        json={"gpu_devices": [], "advertised_host": "127.0.0.1"},
+        headers=bob_h,
+    )
+    assert hb_lan.status_code == 200
+    lan_probe = await client.get(f"/api/v1/gpus/{bob_wid}/reachability", headers=alice_h)
+    assert lan_probe.status_code == 200
+    lan_body = lan_probe.json()
+    assert lan_body["network_class"] == "lan"
+    assert lan_body["reachable"] is True
+    assert lan_body["latency_ms"] is not None and lan_body["latency_ms"] >= 1

@@ -405,8 +405,76 @@
   flex-shrink: 0;
 }
 
-.peer-run-job-btn {
+.peer-run-job-btn,
+.peer-reach-btn {
   white-space: nowrap;
+}
+
+.peer-row-actions-fixed {
+  flex-wrap: wrap;
+}
+
+.hardware-pills-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.hardware-telemetry-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-recessed);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.reachability-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  border: 1px solid var(--border-subtle);
+}
+
+.reachability-pill.is-ok {
+  color: var(--signal-sage-bright);
+  background: var(--signal-sage-dim);
+  border-color: var(--signal-sage-border);
+}
+
+.reachability-pill.is-fail {
+  color: var(--signal-crimson-ink);
+  background: var(--signal-crimson-dim);
+  border-color: var(--signal-crimson-border);
+}
+
+.reachability-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.reachability-dot.is-ok {
+  background-color: var(--signal-sage);
+}
+
+.reachability-dot.is-fail {
+  background-color: var(--signal-crimson);
 }
 
 .request-row {

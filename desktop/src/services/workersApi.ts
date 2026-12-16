@@ -3,6 +3,7 @@ import type {
   LocalWorkerSummary,
   PeerAvailability,
   PeerGpu,
+  PeerReachabilityResult,
   WorkerStatus,
 } from '../types/aether';
 import { authorizedRequestJson } from './apiClient';
@@ -15,6 +16,7 @@ interface BackendGpuDevice {
   available_vram_mb: number;
   utilization_percent: number;
   temperature_c: number | null;
+  compute_capability?: string | null;
   status: 'available' | 'busy' | 'offline';
 }
 
@@ -27,6 +29,9 @@ export interface BackendWorker {
   sharing_enabled: boolean;
   last_seen: string | null;
   cuda_version: string | null;
+  driver_version?: string | null;
+  pytorch_version?: string | null;
+  cuda_runtime_version?: string | null;
   listen_port: number | null;
   advertised_host: string | null;
   ddp_interface: string | null;
@@ -51,6 +56,12 @@ interface BackendAvailablePeerGpu {
   status: 'available' | 'busy' | 'offline';
   last_seen: string;
   advertised_host?: string | null;
+  listen_port?: number | null;
+  cuda_version?: string | null;
+  driver_version?: string | null;
+  pytorch_version?: string | null;
+  cuda_runtime_version?: string | null;
+  compute_capability?: string | null;
 }
 
 interface BackendAvailablePeerGpusResponse {
@@ -107,6 +118,10 @@ export function toLocalGpuTelemetry(worker: BackendWorker | null): LocalGpuTelem
     hostname: worker.hostname,
     advertised_host: worker.advertised_host ?? null,
     cuda_version: worker.cuda_version ?? 'CUDA --',
+    driver_version: worker.driver_version ?? null,
+    pytorch_version: worker.pytorch_version ?? null,
+    cuda_runtime_version: worker.cuda_runtime_version ?? null,
+    compute_capability: primaryGpu?.compute_capability ?? null,
     available_vram_mb: primaryGpu?.available_vram_mb ?? 0,
     total_vram_mb: primaryGpu?.total_vram_mb ?? 0,
     utilization_percent: primaryGpu?.utilization_percent ?? 0,
@@ -125,6 +140,7 @@ export function toLocalWorkerSummary(worker: BackendWorker | null): LocalWorkerS
   if (!worker) {
     return null;
   }
+  const primaryGpu = worker.gpus[0];
   return {
     worker_id: worker.worker_id,
     worker_name: worker.worker_name,
@@ -134,6 +150,14 @@ export function toLocalWorkerSummary(worker: BackendWorker | null): LocalWorkerS
     advertised_host: worker.advertised_host ?? null,
     ddp_interface: worker.ddp_interface ?? null,
     listen_port: worker.listen_port,
+    gpu_name: primaryGpu?.gpu_name ?? null,
+    total_vram_mb: primaryGpu?.total_vram_mb ?? null,
+    available_vram_mb: primaryGpu?.available_vram_mb ?? null,
+    cuda_version: worker.cuda_version ?? null,
+    driver_version: worker.driver_version ?? null,
+    pytorch_version: worker.pytorch_version ?? null,
+    cuda_runtime_version: worker.cuda_runtime_version ?? null,
+    compute_capability: primaryGpu?.compute_capability ?? null,
   };
 }
 
@@ -159,6 +183,12 @@ function toPeerGpu(item: BackendAvailablePeerGpu): PeerGpu {
     availability: mapPeerAvailability(item.status),
     last_seen: item.last_seen,
     advertised_host: item.advertised_host ?? null,
+    listen_port: item.listen_port ?? null,
+    cuda_version: item.cuda_version ?? null,
+    driver_version: item.driver_version ?? null,
+    pytorch_version: item.pytorch_version ?? null,
+    cuda_runtime_version: item.cuda_runtime_version ?? null,
+    compute_capability: item.compute_capability ?? null,
   };
 }
 
@@ -191,6 +221,22 @@ export const workersApi = {
         { method: 'GET' },
       );
     return response.gpus.map(toPeerGpu);
+  },
+
+  /**
+   * Runs a pre-flight DDP TCP reachability probe against an authorized peer worker.
+   */
+  async checkPeerReachability(workerId: string): Promise<PeerReachabilityResult> {
+    const startedAt = performance.now();
+    const result = await authorizedRequestJson<PeerReachabilityResult>(
+      `/api/v1/gpus/${encodeURIComponent(workerId)}/reachability`,
+      { method: 'GET' },
+    );
+    const controlPlaneRttMs = Math.max(1, Math.round(performance.now() - startedAt));
+    return {
+      ...result,
+      control_plane_rtt_ms: controlPlaneRttMs,
+    };
   },
 
   /**

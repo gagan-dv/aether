@@ -67,6 +67,7 @@ class GpuDeviceRegisterInput(BaseModel):
     utilization_percent: int = Field(ge=0, le=100)
     status: GpuDeviceStatus = "available"
     temperature_c: int | None = Field(default=None, ge=-20, le=150)
+    compute_capability: str | None = Field(default=None, max_length=32)
 
 
 class WorkerRegisterRequest(BaseModel):
@@ -76,6 +77,9 @@ class WorkerRegisterRequest(BaseModel):
     hostname: str = Field(min_length=1, max_length=255)
     gpu_devices: list[GpuDeviceRegisterInput] = Field(default_factory=list)
     cuda_version: str | None = Field(default=None, max_length=64)
+    driver_version: str | None = Field(default=None, max_length=64)
+    pytorch_version: str | None = Field(default=None, max_length=64)
+    cuda_runtime_version: str | None = Field(default=None, max_length=64)
     listen_port: int | None = Field(default=None, ge=1, le=65535)
     advertised_host: str | None = Field(default=None, max_length=255)
     ddp_interface: str | None = Field(default=None, max_length=64)
@@ -100,6 +104,7 @@ class GpuDeviceHeartbeatInput(BaseModel):
     utilization_percent: int = Field(ge=0, le=100)
     status: GpuDeviceStatus = "available"
     temperature_c: int | None = Field(default=None, ge=-20, le=150)
+    compute_capability: str | None = Field(default=None, max_length=32)
 
 
 class WorkerHeartbeatRequest(BaseModel):
@@ -107,6 +112,9 @@ class WorkerHeartbeatRequest(BaseModel):
 
     gpu_devices: list[GpuDeviceHeartbeatInput] = Field(default_factory=list)
     status: WorkerOnlineStatus = "online"
+    driver_version: str | None = Field(default=None, max_length=64)
+    pytorch_version: str | None = Field(default=None, max_length=64)
+    cuda_runtime_version: str | None = Field(default=None, max_length=64)
     advertised_host: str | None = Field(default=None, max_length=255)
     ddp_interface: str | None = Field(default=None, max_length=64)
 
@@ -137,6 +145,7 @@ class GpuDeviceResponse(BaseModel):
     available_vram_mb: int
     utilization_percent: int
     temperature_c: int | None = None
+    compute_capability: str | None = None
     status: GpuDeviceStatus
 
 
@@ -151,6 +160,9 @@ class WorkerResponse(BaseModel):
     sharing_enabled: bool
     last_seen: datetime | None
     cuda_version: str | None = None
+    driver_version: str | None = None
+    pytorch_version: str | None = None
+    cuda_runtime_version: str | None = None
     listen_port: int | None = None
     advertised_host: str | None = None
     ddp_interface: str | None = None
@@ -192,9 +204,32 @@ class AvailablePeerGpuResponse(BaseModel):
     utilization_percent: int
     status: GpuDeviceStatus
     last_seen: datetime
+    advertised_host: str | None = None
+    listen_port: int | None = None
+    cuda_version: str | None = None
+    driver_version: str | None = None
+    pytorch_version: str | None = None
+    cuda_runtime_version: str | None = None
+    compute_capability: str | None = None
 
 
 class AvailablePeerGpusResponse(BaseModel):
     """Available peer GPUs visible to the authenticated user."""
 
     gpus: list[AvailablePeerGpuResponse]
+
+
+PeerNetworkClass = Literal["lan", "tailscale", "wan"]
+PeerProbeMode = Literal["tcp_connect", "tcp_rst", "unreachable", "missing_host"]
+
+
+class PeerReachabilityResponse(BaseModel):
+    """Pre-flight TCP reachability and network classification for a trusted peer worker."""
+
+    worker_id: str
+    advertised_host: str | None = None
+    listen_port: int | None = None
+    network_class: PeerNetworkClass
+    reachable: bool
+    latency_ms: int | None = None
+    probe_mode: PeerProbeMode

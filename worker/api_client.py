@@ -271,6 +271,9 @@ class WorkerControlPlaneClient:
                     "worker_name": worker_name,
                     "hostname": hostname,
                     "cuda_version": probe.cuda_version,
+                    "driver_version": probe.driver_version,
+                    "pytorch_version": probe.pytorch_version,
+                    "cuda_runtime_version": probe.cuda_runtime_version,
                     "listen_port": listen_port,
                     "advertised_host": advertised_host,
                     "ddp_interface": ddp_interface,
@@ -308,6 +311,12 @@ class WorkerControlPlaneClient:
             "status": worker_status,
             "ddp_interface": ddp_interface,
         }
+        if probe.driver_version is not None:
+            hb_payload["driver_version"] = probe.driver_version
+        if probe.pytorch_version is not None:
+            hb_payload["pytorch_version"] = probe.pytorch_version
+        if probe.cuda_runtime_version is not None:
+            hb_payload["cuda_runtime_version"] = probe.cuda_runtime_version
         if advertised_host is not None:
             hb_payload["advertised_host"] = advertised_host
 

@@ -7,6 +7,7 @@ import {
   Inbox,
   Loader2,
   Play,
+  Radio,
   RefreshCw,
   Search,
   UserPlus,
@@ -15,7 +16,12 @@ import {
 } from 'lucide-react';
 import { useClusterSync } from '../context/ClusterSyncContext';
 import { ApiError, api } from '../services/api';
-import type { PeerLookupResult, User } from '../types/aether';
+import type {
+  PeerLookupResult,
+  PeerNetworkClass,
+  PeerReachabilityResult,
+  User,
+} from '../types/aether';
 import {
   formatCompactGpuName,
   formatRelativeTime,
@@ -35,6 +41,12 @@ const AETHER_ID_REGEX = /^AETH-[A-Z0-9]{4}-[A-Z0-9]{4}$/;
 function getErrorMessage(error: unknown, fallback: string): string {
   return error instanceof ApiError ? error.message : fallback;
 }
+
+const NETWORK_CLASS_LABEL: Record<PeerNetworkClass, string> = {
+  tailscale: 'Tailscale Mesh',
+  lan: 'LAN',
+  wan: 'Direct WAN',
+};
 
 function clearLookupFriendship(prev: PeerLookupResult): PeerLookupResult {
   return {
@@ -65,6 +77,10 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
   const [actionError, setActionError] = useState<string | null>(null);
   const [confirmUnfriendId, setConfirmUnfriendId] = useState<string | null>(null);
   const [outgoingExpanded, setOutgoingExpanded] = useState(false);
+  const [reachabilityByWorker, setReachabilityByWorker] = useState<
+    Record<string, PeerReachabilityResult>
+  >({});
+  const [probingWorkerIds, setProbingWorkerIds] = useState<Record<string, boolean>>({});
 
   const lookupSeqRef = useRef(0);
   const lookupBusyRef = useRef(false);
@@ -261,6 +277,34 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
       clearLookupFriendship,
       () => setConfirmUnfriendId(null),
     );
+  }
+
+  async function handleTestReachability(workerId: string) {
+    if (probingWorkerIds[workerId]) return;
+    setProbingWorkerIds((prev) => ({ ...prev, [workerId]: true }));
+    try {
+      const result = await api.checkPeerReachability(workerId);
+      setReachabilityByWorker((prev) => ({ ...prev, [workerId]: result }));
+    } catch {
+      setReachabilityByWorker((prev) => ({
+        ...prev,
+        [workerId]: {
+          worker_id: workerId,
+          advertised_host: null,
+          listen_port: null,
+          network_class: 'lan',
+          reachable: false,
+          latency_ms: null,
+          probe_mode: 'unreachable',
+        },
+      }));
+    } finally {
+      setProbingWorkerIds((prev) => {
+        const next = { ...prev };
+        delete next[workerId];
+        return next;
+      });
+    }
   }
 
   const friends = snapshot?.friends ?? [];
@@ -540,6 +584,25 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
                       peerStatus === 'busy' && friend.has_active_job
                         ? `${friend.active_jobs_count} active job${friend.active_jobs_count === 1 ? '' : 's'}`
                         : undefined;
+                    const reachability = liveGpu
+                      ? reachabilityByWorker[liveGpu.worker_id]
+                      : undefined;
+                    const isProbing = Boolean(
+                      liveGpu && probingWorkerIds[liveGpu.worker_id],
+                    );
+                    const hwPills: string[] = [];
+                    if (liveGpu?.compute_capability) {
+                      hwPills.push(`CC ${liveGpu.compute_capability}`);
+                    }
+                    if (liveGpu?.driver_version) {
+                      hwPills.push(`Driver ${liveGpu.driver_version}`);
+                    }
+                    if (liveGpu?.cuda_version) {
+                      hwPills.push(liveGpu.cuda_version);
+                    }
+                    if (liveGpu?.pytorch_version) {
+                      hwPills.push(`PyTorch ${liveGpu.pytorch_version}`);
+                    }
 
                     return (
                       <div key={friend.friendship_id} className="peer-list-row">
@@ -562,7 +625,43 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
                                 {formatVramMb(liveGpu.free_vram_mb)} free
                               </span>
                             ) : null}
+                            {reachability ? (
+                              <span
+                                className={`reachability-pill mono-data ${
+                                  reachability.reachable ? 'is-ok' : 'is-fail'
+                                }`}
+                                title={
+                                  reachability.reachable
+                                    ? `${reachability.advertised_host ?? 'peer'} (${reachability.probe_mode === 'tcp_rst' ? 'host responded; DDP port idle' : 'TCP connected'})`
+                                    : 'Peer advertised host did not respond'
+                                }
+                              >
+                                <span
+                                  className={`reachability-dot ${
+                                    reachability.reachable ? 'is-ok' : 'is-fail'
+                                  }`}
+                                  aria-hidden="true"
+                                />
+                                <span>
+                                  {reachability.reachable
+                                    ? `${reachability.latency_ms ?? reachability.control_plane_rtt_ms ?? 1} ms · ${NETWORK_CLASS_LABEL[reachability.network_class]}`
+                                    : `Unreachable · ${NETWORK_CLASS_LABEL[reachability.network_class]}`}
+                                </span>
+                              </span>
+                            ) : null}
                           </div>
+                          {hwPills.length > 0 ? (
+                            <div
+                              className="hardware-pills-row mono-data"
+                              aria-label={`${friend.name} GPU hardware telemetry`}
+                            >
+                              {hwPills.map((label) => (
+                                <span key={label} className="hardware-telemetry-pill">
+                                  {label}
+                                </span>
+                              ))}
+                            </div>
+                          ) : null}
                         </div>
 
                         <div className="peer-row-actions-fixed">
@@ -589,6 +688,22 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
                             </>
                           ) : (
                             <>
+                              {peerStatus === 'ready' && liveGpu ? (
+                                <button
+                                  type="button"
+                                  className="btn-ghost-sm peer-reach-btn"
+                                  disabled={isBusy || isProbing}
+                                  title={`Measure DDP reachability to ${liveGpu.advertised_host ?? liveGpu.worker_name}`}
+                                  onClick={() => void handleTestReachability(liveGpu.worker_id)}
+                                >
+                                  {isProbing ? (
+                                    <Loader2 size={12} className="spin" aria-hidden="true" />
+                                  ) : (
+                                    <Radio size={12} strokeWidth={1.9} aria-hidden="true" />
+                                  )}
+                                  <span>Test Reachability</span>
+                                </button>
+                              ) : null}
                               {peerStatus === 'ready' && liveGpu && onSubmitJobToWorker ? (
                                 <button
                                   type="button"

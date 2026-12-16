@@ -57,6 +57,9 @@ class Worker(Base):
         nullable=True,
     )
     cuda_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    driver_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    pytorch_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    cuda_runtime_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
     listen_port: Mapped[int | None] = mapped_column(Integer, nullable=True)
     advertised_host: Mapped[str | None] = mapped_column(String(255), nullable=True)
     ddp_interface: Mapped[str | None] = mapped_column(String(64), nullable=True)

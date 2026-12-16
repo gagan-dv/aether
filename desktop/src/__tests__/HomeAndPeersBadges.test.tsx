@@ -7,6 +7,7 @@ import {
   ClusterSyncProvider,
   type ClusterSyncAdapter,
 } from '../context/ClusterSyncContext';
+import { api } from '../services/api';
 import type {
   FriendsSnapshot,
   JobDetail,
@@ -206,6 +207,53 @@ describe('Unified peer status, Run Job actions, and Recent Jobs badge hierarchy'
     expect(
       peersContainer.querySelector('.peer-status-pill.is-ready'),
     ).not.toBeNull();
+  });
+
+  it('displays hardware runtime pills and Tailscale reachability latency badge in PeersView', async () => {
+    const idleFriend = makeFriend({ has_active_job: false });
+    const richGpu = makePeerGpu({
+      availability: 'available',
+      advertised_host: '100.64.0.12',
+      compute_capability: '8.9',
+      driver_version: '570.133.20',
+      cuda_version: 'CUDA 12.8',
+      pytorch_version: '2.6.0',
+    });
+
+    const reachSpy = vi.spyOn(api, 'checkPeerReachability').mockResolvedValue({
+      worker_id: 'worker-rohan',
+      advertised_host: '100.64.0.12',
+      listen_port: 8765,
+      network_class: 'tailscale',
+      reachable: true,
+      latency_ms: 9,
+      probe_mode: 'tcp_rst',
+      control_plane_rtt_ms: 14,
+    });
+
+    const adapter = makeAdapter(
+      {
+        friends: [idleFriend],
+        incoming_requests: [],
+        outgoing_requests: [],
+      },
+      [richGpu],
+    );
+
+    render(
+      <ClusterSyncProvider user={makeUser()} adapter={adapter} pollIntervalMs={60_000}>
+        <PeersView user={makeUser()} onSubmitJobToWorker={vi.fn()} />
+      </ClusterSyncProvider>,
+    );
+
+    expect(await screen.findByText('CC 8.9')).toBeTruthy();
+    expect(screen.getByText('Driver 570.133.20')).toBeTruthy();
+    expect(screen.getByText('CUDA 12.8')).toBeTruthy();
+    expect(screen.getByText('PyTorch 2.6.0')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Test Reachability' }));
+    expect(await screen.findByText('9 ms · Tailscale Mesh')).toBeTruthy();
+    expect(reachSpy).toHaveBeenCalledWith('worker-rohan');
   });
 
   it('shows monochrome job summary counts and plain muted DDP metadata without rainbow or boxed mode pills', () => {

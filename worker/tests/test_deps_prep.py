@@ -17,6 +17,7 @@ import deps_prep
 import deps_staging
 from deps_staging import RequirementsValidationError, ensure_pip_wheel_cache_dir
 import docker_launcher
+import gpu_probe
 import safety
 from shared import aether_policy
 
@@ -198,3 +199,40 @@ def test_worker_policy_parity_with_shared_module(tmp_path: Path) -> None:
         tf.addfile(tinfo)
     with pytest.raises(archive_utils.UnsafeArchiveError):
         archive_utils.safe_extract_archive(fifo_tar, tmp_path / "out_tar")
+
+
+def test_gpu_probe_rich_telemetry_and_runtime_fallbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gpu_probe._read_pytorch_runtime.cache_clear()
+
+    class FakeMem:
+        total = 8 * 1024 * 1024 * 1024
+        free = 6 * 1024 * 1024 * 1024
+
+    class FakeUtil:
+        gpu = 12
+
+    monkeypatch.setattr(gpu_probe.pynvml, "nvmlInit", lambda: None)
+    monkeypatch.setattr(gpu_probe.pynvml, "nvmlShutdown", lambda: None)
+    monkeypatch.setattr(gpu_probe.pynvml, "nvmlDeviceGetCount", lambda: 1)
+    monkeypatch.setattr(gpu_probe.pynvml, "nvmlDeviceGetHandleByIndex", lambda _i: object())
+    monkeypatch.setattr(gpu_probe.pynvml, "nvmlDeviceGetName", lambda _h: b"NVIDIA RTX 4060")
+    monkeypatch.setattr(gpu_probe.pynvml, "nvmlDeviceGetMemoryInfo", lambda _h: FakeMem())
+    monkeypatch.setattr(gpu_probe.pynvml, "nvmlDeviceGetUtilizationRates", lambda _h: FakeUtil())
+    monkeypatch.setattr(gpu_probe.pynvml, "nvmlDeviceGetTemperature", lambda _h, _s: 44)
+    monkeypatch.setattr(gpu_probe.pynvml, "nvmlSystemGetCudaDriverVersion_v2", lambda: 12080)
+    monkeypatch.setattr(gpu_probe.pynvml, "nvmlSystemGetDriverVersion", lambda: b"570.133.20")
+    monkeypatch.setattr(gpu_probe.pynvml, "nvmlDeviceGetCudaComputeCapability", lambda _h: (8, 9))
+
+    # Even if torch is absent, probe returns NVML driver + CC cleanly.
+    monkeypatch.setattr(gpu_probe, "_read_pytorch_runtime", lambda: (None, None))
+    result = gpu_probe.probe_gpus()
+    assert result.cuda_version == "CUDA 12.8"
+    assert result.driver_version == "570.133.20"
+    assert result.pytorch_version is None
+    assert result.gpus[0].compute_capability == "8.9"
+    reg_payload = result.gpus[0].to_register_payload()
+    assert reg_payload["compute_capability"] == "8.9"
+    hb_payload = result.gpus[0].to_heartbeat_payload(gpu_id="gpu-1")
+    assert hb_payload["compute_capability"] == "8.9"

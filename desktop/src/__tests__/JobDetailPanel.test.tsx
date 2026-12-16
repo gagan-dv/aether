@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { JobDetailPanel } from '../components/JobDetailPanel';
+import { JobDetailPanel, formatJobLogsExport } from '../components/JobDetailPanel';
 import type { JobArchivePreview, JobDetail } from '../types/aether';
 
 afterEach(() => {
@@ -208,5 +208,81 @@ describe('JobDetailPanel pre-approval Code & Files inspector', () => {
       expect(screen.getByText("print('sender inspect')")).toBeTruthy();
     });
     expect(loadPreview).toHaveBeenCalledWith('job-456', expect.any(AbortSignal));
+  });
+
+  it('exports timestamped rank logs via Download Logs (.txt) button', () => {
+    const events = [
+      {
+        event_id: 'ev-2',
+        seq: 2,
+        worker_id: 'w-1',
+        worker_rank: 1,
+        event_type: 'log',
+        message: 'epoch=2 loss=0.12',
+        created_at: '2026-12-16T00:01:02Z',
+      },
+      {
+        event_id: 'ev-1',
+        seq: 1,
+        worker_id: 'w-0',
+        worker_rank: 0,
+        event_type: 'job_claimed',
+        message: 'Rank 0 started',
+        created_at: '2026-12-16T00:01:00Z',
+      },
+    ];
+    const job = buildJob({ job_id: 'job-export-1', status: 'completed' });
+    const exported = formatJobLogsExport(job, events);
+    expect(exported).toContain('Job: mnist-ddp-run (job-export-1)');
+    expect(exported.indexOf('Rank 0 started')).toBeLessThan(
+      exported.indexOf('epoch=2 loss=0.12'),
+    );
+    expect(exported).toContain('[R0] [CLAIMED] Rank 0 started');
+    expect(exported).toContain('[R1] [OUT] epoch=2 loss=0.12');
+
+    const createUrl = vi.fn(() => 'blob:mock-logs');
+    const revokeUrl = vi.fn();
+    vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: createUrl, revokeObjectURL: revokeUrl }));
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    const { rerender } = render(
+      <JobDetailPanel
+        currentUserId="user-sender"
+        job={job}
+        events={[]}
+        streamState="closed"
+        isLoading={false}
+        actionBusy={false}
+        actionError={null}
+        onApprove={vi.fn()}
+        onReject={vi.fn()}
+        onStop={vi.fn()}
+        onDownloadArtifact={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+    expect(
+      (screen.getByRole('button', { name: 'Download Logs (.txt)' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    rerender(
+      <JobDetailPanel
+        currentUserId="user-sender"
+        job={job}
+        events={events}
+        streamState="closed"
+        isLoading={false}
+        actionBusy={false}
+        actionError={null}
+        onApprove={vi.fn()}
+        onReject={vi.fn()}
+        onStop={vi.fn()}
+        onDownloadArtifact={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Download Logs (.txt)' }));
+    expect(createUrl).toHaveBeenCalledTimes(1);
+    expect(clickSpy).toHaveBeenCalledTimes(1);
+    vi.unstubAllGlobals();
+    clickSpy.mockRestore();
   });
 });

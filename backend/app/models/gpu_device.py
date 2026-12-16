@@ -28,6 +28,7 @@ class GpuDevice(Base):
     available_vram_mb: Mapped[int] = mapped_column(Integer, nullable=False)
     utilization_percent: Mapped[int] = mapped_column(Integer, nullable=False)
     temperature_c: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    compute_capability: Mapped[str | None] = mapped_column(String(32), nullable=True)
     status: Mapped[str] = mapped_column(
         SAEnum(
             "available",

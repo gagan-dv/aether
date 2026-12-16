@@ -22,6 +22,7 @@ import {
 import type { LocalWorkerSummary, User } from '../types/aether';
 import type { ManagedWorkerStatus } from '../vite-env';
 import { trackCardSpotlight } from '../utils/spotlight';
+import { formatVramMb } from '../utils/format';
 import { CopyIdControl } from './CopyIdControl';
 import { ServerUrlControl } from './ServerUrlControl';
 
@@ -155,6 +156,31 @@ export function SettingsView({
       ? `${formatHostDisplay(savedUrl)} · ${healthResult.latencyMs} ms`
       : `${formatHostDisplay(savedUrl)} · Unreachable`
     : formatHostDisplay(savedUrl);
+
+  const hardwarePills: string[] = [];
+  if (localWorker?.gpu_name) {
+    hardwarePills.push(localWorker.gpu_name);
+  }
+  if (localWorker?.total_vram_mb && localWorker.total_vram_mb > 0) {
+    const freeText =
+      localWorker.available_vram_mb !== null &&
+      localWorker.available_vram_mb !== undefined
+        ? `${formatVramMb(localWorker.available_vram_mb)} free / `
+        : '';
+    hardwarePills.push(`${freeText}${formatVramMb(localWorker.total_vram_mb)}`);
+  }
+  if (localWorker?.compute_capability) {
+    hardwarePills.push(`CC ${localWorker.compute_capability}`);
+  }
+  if (localWorker?.driver_version) {
+    hardwarePills.push(`Driver ${localWorker.driver_version}`);
+  }
+  if (localWorker?.cuda_version) {
+    hardwarePills.push(localWorker.cuda_version);
+  }
+  if (localWorker?.pytorch_version) {
+    hardwarePills.push(`PyTorch ${localWorker.pytorch_version}`);
+  }
 
   return (
     <main className="main-workspace view-enter">
@@ -398,6 +424,16 @@ export function SettingsView({
                   : 'Run worker/agent.py manually on headless Linux GPU hosts.'}
             </span>
           </div>
+
+          {hardwarePills.length > 0 ? (
+            <div className="hardware-pills-row mono-data" aria-label="Local GPU hardware and runtime telemetry">
+              {hardwarePills.map((label) => (
+                <span key={label} className="hardware-telemetry-pill">
+                  {label}
+                </span>
+              ))}
+            </div>
+          ) : null}
 
           {managedWorkerStatus?.error ? (
             <div className="form-alert" role="alert">
