@@ -17,8 +17,13 @@ from __future__ import annotations
 import ast
 from collections.abc import Callable
 from dataclasses import dataclass
+import ipaddress
 from pathlib import PurePosixPath
 import re
+
+# Shared overlay network CIDRs (Tailscale / Headscale RFC 6598 + ULA).
+TAILSCALE_IPV4_NET = ipaddress.ip_network("100.64.0.0/10")
+TAILSCALE_IPV6_NET = ipaddress.ip_network("fd7a:115c:a1e0::/48")
 
 # ---------------------------------------------------------------------------
 # AST Safety Scanner Rules

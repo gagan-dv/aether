@@ -1,0 +1,179 @@
+import {
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+  type ReactNode,
+  type Ref,
+} from 'react';
+import { X } from 'lucide-react';
+import { trackCardSpotlight } from '../utils/spotlight';
+
+export const MODAL_EXIT_MS = 160;
+
+export interface ModalDialogHandle {
+  requestClose: () => void;
+}
+
+interface ModalDialogProps {
+  isOpen?: boolean;
+  title: string;
+  titleId: string;
+  closeLabel: string;
+  closeDisabled?: boolean;
+  onClose: () => void;
+  backdropClassName?: string;
+  dialogClassName?: string;
+  headerClassName?: string;
+  headerMeta?: ReactNode;
+  dialogRef?: Ref<ModalDialogHandle>;
+  children: ReactNode;
+}
+
+/**
+ * Shared accessible modal shell with mousedown-safe backdrop dismissal, Escape key handling,
+ * reduced-motion-aware exit transitions, and a required onClose contract.
+ */
+export function ModalDialog({
+  isOpen = true,
+  title,
+  titleId,
+  closeLabel,
+  closeDisabled = false,
+  onClose,
+  backdropClassName,
+  dialogClassName,
+  headerClassName,
+  headerMeta,
+  dialogRef,
+  children,
+}: ModalDialogProps) {
+  const [isClosing, setIsClosing] = useState(false);
+  const closeTimerRef = useRef<number | null>(null);
+  const mouseDownOnBackdropRef = useRef(false);
+  const closeDisabledRef = useRef(closeDisabled);
+  closeDisabledRef.current = closeDisabled;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (!isOpen) {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+      setIsClosing(false);
+    }
+  }, [isOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+      }
+    };
+  }, []);
+
+  const requestClose = useCallback(() => {
+    if (closeDisabledRef.current || closeTimerRef.current !== null) {
+      return;
+    }
+    const reduceMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    if (reduceMotion) {
+      onCloseRef.current();
+      return;
+    }
+    setIsClosing(true);
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null;
+      setIsClosing(false);
+      onCloseRef.current();
+    }, MODAL_EXIT_MS);
+  }, []);
+
+  useImperativeHandle(dialogRef, () => ({ requestClose }), [requestClose]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !closeDisabledRef.current) {
+        event.preventDefault();
+        requestClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, requestClose]);
+
+  if (!isOpen) {
+    return null;
+  }
+
+  const backdropClasses = [
+    'modal-backdrop',
+    backdropClassName,
+    isClosing ? 'is-exiting' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const dialogClasses = [
+    'modal-dialog',
+    dialogClassName,
+    isClosing ? 'is-exiting' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const headerClasses = ['modal-header', headerClassName]
+    .filter(Boolean)
+    .join(' ');
+
+  return (
+    <div
+      className={backdropClasses}
+      role="presentation"
+      onMouseDown={(event) => {
+        mouseDownOnBackdropRef.current = event.target === event.currentTarget;
+      }}
+      onClick={(event) => {
+        const shouldClose =
+          mouseDownOnBackdropRef.current && event.target === event.currentTarget;
+        mouseDownOnBackdropRef.current = false;
+        if (shouldClose) {
+          requestClose();
+        }
+      }}
+    >
+      <section
+        className={dialogClasses}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        onMouseMove={trackCardSpotlight}
+      >
+        <header className={headerClasses}>
+          <div className="panel-title-group">
+            <h2 id={titleId} className="modal-title">
+              {title}
+            </h2>
+            {headerMeta}
+          </div>
+
+          <button
+            type="button"
+            className="modal-close-btn"
+            aria-label={closeLabel}
+            disabled={closeDisabled}
+            onClick={requestClose}
+          >
+            <X size={16} strokeWidth={1.75} aria-hidden="true" />
+          </button>
+        </header>
+
+        {children}
+      </section>
+    </div>
+  );
+}

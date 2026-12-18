@@ -1,6 +1,6 @@
 export type AppScreen = 'login' | 'register' | 'home';
 
-export type ActiveNavId = 'home' | 'peers' | 'jobs' | 'settings';
+export type ActiveNavId = 'home' | 'peers' | 'jobs';
 
 export interface User {
   id: string;

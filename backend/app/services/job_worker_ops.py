@@ -30,6 +30,7 @@ from app.services.job_state_machine import (
     cancel_sibling_workers,
     find_accepted_friendship,
     reclaim_job_prefixes,
+    reclaim_prefixes_for_finished_job,
 )
 from app.services.job_validation import (
     ACTIVE_WORKER_STATUSES,
@@ -258,12 +259,25 @@ async def claim_next_worker_job(
         claimed_input.file_hash,
         claimed_input.artifact_name,
     )
+    raw_resume = (claimed_job.runtime_metadata or {}).get("resume")
+    resume_meta = raw_resume if isinstance(raw_resume, dict) and raw_resume.get("storage_key") else None
 
     await db.commit()
     await reclaim_job_prefixes(storage, prefixes_to_clean)
     await db.refresh(claimed_job)
 
     input_download_url = await asyncio.to_thread(storage.generate_presigned_get_url, input_storage_key, expires_in=900)
+    resume_download_url: str | None = None
+    resume_sha256: str | None = None
+    resume_filename: str | None = None
+    if resume_meta is not None:
+        resume_download_url = await asyncio.to_thread(
+            storage.generate_presigned_get_url,
+            str(resume_meta["storage_key"]),
+            expires_in=900,
+        )
+        resume_sha256 = str(resume_meta["file_hash"])
+        resume_filename = str(resume_meta["artifact_name"]).split("/")[-1] or "checkpoint_latest.pt"
     detail = await load_job_detail(db, claimed_job, viewer_worker_id=target_worker_id)
     return WorkerJobClaimResponse(
         job=detail,
@@ -276,6 +290,9 @@ async def claim_next_worker_job(
         input_download_url=input_download_url,
         input_sha256=input_sha256,
         archive_filename=archive_filename,
+        resume_download_url=resume_download_url,
+        resume_sha256=resume_sha256,
+        resume_filename=resume_filename,
     )
 
 
@@ -387,7 +404,13 @@ async def complete_worker_job(
         )
 
     rank_final_status = resolve_rank_final_status(job, payload.status)
-    validated_artifacts = validate_declared_artifacts(job.job_id, payload.artifacts) if rank_final_status == "completed" else []
+    declared_items = (
+        payload.artifacts
+        if rank_final_status == "completed"
+        else [item for item in payload.artifacts if item.artifact_type.strip() == "checkpoint"]
+    )
+    validated_artifacts = validate_declared_artifacts(job.job_id, declared_items)
+    has_new_checkpoint = any(atype == "checkpoint" for _n, atype, _k, _h, _s in validated_artifacts)
     target_worker_id = worker.worker_id
 
     if validated_artifacts:
@@ -398,6 +421,13 @@ async def complete_worker_job(
         )
         assert_worker_completable(job, job_worker)
         rank_final_status = resolve_rank_final_status(job, payload.status)
+        declared_items = (
+            payload.artifacts
+            if rank_final_status == "completed"
+            else [item for item in payload.artifacts if item.artifact_type.strip() == "checkpoint"]
+        )
+        validated_artifacts = validate_declared_artifacts(job.job_id, declared_items)
+        has_new_checkpoint = any(atype == "checkpoint" for _n, atype, _k, _h, _s in validated_artifacts)
 
     now = datetime.now(UTC)
 
@@ -415,6 +445,22 @@ async def complete_worker_job(
         f"({len(validated_artifacts)} output artifact(s))."
     )
 
+    if validated_artifacts:
+        db.add_all(
+            [
+                Artifact(
+                    job_id=job.job_id,
+                    worker_id=target_worker_id,
+                    artifact_name=rel_name,
+                    artifact_type=artifact_type,
+                    storage_key=storage_key,
+                    file_hash=file_hash,
+                    size_bytes=size_bytes,
+                )
+                for rel_name, artifact_type, storage_key, file_hash, size_bytes in validated_artifacts
+            ]
+        )
+
     prefixes_to_clean: list[str] = []
     if rank_final_status in {"failed", "stopped"} and job.status == "running":
         prefixes_to_clean = await cancel_sibling_workers(
@@ -427,6 +473,7 @@ async def complete_worker_job(
             event_type=f"job_{rank_final_status}",
             mark_trigger_status=rank_final_status,
             preserve_existing_error=bool(payload.error_message),
+            has_new_checkpoint=has_new_checkpoint,
         )
     else:
         all_workers = list(
@@ -442,20 +489,6 @@ async def complete_worker_job(
         job_worker.status = rank_final_status
         job_worker.finished_at = now
         if rank_final_status == "completed":
-            db.add_all(
-                [
-                    Artifact(
-                        job_id=job.job_id,
-                        worker_id=target_worker_id,
-                        artifact_name=rel_name,
-                        artifact_type=artifact_type,
-                        storage_key=storage_key,
-                        file_hash=file_hash,
-                        size_bytes=size_bytes,
-                    )
-                    for rel_name, artifact_type, storage_key, file_hash, size_bytes in validated_artifacts
-                ]
-            )
             if all(jw.status == "completed" for jw in all_workers):
                 job.status = "completed"
                 job.completed_at = now
@@ -465,9 +498,16 @@ async def complete_worker_job(
             else:
                 event_type = "rank_completed"
         else:
-            if all(jw.finished_at is not None for jw in all_workers):
+            all_finished = all(jw.finished_at is not None for jw in all_workers)
+            if all_finished:
                 mutate_runtime_metadata(job, lambda meta: meta.__setitem__("execution_finalized", True))
-                prefixes_to_clean = [f"jobs/{job.job_id}/"]
+                prefixes_to_clean = await reclaim_prefixes_for_finished_job(
+                    db,
+                    job,
+                    all_finished=True,
+                    terminal_job_status=job.status,
+                    has_new_checkpoint=has_new_checkpoint,
+                )
             event_type = f"job_{rank_final_status}"
 
         db.add(JobEvent(job_id=job.job_id, worker_id=target_worker_id, event_type=event_type, message=summary_msg))
@@ -480,6 +520,6 @@ async def complete_worker_job(
         db,
         job,
         storage=storage,
-        include_download_urls=(final_job_status == "completed"),
+        include_download_urls=(final_job_status == "completed" or has_new_checkpoint),
         viewer_worker_id=target_worker_id,
     )

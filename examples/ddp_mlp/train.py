@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -43,7 +44,44 @@ def _parameter_checksum(module: nn.Module) -> float:
     return sum(float(param.detach().to(torch.float64).sum().item()) for param in module.parameters())
 
 
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Aether DDP MLP training example")
+    parser.add_argument(
+        "--resume-from",
+        default=os.environ.get("AETHER_RESUME_FROM") or None,
+        help="Optional path to a checkpoint_latest.pt file to resume from",
+    )
+    return parser.parse_args()
+
+
+def _save_checkpoint_atomic(
+    checkpoint_dir: Path,
+    *,
+    epoch: int,
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    backend: str,
+    world_size: int,
+) -> Path:
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    target = checkpoint_dir / "checkpoint_latest.pt"
+    tmp_path = checkpoint_dir / ".checkpoint_latest.pt.tmp"
+    torch.save(
+        {
+            "epoch": epoch,
+            "model_state_dict": {k: v.cpu() for k, v in model.state_dict().items()},
+            "optimizer_state_dict": optimizer.state_dict(),
+            "backend": backend,
+            "world_size": world_size,
+        },
+        tmp_path,
+    )
+    tmp_path.replace(target)
+    return target
+
+
 def main() -> None:
+    args = _parse_args()
     rank = int(os.environ.get("RANK", "0"))
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     master_addr = os.environ.get("MASTER_ADDR", "127.0.0.1")
@@ -68,9 +106,26 @@ def main() -> None:
         # Distinct initial seeds verify DDP broadcasts Rank 0 parameters and syncs gradients.
         torch.manual_seed(100 + rank)
         base_model = DdpMLP().to(device)
+        start_epoch = 1
+        resume_state: dict[str, object] | None = None
+        if args.resume_from:
+            resume_path = Path(args.resume_from)
+            if resume_path.is_file():
+                resume_state = torch.load(resume_path, map_location=device, weights_only=True)
+                if isinstance(resume_state.get("model_state_dict"), dict):
+                    base_model.load_state_dict(resume_state["model_state_dict"])  # type: ignore[arg-type]
+                if isinstance(resume_state.get("epoch"), int):
+                    start_epoch = int(resume_state["epoch"]) + 1
+                print(
+                    f"[Rank {rank}/{world_size}] resumed from {resume_path} at epoch={start_epoch}",
+                    flush=True,
+                )
+
         ddp_model = DDP(base_model, device_ids=[0]) if has_cuda else DDP(base_model)
 
         optimizer = torch.optim.SGD(ddp_model.parameters(), lr=0.05, momentum=0.9)
+        if resume_state is not None and isinstance(resume_state.get("optimizer_state_dict"), dict):
+            optimizer.load_state_dict(resume_state["optimizer_state_dict"])  # type: ignore[arg-type]
         loss_fn = nn.MSELoss()
 
         torch.manual_seed(1000 + rank)
@@ -78,11 +133,12 @@ def main() -> None:
         batch_size = 64
         x = torch.randn(batch_size, 32, device=device)
         target = torch.sin(x[:, :4])
+        checkpoint_dir = Path(os.environ.get("AETHER_CHECKPOINT_DIR", "/workspace/output/checkpoints"))
 
         history: list[dict[str, float | int]] = []
         start_time = time.perf_counter()
 
-        for epoch in range(1, epochs + 1):
+        for epoch in range(start_epoch, epochs + 1):
             optimizer.zero_grad(set_to_none=True)
             output = ddp_model(x)
             loss = loss_fn(output, target)
@@ -93,6 +149,15 @@ def main() -> None:
             loss_val = float(loss.item())
             history.append({"epoch": epoch, "loss": round(loss_val, 6)})
             print(f"[Rank {rank}/{world_size}] epoch={epoch} loss={loss_val:.6f}", flush=True)
+            if rank == 0:
+                _save_checkpoint_atomic(
+                    checkpoint_dir,
+                    epoch=epoch,
+                    model=ddp_model.module,
+                    optimizer=optimizer,
+                    backend=backend,
+                    world_size=world_size,
+                )
 
         local_checksum = _parameter_checksum(ddp_model.module)
         min_tensor = torch.tensor([local_checksum], dtype=torch.float64, device=device)
@@ -128,7 +193,8 @@ def main() -> None:
                 "backend": backend,
                 "world_size": world_size,
                 "epochs": epochs,
-                "final_loss": history[-1]["loss"],
+                "start_epoch": start_epoch,
+                "final_loss": history[-1]["loss"] if history else None,
                 "param_checksum": local_checksum,
                 "max_rank_param_diff": max_diff,
                 "total_seconds": round(time.perf_counter() - start_time, 4),

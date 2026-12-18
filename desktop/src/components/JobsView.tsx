@@ -1,12 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
-  Check,
   Plus,
   RefreshCw,
-  ShieldCheck,
   TerminalSquare,
-  X,
 } from 'lucide-react';
 import { useClusterSync } from '../context/ClusterSyncContext';
 import { api } from '../services/api';
@@ -28,7 +25,14 @@ interface JobsViewProps {
   onNavigateToPeers: () => void;
 }
 
-type JobFilterTab = 'all' | 'sent' | 'received';
+type JobFilterTab = 'all' | 'needs_approval' | 'submitted' | 'hosted';
+
+const EMPTY_TAB_LABEL: Record<JobFilterTab, string> = {
+  all: 'No jobs',
+  needs_approval: 'No jobs awaiting approval',
+  submitted: 'No submitted jobs yet',
+  hosted: 'No hosted jobs yet',
+};
 
 export function JobsView({
   user,
@@ -43,6 +47,7 @@ export function JobsView({
     allJobs,
     pendingApprovals,
     peerGpus,
+    localGpu,
     isInitialLoading: isLoadingList,
     jobsError: listError,
     selectedJobId,
@@ -87,18 +92,47 @@ export function JobsView({
     selectJob,
   ]);
 
-  // Keep a valid job selected when the snapshot loads or the selected job is removed.
+  const jobsForTab = useCallback(
+    (tab: JobFilterTab) => {
+      if (!snapshot) return [];
+      if (tab === 'needs_approval') return pendingApprovals;
+      if (tab === 'submitted') return snapshot.sent_jobs;
+      if (tab === 'hosted') return snapshot.received_jobs;
+      return allJobs;
+    },
+    [snapshot, pendingApprovals, allJobs],
+  );
+
+  const visibleJobs = useMemo(() => jobsForTab(filterTab), [jobsForTab, filterTab]);
+
+  const handleSelectFilterTab = useCallback(
+    (tab: JobFilterTab) => {
+      setFilterTab(tab);
+      const nextJobs = jobsForTab(tab);
+      if (selectedJobId && nextJobs.some((j) => j.job_id === selectedJobId)) {
+        return;
+      }
+      selectJob(nextJobs[0]?.job_id ?? null);
+    },
+    [jobsForTab, selectedJobId, selectJob],
+  );
+
+  // Keep a valid job selected when the snapshot loads or the selected job leaves the pool.
   useEffect(() => {
     if (!snapshot || requestedJobId) return;
-    if (selectedJobId && allJobs.some((j) => j.job_id === selectedJobId)) {
+    if (filterTab === 'all') {
+      if (selectedJobId && allJobs.some((j) => j.job_id === selectedJobId)) {
+        return;
+      }
+      selectJob(pendingApprovals[0]?.job_id ?? allJobs[0]?.job_id ?? null);
       return;
     }
-    if (pendingApprovals.length > 0) {
-      selectJob(pendingApprovals[0].job_id);
+    if (!selectedJobId) return;
+    if (visibleJobs.some((j) => j.job_id === selectedJobId)) {
       return;
     }
-    selectJob(allJobs[0]?.job_id ?? null);
-  }, [snapshot, requestedJobId, selectedJobId, allJobs, pendingApprovals, selectJob]);
+    selectJob(visibleJobs[0]?.job_id ?? null);
+  }, [snapshot, requestedJobId, filterTab, visibleJobs, selectedJobId, allJobs, pendingApprovals, selectJob]);
 
   async function handleDownloadArtifact(artifact: JobArtifact, signal?: AbortSignal) {
     if (!artifact.download_url) return;
@@ -115,13 +149,6 @@ export function JobsView({
     void refreshJobs();
     void refreshSelectedJob();
   }, [refreshJobs, refreshSelectedJob]);
-
-  const visibleJobs = useMemo(() => {
-    if (!snapshot) return [];
-    if (filterTab === 'sent') return snapshot.sent_jobs;
-    if (filterTab === 'received') return snapshot.received_jobs;
-    return allJobs;
-  }, [snapshot, filterTab, allJobs]);
 
   const runningCount = allJobs.filter((j) => j.status === 'running').length;
 
@@ -182,100 +209,6 @@ export function JobsView({
           <AlertCircle size={15} strokeWidth={1.75} aria-hidden="true" />
           <span>{actionError}</span>
         </div>
-      ) : null}
-
-      {pendingApprovals.length > 0 ? (
-        <section
-          className="panel-card bento-card approval-inbox-card is-wash-amber"
-          onMouseMove={trackCardSpotlight}
-          aria-label="Needs approval inbox"
-        >
-          <div className="panel-header">
-            <div className="panel-title-group">
-              <h2 className="panel-title">Needs Approval</h2>
-              <span className="panel-count mono-data">
-                {pendingApprovals.length}
-              </span>
-            </div>
-          </div>
-
-          <div className="approval-inbox-list">
-            {pendingApprovals.map((item) => {
-              const rowBusy = Boolean(busyJobIds[item.job_id]);
-              return (
-                <div
-                  key={item.job_id}
-                  className={`approval-row${
-                    selectedJobId === item.job_id ? ' is-selected' : ''
-                  }`}
-                >
-                  <button
-                    type="button"
-                    className="approval-row-info"
-                    onClick={() => selectJob(item.job_id)}
-                  >
-                    <div className="approval-row-top">
-                      <span className="cell-primary">{item.job_name}</span>
-                      {item.training_mode === 'distributed' ? (
-                        <span className="mode-tag is-ddp mono-data">
-                          DDP ×{item.world_size}
-                        </span>
-                      ) : null}
-                      <span className="mode-tag mono-data">
-                        {item.entry_file}
-                      </span>
-                      {item.upload_verified ? (
-                        <span className="status-badge is-sage">
-                          <ShieldCheck
-                            size={11}
-                            strokeWidth={2}
-                            aria-hidden="true"
-                          />
-                          <span>SHA-256 Verified</span>
-                        </span>
-                      ) : (
-                        <span className="status-badge is-amber">
-                          Upload Pending
-                        </span>
-                      )}
-                    </div>
-                    <div className="cell-secondary mono-data">
-                      From {item.sender_name} ({item.sender_aether_id}) · Worker{' '}
-                      {item.target_worker_name ?? '--'} · Submitted{' '}
-                      {formatRelativeTime(item.created_at)}
-                    </div>
-                  </button>
-
-                  <div className="approval-row-actions">
-                    <button
-                      type="button"
-                      className="btn-sage-sm"
-                      disabled={rowBusy || !item.upload_verified}
-                      title={
-                        item.upload_verified
-                          ? 'Approve job for execution on your local GPU'
-                          : 'Waiting for sender archive upload verification'
-                      }
-                      onClick={() => void respondToJob(item.job_id, 'approved')}
-                    >
-                      <Check size={13} strokeWidth={2} aria-hidden="true" />
-                      <span>Approve</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-danger-ghost"
-                      disabled={rowBusy}
-                      onClick={() => void respondToJob(item.job_id, 'rejected')}
-                    >
-                      <X size={13} strokeWidth={2} aria-hidden="true" />
-                      <span>Reject</span>
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </section>
       ) : null}
 
       {!isLoadingList && allJobs.length === 0 ? (
@@ -342,13 +275,18 @@ export function JobsView({
                 [
                   { id: 'all', label: 'All', count: allJobs.length },
                   {
-                    id: 'sent',
+                    id: 'needs_approval',
+                    label: 'Approval',
+                    count: pendingApprovals.length,
+                  },
+                  {
+                    id: 'submitted',
                     label: 'Sent',
                     count: snapshot?.sent_jobs.length ?? 0,
                   },
                   {
-                    id: 'received',
-                    label: 'Received',
+                    id: 'hosted',
+                    label: 'Hosted',
                     count: snapshot?.received_jobs.length ?? 0,
                   },
                 ] as const
@@ -361,7 +299,7 @@ export function JobsView({
                     role="tab"
                     aria-selected={active}
                     className={`jobs-filter-tab${active ? ' is-active' : ''}`}
-                    onClick={() => setFilterTab(tab.id)}
+                    onClick={() => handleSelectFilterTab(tab.id)}
                   >
                     <span>{tab.label}</span>
                     <span className="tab-count mono-data">{tab.count}</span>
@@ -387,17 +325,27 @@ export function JobsView({
                     aria-hidden="true"
                   />
                 </div>
-                <p className="empty-title">No jobs</p>
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  onClick={() => {
-                    setModalWorkerId(null);
-                    setIsSubmitModalOpen(true);
-                  }}
-                >
-                  New Job
-                </button>
+                <p className="empty-title">{EMPTY_TAB_LABEL[filterTab]}</p>
+                {filterTab === 'all' || filterTab === 'submitted' ? (
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => {
+                      setModalWorkerId(null);
+                      setIsSubmitModalOpen(true);
+                    }}
+                  >
+                    New Job
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => handleSelectFilterTab('all')}
+                  >
+                    Show All Jobs
+                  </button>
+                )}
               </div>
             ) : (
               visibleJobs.map((item) => {
@@ -460,6 +408,8 @@ export function JobsView({
             selectedJobId && busyJobIds[selectedJobId],
           )}
           actionError={actionError}
+          localGpu={localGpu}
+          peerGpus={peerGpus}
           onApprove={(jobId, approvalId) =>
             void respondToJob(jobId, 'approved', approvalId)
           }

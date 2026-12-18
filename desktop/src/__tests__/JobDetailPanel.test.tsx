@@ -285,4 +285,111 @@ describe('JobDetailPanel pre-approval Code & Files inspector', () => {
     vi.unstubAllGlobals();
     clickSpy.mockRestore();
   });
+
+  it('hides Stop Job from approvers on pending_approval, shows it to senders, and keeps Code & Files collapsed when no archive is uploaded', () => {
+    const loadPreview = vi.fn();
+    render(
+      <JobDetailPanel
+        currentUserId="user-provider"
+        job={buildJob({
+          status: 'pending_approval',
+          upload_verified: false,
+          runtime_metadata: {},
+          artifacts: [],
+        })}
+        events={[]}
+        streamState="closed"
+        isLoading={false}
+        actionBusy={false}
+        actionError={null}
+        onApprove={vi.fn()}
+        onReject={vi.fn()}
+        onStop={vi.fn()}
+        onDownloadArtifact={vi.fn().mockResolvedValue(undefined)}
+        loadPreview={loadPreview}
+      />,
+    );
+
+    expect(screen.queryByRole('button', { name: 'Stop Job' })).toBeNull();
+    expect(screen.getAllByRole('button', { name: 'Approve' })).toHaveLength(1);
+    expect(screen.getAllByRole('button', { name: 'Reject' })).toHaveLength(1);
+    expect(screen.queryByLabelText('Pre-approval Code and Files Inspector')).toBeNull();
+    expect(loadPreview).not.toHaveBeenCalled();
+
+    // Sender viewing pending_approval can stop the queued job (matching backend STOPPABLE_JOB_STATUSES).
+    cleanup();
+    render(
+      <JobDetailPanel
+        currentUserId="user-sender"
+        job={buildJob({
+          status: 'pending_approval',
+          upload_verified: false,
+          runtime_metadata: {},
+          artifacts: [],
+        })}
+        events={[]}
+        streamState="closed"
+        isLoading={false}
+        actionBusy={false}
+        actionError={null}
+        onApprove={vi.fn()}
+        onReject={vi.fn()}
+        onStop={vi.fn()}
+        onDownloadArtifact={vi.fn().mockResolvedValue(undefined)}
+        loadPreview={loadPreview}
+      />,
+    );
+    expect(screen.getByRole('button', { name: 'Stop Job' })).toBeTruthy();
+  });
+
+  it('renders full WORKER_LOST, ABANDONED, and EXPIRED event tags with proper failure/warn tones', () => {
+    render(
+      <JobDetailPanel
+        currentUserId="user-sender"
+        job={buildJob({ status: 'failed' })}
+        events={[
+          {
+            event_id: 'ev-1',
+            seq: 1,
+            worker_id: 'w-1',
+            worker_rank: 0,
+            event_type: 'worker_lost',
+            message: 'Worker connection lost mid-execution.',
+            created_at: '2026-12-18T01:00:00Z',
+          },
+          {
+            event_id: 'ev-2',
+            seq: 2,
+            worker_id: null,
+            worker_rank: null,
+            event_type: 'upload_abandoned',
+            message: 'Upload abandoned.',
+            created_at: '2026-12-18T01:00:01Z',
+          },
+          {
+            event_id: 'ev-3',
+            seq: 3,
+            worker_id: null,
+            worker_rank: null,
+            event_type: 'approval_expired',
+            message: 'Approval expired.',
+            created_at: '2026-12-18T01:00:02Z',
+          },
+        ]}
+        streamState="closed"
+        isLoading={false}
+        actionBusy={false}
+        actionError={null}
+        onApprove={vi.fn()}
+        onReject={vi.fn()}
+        onStop={vi.fn()}
+        onDownloadArtifact={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    const workerLostTag = screen.getByText('WORKER_LOST');
+    expect(workerLostTag.className).toContain('is-error');
+    expect(screen.getByText('ABANDONED').className).toContain('is-error');
+    expect(screen.getByText('EXPIRED').className).toContain('is-warn');
+  });
 });

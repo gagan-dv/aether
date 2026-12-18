@@ -169,6 +169,13 @@ class WorkerResponse(BaseModel):
     gpus: list[GpuDeviceResponse]
 
 
+class WorkerRegisterResponse(WorkerResponse):
+    """Worker registration response with optional ephemeral Headscale mesh credentials."""
+
+    mesh_login_server: str | None = None
+    mesh_auth_key: str | None = None
+
+
 class WorkerHeartbeatResponse(BaseModel):
     """Heartbeat confirmation carrying authoritative sharing_enabled state."""
 

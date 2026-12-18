@@ -5,6 +5,7 @@ import {
   autoDiscoverLanServerUrl,
   getApiBaseUrl,
   hasCustomApiBaseUrl,
+  isLoopbackHost,
   normalizeApiBaseUrl,
   resetApiBaseUrl,
   setApiBaseUrl,
@@ -166,5 +167,15 @@ describe('server config normalization and persistence', () => {
     expect(await autoDiscoverLanServerUrl(controller.signal)).toBeNull();
     expect(hasCustomApiBaseUrl()).toBe(false);
     delete window.aetherDiscovery;
+  });
+
+  it('recognizes IPv4, localhost, IPv6, and bracketed IPv6 loopback hosts', () => {
+    expect(isLoopbackHost('127.0.0.1')).toBe(true);
+    expect(isLoopbackHost('localhost')).toBe(true);
+    expect(isLoopbackHost('::1')).toBe(true);
+    expect(isLoopbackHost('[::1]')).toBe(true);
+    expect(isLoopbackHost('192.168.1.42')).toBe(false);
+    expect(isLoopbackHost('100.64.0.10')).toBe(false);
+    expect(isLoopbackHost(null)).toBe(false);
   });
 });

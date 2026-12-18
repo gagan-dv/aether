@@ -96,6 +96,7 @@ describe('LAN Auto-Discovery and Electron Managed Worker Controls', () => {
         onStartManagedWorker={onStart}
         onStopManagedWorker={onStop}
         onSwitchServerUrl={vi.fn().mockResolvedValue(undefined)}
+        onClose={vi.fn()}
       />,
     );
 
@@ -131,6 +132,7 @@ describe('LAN Auto-Discovery and Electron Managed Worker Controls', () => {
         onStartManagedWorker={onStart}
         onStopManagedWorker={onStop}
         onSwitchServerUrl={vi.fn().mockResolvedValue(undefined)}
+        onClose={vi.fn()}
       />,
     );
 
@@ -138,6 +140,139 @@ describe('LAN Auto-Discovery and Electron Managed Worker Controls', () => {
     expect(screen.getByText(/DDP IP 192\.168\.1\.42/i)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Stop Worker' }));
     expect(onStop).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps Identity free of Local Worker row and shows loopback DDP warning when a LAN server is detected', async () => {
+    window.aetherDiscovery = {
+      scan: vi.fn().mockResolvedValue([
+        {
+          ip: '192.168.1.42',
+          port: 8000,
+          url: 'http://192.168.1.42:8000',
+          hostname: 'gpu-host',
+          source: 'udp' as const,
+        },
+      ]),
+    };
+
+    const { rerender } = render(
+      <SettingsView
+        user={TEST_USER}
+        localWorker={{
+          worker_id: 'w-1',
+          worker_name: 'alice-gpu',
+          hostname: 'gpu-host',
+          status: 'online',
+          sharing_enabled: false,
+          advertised_host: '127.0.0.1',
+          ddp_interface: null,
+          listen_port: 8765,
+        }}
+        managedWorkerStatus={STOPPED_WORKER}
+        onSwitchServerUrl={vi.fn().mockResolvedValue(undefined)}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const identityCard = screen.getByLabelText('Operator identity');
+    expect(identityCard.textContent).toContain('Alice');
+    expect(identityCard.textContent).toContain('alice@aether.dev');
+    expect(identityCard.textContent).toContain('AETH-ALIC-1234');
+    expect(identityCard.textContent).not.toContain('Local Worker');
+
+    expect(
+      await screen.findByText(
+        'Loopback only — switch to LAN or mesh IP for multi-node DDP',
+      ),
+    ).toBeTruthy();
+
+    rerender(
+      <SettingsView
+        user={TEST_USER}
+        localWorker={{
+          worker_id: 'w-1',
+          worker_name: 'alice-gpu',
+          hostname: 'gpu-host',
+          status: 'online',
+          sharing_enabled: false,
+          advertised_host: '192.168.1.42',
+          ddp_interface: null,
+          listen_port: 8765,
+        }}
+        managedWorkerStatus={STOPPED_WORKER}
+        onSwitchServerUrl={vi.fn().mockResolvedValue(undefined)}
+        onClose={vi.fn()}
+      />,
+    );
+
+    expect(
+      screen.queryByText(
+        'Loopback only — switch to LAN or mesh IP for multi-node DDP',
+      ),
+    ).toBeNull();
+  });
+
+  it('does not re-trigger LAN scan when ServerUrlControl receives inline onDiscoveredServersChange callbacks', async () => {
+    const scanMock = vi.fn().mockResolvedValue([]);
+    window.aetherDiscovery = { scan: scanMock };
+
+    const { rerender } = render(
+      <ServerUrlControl
+        inputId="inline-cb-url"
+        variant="settings"
+        onDiscoveredServersChange={() => {}}
+      />,
+    );
+    await waitFor(() => expect(scanMock).toHaveBeenCalledTimes(1));
+
+    rerender(
+      <ServerUrlControl
+        inputId="inline-cb-url"
+        variant="settings"
+        onDiscoveredServersChange={() => {}}
+      />,
+    );
+    rerender(
+      <ServerUrlControl
+        inputId="inline-cb-url"
+        variant="settings"
+        onDiscoveredServersChange={() => {}}
+      />,
+    );
+    expect(scanMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders Settings as a centered dialog dismissible by Close button, Escape, and mousedown-safe backdrop click', async () => {
+    const onClose = vi.fn();
+    const { container } = render(
+      <SettingsView
+        user={TEST_USER}
+        localWorker={null}
+        managedWorkerStatus={STOPPED_WORKER}
+        onSwitchServerUrl={vi.fn().mockResolvedValue(undefined)}
+        onClose={onClose}
+      />,
+    );
+
+    const dialog = screen.getByRole('dialog', { name: 'Settings' });
+    const backdrop = container.querySelector('.settings-modal-backdrop')!;
+    expect(dialog.getAttribute('aria-modal')).toBe('true');
+
+    // Dragging mousedown from inside the dialog and releasing on backdrop must NOT close.
+    fireEvent.mouseDown(dialog);
+    fireEvent.click(backdrop);
+    await new Promise((resolve) => window.setTimeout(resolve, 200));
+    expect(onClose).toHaveBeenCalledTimes(0);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Close settings' }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(2));
+
+    fireEvent.mouseDown(backdrop);
+    fireEvent.click(backdrop);
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(3));
   });
 
   it('exposes Start Worker button directly in HomeView header and triggers start callback', async () => {

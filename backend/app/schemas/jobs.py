@@ -35,6 +35,8 @@ class JobCreateRequest(BaseModel):
     archive_filename: str = Field(min_length=1, max_length=255)
     archive_sha256: str = Field(min_length=64, max_length=64)
     archive_size_bytes: int = Field(gt=0)
+    resume_from_artifact_id: UUID | None = None
+    resume_from_job_id: UUID | None = None
 
 
 class JobRespondRequest(BaseModel):
@@ -173,6 +175,9 @@ class WorkerJobClaimResponse(BaseModel):
     input_download_url: str | None = None
     input_sha256: str | None = None
     archive_filename: str | None = None
+    resume_download_url: str | None = None
+    resume_sha256: str | None = None
+    resume_filename: str | None = None
 
 
 class JobEventInput(BaseModel):

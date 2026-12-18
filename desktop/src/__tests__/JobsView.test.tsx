@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { JobsView } from '../components/JobsView';
 import {
@@ -224,5 +224,223 @@ describe('JobsView live Ranks and Refresh sync via ClusterSyncContext', () => {
       expect(getJobMock.mock.calls.length).toBe(initialGetJobCalls + 2);
       expect(listJobsMock.mock.calls.length).toBe(initialListCalls + 2);
     });
+  });
+
+  it('filters jobs across All, Approval, Sent, and Hosted tabs with live counts, no duplicate top banner, and clean empty state', async () => {
+    const submittedJob: JobSummary = {
+      ...summary,
+      job_id: 'job-submitted-1',
+      job_name: 'my-submitted-run',
+      status: 'completed',
+      sender_user_id: user.id,
+      approval_decision: 'approved',
+    };
+    const hostedPendingJob: JobSummary = {
+      ...summary,
+      job_id: 'job-hosted-pending',
+      job_name: 'peer-pending-run',
+      training_mode: 'single',
+      world_size: 1,
+      status: 'pending_approval',
+      sender_user_id: 'user-a',
+      sender_name: 'Alice',
+      sender_aether_id: 'AETH-ALIC-2222',
+      approver_user_id: user.id,
+      approver_name: user.name,
+      approver_aether_id: user.aether_id,
+      target_worker_id: 'w-local',
+      target_worker_name: 'bob-local-gpu',
+      approval_decision: 'pending',
+    };
+    const hostedCompletedJob: JobSummary = {
+      ...hostedPendingJob,
+      job_id: 'job-hosted-done',
+      job_name: 'peer-done-run',
+      status: 'completed',
+      approval_decision: 'approved',
+    };
+
+    const pendingApprovalEntry = {
+      approval_id: 'appr-hosted-1',
+      worker_id: 'w-local',
+      worker_name: 'bob-local-gpu',
+      approver_user_id: user.id,
+      approver_name: user.name,
+      approver_aether_id: user.aether_id,
+      decision: 'pending' as const,
+      decided_at: null,
+    };
+
+    const detailsById: Record<string, JobDetail> = {
+      [submittedJob.job_id]: { ...detail, ...submittedJob, workers: [] },
+      [hostedPendingJob.job_id]: {
+        ...detail,
+        ...hostedPendingJob,
+        workers: [],
+        approval: pendingApprovalEntry,
+        approvals: [pendingApprovalEntry],
+      },
+      [hostedCompletedJob.job_id]: { ...detail, ...hostedCompletedJob, workers: [] },
+    };
+
+    adapter.listJobs = vi.fn().mockResolvedValue({
+      sent_jobs: [submittedJob],
+      received_jobs: [hostedPendingJob, hostedCompletedJob],
+    });
+    adapter.getJob = vi.fn(async (jobId: string) => detailsById[jobId]);
+
+    render(
+      <ClusterSyncProvider user={user} adapter={adapter} pollIntervalMs={60_000}>
+        <JobsView
+          user={user}
+          requestedJobId={null}
+          preselectedWorkerId={null}
+          openSubmitOnMount={false}
+          onConsumeIntent={vi.fn()}
+          onNavigateToPeers={vi.fn()}
+        />
+      </ClusterSyncProvider>,
+    );
+
+    const allTab = await screen.findByRole('tab', { name: /All\s*3/ });
+    const needsTab = screen.getByRole('tab', { name: /Approval\s*1/ });
+    const submittedTab = screen.getByRole('tab', { name: /Sent\s*1/ });
+    const hostedTab = screen.getByRole('tab', { name: /Hosted\s*2/ });
+
+    expect(allTab.getAttribute('aria-selected')).toBe('true');
+    expect(screen.queryByRole('region', { name: 'Needs approval inbox' })).toBeNull();
+    await waitFor(() => {
+      expect(screen.getAllByRole('button', { name: 'Approve' })).toHaveLength(1);
+      expect(screen.getAllByRole('button', { name: 'Reject' })).toHaveLength(1);
+    });
+
+    const ledger = screen.getByRole('region', { name: 'Training job ledger' });
+
+    // Switch to Sent tab -> shows only requester job and selects it.
+    fireEvent.click(submittedTab);
+    expect(submittedTab.getAttribute('aria-selected')).toBe('true');
+    expect(within(ledger).getByRole('button', { name: /my-submitted-run/ })).toBeTruthy();
+    expect(within(ledger).queryByRole('button', { name: /peer-done-run/ })).toBeNull();
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'my-submitted-run' })).toBeTruthy();
+    });
+
+    // Switch to Hosted tab -> shows both hosted jobs.
+    fireEvent.click(hostedTab);
+    expect(hostedTab.getAttribute('aria-selected')).toBe('true');
+    expect(within(ledger).getByRole('button', { name: /peer-pending-run/ })).toBeTruthy();
+    expect(within(ledger).getByRole('button', { name: /peer-done-run/ })).toBeTruthy();
+    expect(within(ledger).queryByRole('button', { name: /my-submitted-run/ })).toBeNull();
+
+    // Switch to Approval tab -> shows only pending approval job without duplicate banner.
+    fireEvent.click(needsTab);
+    expect(needsTab.getAttribute('aria-selected')).toBe('true');
+    expect(within(ledger).getByRole('button', { name: /peer-pending-run/ })).toBeTruthy();
+    expect(within(ledger).queryByRole('button', { name: /peer-done-run/ })).toBeNull();
+    expect(screen.queryByRole('region', { name: 'Needs approval inbox' })).toBeNull();
+
+    // Empty Hosted tab stays cleanly on empty state without bouncing.
+    cleanup();
+    adapter.listJobs = vi.fn().mockResolvedValue({
+      sent_jobs: [submittedJob],
+      received_jobs: [],
+    });
+    render(
+      <ClusterSyncProvider user={user} adapter={adapter} pollIntervalMs={60_000}>
+        <JobsView
+          user={user}
+          requestedJobId={null}
+          preselectedWorkerId={null}
+          openSubmitOnMount={false}
+          onConsumeIntent={vi.fn()}
+          onNavigateToPeers={vi.fn()}
+        />
+      </ClusterSyncProvider>,
+    );
+    fireEvent.click(await screen.findByRole('tab', { name: /Hosted\s*0/ }));
+    expect(screen.getByText('No hosted jobs yet')).toBeTruthy();
+    expect(screen.getByText('Select a job')).toBeTruthy();
+  });
+
+  it('renders live GPU telemetry strip inside JobDetailPanel only for running/approved jobs', async () => {
+    adapter.getMyWorkersRaw = vi.fn().mockResolvedValue({
+      heartbeat_timeout_seconds: 30,
+      workers: [
+        {
+          worker_id: 'w-0',
+          owner_user_id: user.id,
+          worker_name: 'node-0',
+          hostname: 'host-0',
+          status: 'online',
+          sharing_enabled: true,
+          last_seen: '2026-12-16T00:00:05Z',
+          gpus: [
+            {
+              gpu_id: 'g-0',
+              worker_id: 'w-0',
+              gpu_name: 'RTX 3050',
+              total_vram_mb: 4096,
+              available_vram_mb: 2048,
+              utilization_percent: 78,
+              temperature_c: 64,
+              status: 'busy',
+            },
+          ],
+        },
+      ],
+    });
+    adapter.getAvailablePeerGpus = vi.fn().mockResolvedValue([
+      {
+        id: 'pg-1',
+        worker_id: 'w-1',
+        worker_name: 'node-1',
+        owner_name: 'Charlie',
+        owner_aether_id: 'AETH-CHAR-3333',
+        gpu_name: 'RTX 4070',
+        free_vram_mb: 8192,
+        total_vram_mb: 12288,
+        utilization_percent: 55,
+        availability: 'in_use',
+        last_seen: '2026-12-16T00:00:05Z',
+      },
+    ]);
+
+    render(
+      <ClusterSyncProvider user={user} adapter={adapter} pollIntervalMs={60_000}>
+        <JobsView
+          user={user}
+          requestedJobId="job-ddp-1"
+          preselectedWorkerId={null}
+          openSubmitOnMount={false}
+          onConsumeIntent={vi.fn()}
+          onNavigateToPeers={vi.fn()}
+        />
+      </ClusterSyncProvider>,
+    );
+
+    const strip = await screen.findByLabelText('Live GPU telemetry');
+    expect(strip.textContent).toContain('VRAM 2048 / 4096 MB');
+    expect(strip.textContent).toContain('Load 78%');
+    expect(strip.textContent).toContain('Temp 64°C');
+    expect(strip.textContent).toContain('VRAM 4096 / 12288 MB');
+    expect(strip.textContent).toContain('Load 55%');
+
+    // Completed jobs do not show the live GPU telemetry strip.
+    cleanup();
+    adapter.getJob = vi.fn().mockResolvedValue({ ...detail, status: 'completed' });
+    render(
+      <ClusterSyncProvider user={user} adapter={adapter} pollIntervalMs={60_000}>
+        <JobsView
+          user={user}
+          requestedJobId="job-ddp-1"
+          preselectedWorkerId={null}
+          openSubmitOnMount={false}
+          onConsumeIntent={vi.fn()}
+          onNavigateToPeers={vi.fn()}
+        />
+      </ClusterSyncProvider>,
+    );
+    await screen.findByRole('heading', { name: 'ddp-sync-test' });
+    expect(screen.queryByLabelText('Live GPU telemetry')).toBeNull();
   });
 });

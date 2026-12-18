@@ -35,6 +35,7 @@ class Settings(BaseSettings):
     approved_offline_grace_seconds: int = 120
     friend_request_ttl_hours: int = 72
     job_approval_ttl_minutes: int = 30
+    artifact_retention_days: int = 14
     max_archive_size_bytes: int = 512 * 1024 * 1024
     s3_endpoint_url: str = "http://127.0.0.1:9000"
     s3_public_endpoint_url: str | None = None
@@ -42,6 +43,9 @@ class Settings(BaseSettings):
     s3_secret_key: str = "aether_rustfs_secret"
     s3_bucket_name: str = "aether-artifacts"
     s3_region: str = "us-east-1"
+    headscale_url: str | None = None
+    headscale_api_key: str | None = None
+    headscale_user: str = "aether-peers"
     cors_origins: Annotated[list[str], NoDecode] = [
         "http://localhost:5173",
         "http://127.0.0.1:5173",

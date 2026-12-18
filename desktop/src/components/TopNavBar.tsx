@@ -12,9 +12,11 @@ import { CopyIdControl } from './CopyIdControl';
 interface TopNavBarProps {
   user: User;
   activeNav: ActiveNavId;
+  settingsOpen?: boolean;
   pendingApprovalCount?: number;
   incomingFriendRequestCount?: number;
   onSelectNav: (nav: ActiveNavId) => void;
+  onOpenSettings: () => void;
   onLogout: () => void;
   isLoggingOut: boolean;
 }
@@ -29,7 +31,6 @@ const NAV_ITEMS: TopNavItem[] = [
   { id: 'home', label: 'Home', icon: Home },
   { id: 'peers', label: 'Peers & GPUs', icon: Network },
   { id: 'jobs', label: 'Jobs', icon: Activity },
-  { id: 'settings', label: 'Settings', icon: Settings },
 ];
 
 /**
@@ -38,9 +39,11 @@ const NAV_ITEMS: TopNavItem[] = [
 export function TopNavBar({
   user,
   activeNav,
+  settingsOpen = false,
   pendingApprovalCount = 0,
   incomingFriendRequestCount = 0,
   onSelectNav,
+  onOpenSettings,
   onLogout,
   isLoggingOut,
 }: TopNavBarProps) {
@@ -100,6 +103,18 @@ export function TopNavBar({
               idleLabel="Copy"
             />
           </div>
+
+          <button
+            type="button"
+            className={`top-nav-settings-btn${settingsOpen ? ' is-active' : ''}`}
+            onClick={onOpenSettings}
+            aria-label="Settings"
+            aria-haspopup="dialog"
+            aria-expanded={settingsOpen}
+            title="Settings"
+          >
+            <Settings size={15} strokeWidth={1.75} aria-hidden="true" />
+          </button>
 
           <button
             type="button"

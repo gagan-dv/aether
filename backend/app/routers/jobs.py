@@ -268,6 +268,10 @@ async def stream_job_ws(
             return
 
     await websocket.accept()
+    active_ws: set[WebSocket] | None = getattr(websocket.app.state, "active_websockets", None)
+    shutdown_event: asyncio.Event | None = getattr(websocket.app.state, "shutdown_event", None)
+    if active_ws is not None:
+        active_ws.add(websocket)
     last_seq = 0
     last_status: str | None = None
     tick_count = 0
@@ -275,6 +279,8 @@ async def stream_job_ws(
 
     try:
         while True:
+            if shutdown_event is not None and shutdown_event.is_set():
+                return
             tick_count += 1
             job_status: str | None = None
             job_completed_at_iso: str | None = None
@@ -372,7 +378,7 @@ async def stream_job_ws(
                 return
 
             await asyncio.sleep(0.05 if has_more_events else 0.25)
-    except (WebSocketDisconnect, RuntimeError, OSError):
+    except (WebSocketDisconnect, asyncio.CancelledError, RuntimeError, OSError):
         return
     except SQLAlchemyError:
         try:
@@ -380,3 +386,6 @@ async def stream_job_ws(
         except (WebSocketDisconnect, RuntimeError, OSError):
             pass
         return
+    finally:
+        if active_ws is not None:
+            active_ws.discard(websocket)

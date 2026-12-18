@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import ipaddress
 import logging
 import signal
@@ -31,6 +31,7 @@ from job_executor import (
     JobEventStream,
     execute_claimed_job,
 )
+from mesh_manager import UserspaceMeshManager
 from runner import RunnerConfig, cleanup_orphan_containers
 
 __all__ = [
@@ -75,6 +76,8 @@ class WorkerSettings(BaseSettings):
     listen_port: int = 8765
     advertise_host: str | None = None
     ddp_interface: str | None = None
+    mesh_bin_dir: str | None = None
+    mesh_tun: str | None = None
     heartbeat_interval_seconds: float = 5.0
 
 
@@ -98,6 +101,8 @@ class WorkerConfig:
     advertised_host: str = "127.0.0.1"
     advertise_host_auto_detected: bool = False
     ddp_interface: str | None = None
+    mesh_bin_dir: str | None = None
+    mesh_tun: str | None = None
 
 
 def resolve_outbound_ipv4(api_url: str) -> str:
@@ -188,7 +193,148 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
         advertised_host=advertised_host,
         advertise_host_auto_detected=auto_detected,
         ddp_interface=ddp_interface,
+        mesh_bin_dir=defaults.mesh_bin_dir,
+        mesh_tun=defaults.mesh_tun,
     )
+
+
+def _resolve_mesh_endpoint(
+    *,
+    mesh_ip: str | None,
+    is_userspace: bool,
+    fallback_host: str,
+    fallback_interface: str | None,
+    resolve_iface=resolve_interface_for_host,
+) -> tuple[str, str | None, bool]:
+    """Return `(advertised_host, ddp_interface, updated)` without advertising unroutable userspace IPs."""
+    if mesh_ip is None:
+        return fallback_host, fallback_interface, False
+    mesh_iface = resolve_iface(mesh_ip)
+    if is_userspace and mesh_iface is None:
+        logger.warning(
+            "Mesh joined in userspace-networking mode (%s) without a kernel interface; "
+            "keeping advertised_host=%s (ddp_interface=%s) because raw PyTorch DDP containers cannot route userspace IPs.",
+            mesh_ip,
+            fallback_host,
+            fallback_interface,
+        )
+        return fallback_host, fallback_interface, False
+    return mesh_ip, mesh_iface or fallback_interface, True
+
+
+def _run_heartbeat_loop(
+    config: WorkerConfig,
+    api: WorkerControlPlaneClient,
+    token_mgr: TokenManager,
+    controller: ActiveJobController,
+    stop_event: threading.Event,
+    *,
+    worker_id: str,
+    sharing_enabled: bool,
+    gpu_ids: list[str],
+    initial_probe,
+    active_advertised_host: str,
+    active_ddp_interface: str | None,
+) -> None:
+    last_probe = initial_probe
+    while not stop_event.wait(timeout=config.heartbeat_interval_seconds):
+        try:
+            last_probe = probe_gpus()
+        except GpuProbeError as exc:
+            logger.warning("NVML probe skipped during heartbeat; reusing last snapshot: %s", exc)
+
+        try:
+            hb_result = api.send_heartbeat(
+                worker_id,
+                last_probe,
+                gpu_ids,
+                force_gpu_busy=controller.busy_event.is_set(),
+                advertised_host=active_advertised_host,
+                ddp_interface=active_ddp_interface,
+            )
+            if hb_result.sharing_enabled != sharing_enabled:
+                sharing_enabled = hb_result.sharing_enabled
+                logger.info("Sharing state synced from control plane: sharing_enabled=%s", sharing_enabled)
+        except httpx.HTTPError as exc:
+            logger.warning("Heartbeat failed: %s", exc)
+            continue
+
+        active_job_id, active_job_worker_id = controller.active_identifiers()
+        is_cancelling = (
+            (active_job_id is not None and active_job_id in hb_result.cancelling_job_ids)
+            or (
+                active_job_worker_id is not None
+                and active_job_worker_id in hb_result.cancelling_job_worker_ids
+            )
+        )
+        if not sharing_enabled:
+            if controller.busy_event.is_set():
+                logger.info("Sharing disabled while executing job; firing local kill-switch.")
+                controller.request_remote_stop_async()
+            continue
+        if is_cancelling and controller.busy_event.is_set():
+            logger.info("Control plane marked active job %s as cancelling; firing local kill-switch.", active_job_id)
+            controller.request_remote_stop_async(expected_job_id=active_job_id)
+            continue
+
+        if config.enable_job_execution and not controller.busy_event.is_set():
+            try:
+                claim_data = api.claim_next_job(worker_id)
+            except (httpx.HTTPError, ValueError) as exc:
+                logger.warning("Job claim poll failed: %s", exc)
+                continue
+
+            claimed_job = claim_data.get("job")
+            if isinstance(claimed_job, dict) and claimed_job.get("job_id"):
+                job_id = str(claimed_job["job_id"])
+                assignment = (
+                    claimed_job.get("worker_assignment")
+                    if isinstance(claimed_job.get("worker_assignment"), dict)
+                    else {}
+                )
+                raw_jwid = assignment.get("job_worker_id")
+                controller.begin_job(job_id, job_worker_id=str(raw_jwid) if raw_jwid else None)
+                try:
+                    api.send_heartbeat(
+                        worker_id,
+                        last_probe,
+                        gpu_ids,
+                        force_gpu_busy=True,
+                        advertised_host=active_advertised_host,
+                        ddp_interface=active_ddp_interface,
+                    )
+                except httpx.HTTPError:
+                    pass
+
+                job_config = replace(
+                    config,
+                    advertised_host=active_advertised_host,
+                    ddp_interface=active_ddp_interface,
+                )
+                job_thread = threading.Thread(
+                    target=execute_claimed_job,
+                    args=(job_config, token_mgr, worker_id, claim_data, controller, stop_event),
+                    daemon=True,
+                )
+                controller.set_thread(job_thread)
+                job_thread.start()
+
+    if controller.busy_event.is_set():
+        controller.request_remote_stop_async()
+        controller.wait_current_job(timeout=config.shutdown_grace_seconds)
+
+    try:
+        api.send_heartbeat(
+            worker_id,
+            last_probe,
+            gpu_ids,
+            worker_status="offline",
+            advertised_host=active_advertised_host,
+            ddp_interface=active_ddp_interface,
+        )
+        logger.info("Marked worker %s offline cleanly.", worker_id)
+    except httpx.HTTPError as exc:
+        logger.warning("Could not mark worker %s offline on exit: %s", worker_id, exc)
 
 
 def run_agent(
@@ -221,7 +367,6 @@ def run_agent(
         logger.error("%s", exc)
         return 1
 
-    last_probe = initial_probe
     controller = ActiveJobController()
     token_mgr = TokenManager(
         access_token=config.access_token,
@@ -237,7 +382,7 @@ def run_agent(
             return 2
 
         try:
-            worker_id, sharing_enabled, gpu_ids = api.register_worker(
+            reg = api.register_worker_with_mesh(
                 worker_name=config.worker_name,
                 hostname=config.hostname,
                 listen_port=config.listen_port,
@@ -249,19 +394,13 @@ def run_agent(
             logger.error("Worker registration failed: %s", exc)
             return 1
 
+        worker_id = reg.worker_id
+        sharing_enabled = reg.sharing_enabled
+        gpu_ids = reg.gpu_ids
+
         removed_orphans = cleanup_orphan_containers(worker_id=worker_id)
         if removed_orphans:
             logger.info("Cleaned %d orphaned trainer container(s) for worker %s.", removed_orphans, worker_id)
-
-        logger.info(
-            "Registered worker=%s (%s) advertised_host=%s ddp_interface=%s with %d GPU(s); sharing_enabled=%s",
-            config.worker_name,
-            worker_id,
-            config.advertised_host,
-            config.ddp_interface,
-            len(initial_probe.gpus),
-            sharing_enabled,
-        )
 
         if config.once:
             try:
@@ -278,99 +417,52 @@ def run_agent(
                 logger.error("Single heartbeat failed: %s", exc)
                 return 1
 
-        while not stop_event.wait(timeout=config.heartbeat_interval_seconds):
-            try:
-                last_probe = probe_gpus()
-            except GpuProbeError as exc:
-                logger.warning("NVML probe skipped during heartbeat; reusing last snapshot: %s", exc)
-
-            try:
-                hb_result = api.send_heartbeat(
-                    worker_id,
-                    last_probe,
-                    gpu_ids,
-                    force_gpu_busy=controller.busy_event.is_set(),
-                    advertised_host=config.advertised_host,
-                    ddp_interface=config.ddp_interface,
-                )
-                if hb_result.sharing_enabled != sharing_enabled:
-                    sharing_enabled = hb_result.sharing_enabled
-                    logger.info("Sharing state synced from control plane: sharing_enabled=%s", sharing_enabled)
-            except httpx.HTTPError as exc:
-                logger.warning("Heartbeat failed: %s", exc)
-                continue
-
-            active_job_id, active_job_worker_id = controller.active_identifiers()
-            is_cancelling = (
-                (active_job_id is not None and active_job_id in hb_result.cancelling_job_ids)
-                or (
-                    active_job_worker_id is not None
-                    and active_job_worker_id in hb_result.cancelling_job_worker_ids
-                )
+        with UserspaceMeshManager(bin_dir=config.mesh_bin_dir, tun=config.mesh_tun) as mesh_mgr:
+            mesh_ip = mesh_mgr.start(
+                worker_id=worker_id,
+                login_server=reg.mesh_login_server,
+                auth_key=reg.mesh_auth_key,
             )
-            if not sharing_enabled:
-                if controller.busy_event.is_set():
-                    logger.info("Sharing disabled while executing job; firing local kill-switch.")
-                    controller.request_remote_stop_async()
-                continue
-            if is_cancelling and controller.busy_event.is_set():
-                logger.info("Control plane marked active job %s as cancelling; firing local kill-switch.", active_job_id)
-                controller.request_remote_stop_async(expected_job_id=active_job_id)
-                continue
-
-            if config.enable_job_execution and not controller.busy_event.is_set():
+            active_advertised_host, active_ddp_interface, mesh_updated = _resolve_mesh_endpoint(
+                mesh_ip=mesh_ip,
+                is_userspace=mesh_mgr.is_userspace,
+                fallback_host=config.advertised_host,
+                fallback_interface=config.ddp_interface,
+            )
+            if mesh_updated:
                 try:
-                    claim_data = api.claim_next_job(worker_id)
-                except (httpx.HTTPError, ValueError) as exc:
-                    logger.warning("Job claim poll failed: %s", exc)
-                    continue
-
-                claimed_job = claim_data.get("job")
-                if isinstance(claimed_job, dict) and claimed_job.get("job_id"):
-                    job_id = str(claimed_job["job_id"])
-                    assignment = (
-                        claimed_job.get("worker_assignment")
-                        if isinstance(claimed_job.get("worker_assignment"), dict)
-                        else {}
+                    api.send_heartbeat(
+                        worker_id,
+                        initial_probe,
+                        gpu_ids,
+                        advertised_host=active_advertised_host,
+                        ddp_interface=active_ddp_interface,
                     )
-                    raw_jwid = assignment.get("job_worker_id")
-                    controller.begin_job(job_id, job_worker_id=str(raw_jwid) if raw_jwid else None)
-                    try:
-                        api.send_heartbeat(
-                            worker_id,
-                            last_probe,
-                            gpu_ids,
-                            force_gpu_busy=True,
-                            advertised_host=config.advertised_host,
-                            ddp_interface=config.ddp_interface,
-                        )
-                    except httpx.HTTPError:
-                        pass
+                except httpx.HTTPError as exc:
+                    logger.warning("Could not advertise mesh IP %s on initial heartbeat: %s", mesh_ip, exc)
 
-                    job_thread = threading.Thread(
-                        target=execute_claimed_job,
-                        args=(config, token_mgr, worker_id, claim_data, controller, stop_event),
-                        daemon=True,
-                    )
-                    controller.set_thread(job_thread)
-                    job_thread.start()
-
-        if controller.busy_event.is_set():
-            controller.request_remote_stop_async()
-            controller.wait_current_job(timeout=config.shutdown_grace_seconds)
-
-        try:
-            api.send_heartbeat(
+            logger.info(
+                "Registered worker=%s (%s) advertised_host=%s ddp_interface=%s with %d GPU(s); sharing_enabled=%s",
+                config.worker_name,
                 worker_id,
-                last_probe,
-                gpu_ids,
-                worker_status="offline",
-                advertised_host=config.advertised_host,
-                ddp_interface=config.ddp_interface,
+                active_advertised_host,
+                active_ddp_interface,
+                len(initial_probe.gpus),
+                sharing_enabled,
             )
-            logger.info("Marked worker %s offline cleanly.", worker_id)
-        except httpx.HTTPError as exc:
-            logger.warning("Could not mark worker %s offline on exit: %s", worker_id, exc)
+            _run_heartbeat_loop(
+                config,
+                api,
+                token_mgr,
+                controller,
+                stop_event,
+                worker_id=worker_id,
+                sharing_enabled=sharing_enabled,
+                gpu_ids=gpu_ids,
+                initial_probe=initial_probe,
+                active_advertised_host=active_advertised_host,
+                active_ddp_interface=active_ddp_interface,
+            )
 
     return 0
 

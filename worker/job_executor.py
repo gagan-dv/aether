@@ -31,6 +31,7 @@ from runner import (
     RunnerConfig,
     RunnerError,
     UnsafeArchiveError,
+    is_checkpoint_artifact_path,
     safe_extract_archive,
 )
 from safety import scan_directory
@@ -277,6 +278,16 @@ def execute_claimed_job(
     archive_filename = Path(str(claim_data.get("archive_filename") or "input.zip")).name or "input.zip"
     input_download_url = str(claim_data["input_download_url"])
     input_sha256 = str(claim_data["input_sha256"])
+    resume_download_url = (
+        str(claim_data["resume_download_url"])
+        if claim_data.get("resume_download_url")
+        else None
+    )
+    resume_sha256 = str(claim_data["resume_sha256"]) if claim_data.get("resume_sha256") else None
+    resume_filename = (
+        Path(str(claim_data.get("resume_filename") or "checkpoint_latest.pt")).name
+        or "checkpoint_latest.pt"
+    )
 
     training_mode, worker_rank, world_size, master_addr, master_port, ddp_backend = _extract_ddp_params(
         claim_data, job
@@ -377,6 +388,28 @@ def execute_claimed_job(
                 _finalize(api, status="stopped", error_message="Job stopped before container execution.")
                 return
 
+            resume_path: Path | None = None
+            if resume_download_url and resume_sha256:
+                resume_dir = stage_root / "resume"
+                resume_dir.mkdir(parents=True, exist_ok=True)
+                resume_path = resume_dir / resume_filename
+                try:
+                    download_and_verify_archive(
+                        resume_download_url,
+                        resume_sha256,
+                        resume_path,
+                        stop_check=lambda: controller.remote_stop_event.is_set() or shutdown_event.is_set(),
+                    )
+                    events.enqueue("setup", f"Downloaded resume checkpoint '{resume_filename}'.")
+                except Exception as exc:
+                    is_cancel = controller.remote_stop_event.is_set() or shutdown_event.is_set()
+                    events.enqueue(
+                        "job_stopped" if is_cancel else "download_failed",
+                        f"Resume checkpoint download failed: {exc}",
+                    )
+                    _finalize(api, status="stopped" if is_cancel else "failed", error_message=str(exc))
+                    return
+
             try:
                 runner = ContainerJobRunner(config=config.runner_config)
                 controller.set_runner(runner, job_id=job_id)
@@ -399,6 +432,7 @@ def execute_claimed_job(
                         ddp_backend=ddp_backend,
                         ddp_interface=config.ddp_interface,
                         advertise_host=config.advertised_host,
+                        resume_file=resume_path,
                     ),
                     on_log=lambda line: events.enqueue("log", line),
                     on_setup_log=lambda line: events.enqueue("setup", line),
@@ -434,7 +468,11 @@ def execute_claimed_job(
                             state.uploaded_artifacts.append(
                                 {
                                     "artifact_name": artifact.relative_path,
-                                    "artifact_type": "output_artifact",
+                                    "artifact_type": (
+                                        "checkpoint"
+                                        if is_checkpoint_artifact_path(artifact.relative_path)
+                                        else "output_artifact"
+                                    ),
                                     "storage_key": storage_key,
                                     "file_hash": artifact.sha256,
                                     "size_bytes": artifact.size_bytes,
@@ -452,13 +490,37 @@ def execute_claimed_job(
                             final_status, final_error = "completed", None
             else:
                 final_status, final_error = "failed", run_result.error_message
+                if is_rank0_uploader and run_result.checkpoint_artifacts:
+                    upload_start = time.monotonic()
+                    for artifact in run_result.checkpoint_artifacts:
+                        try:
+                            storage_key, upload_url = api.presign_output_artifact(job_id, worker_id, artifact.relative_path)
+                            upload_file_to_presigned_url(upload_url, output_dir / artifact.relative_path, s3_client=s3_client)
+                            state.uploaded_artifacts.append(
+                                {
+                                    "artifact_name": artifact.relative_path,
+                                    "artifact_type": "checkpoint",
+                                    "storage_key": storage_key,
+                                    "file_hash": artifact.sha256,
+                                    "size_bytes": artifact.size_bytes,
+                                }
+                            )
+                            events.enqueue("setup", f"Preserved checkpoint '{artifact.relative_path}' after job failure.")
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning("Failed preserving checkpoint '%s' for job %s: %s", artifact.relative_path, job_id, exc)
+                    state.t_upload = time.monotonic() - upload_start
 
+            uploaded_to_report = (
+                state.uploaded_artifacts
+                if final_status == "completed"
+                else [a for a in state.uploaded_artifacts if a.get("artifact_type") == "checkpoint"]
+            )
             _finalize(
                 api,
                 status=final_status,
                 error_message=final_error,
                 oom=run_result.cuda_oom_detected,
-                artifacts=state.uploaded_artifacts if final_status == "completed" else [],
+                artifacts=uploaded_to_report,
                 join_timeout=5.0,
             )
             logger.info("Finished job %s with status=%s", job_id, final_status)

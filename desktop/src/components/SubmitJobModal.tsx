@@ -6,7 +6,6 @@ import {
   Loader2,
   ServerOff,
   Upload,
-  X,
 } from 'lucide-react';
 import { ApiError, api } from '../services/api';
 import type {
@@ -23,7 +22,7 @@ import {
   formatVramMb,
   truncateSha256,
 } from '../utils/format';
-import { trackCardSpotlight } from '../utils/spotlight';
+import { ModalDialog, type ModalDialogHandle } from './ModalDialog';
 
 interface SubmitJobModalProps {
   isOpen: boolean;
@@ -49,7 +48,6 @@ const STAGE_LABEL: Record<Exclude<SubmitStage, 'idle'>, string> = {
 };
 
 const MAX_DDP_WORKERS = 8;
-const MODAL_EXIT_MS = 160;
 
 export function SubmitJobModal({
   isOpen,
@@ -79,8 +77,7 @@ export function SubmitJobModal({
   const [stage, setStage] = useState<SubmitStage>('idle');
   const [formError, setFormError] = useState<string | null>(null);
 
-  const [isClosing, setIsClosing] = useState(false);
-  const closeTimerRef = useRef<number | null>(null);
+  const dialogRef = useRef<ModalDialogHandle | null>(null);
   const isSubmittingRef = useRef(false);
   const draftJobRef = useRef<{ signature: string; created: CreateJobResponse } | null>(null);
   const initialPeerGpusRef = useRef<PeerGpu[] | undefined>(initialPeerGpus);
@@ -185,57 +182,15 @@ export function SubmitJobModal({
     };
   }, [isOpen, applyAvailablePeers, resetModalForm]);
 
-  useEffect(() => {
-    if (!isOpen) {
-      if (closeTimerRef.current !== null) {
-        window.clearTimeout(closeTimerRef.current);
-        closeTimerRef.current = null;
-      }
-      setIsClosing(false);
-    }
-  }, [isOpen]);
-
-  useEffect(() => {
-    return () => {
-      if (closeTimerRef.current !== null) {
-        window.clearTimeout(closeTimerRef.current);
-      }
-    };
-  }, []);
+  const handleCloseComplete = useCallback(() => {
+    resetModalForm();
+    onClose();
+  }, [onClose, resetModalForm]);
 
   const handleRequestClose = useCallback(() => {
-    if (isBusy || isSubmittingRef.current || isClosing) return;
-    const reduceMotion =
-      typeof window !== 'undefined' &&
-      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    if (reduceMotion) {
-      resetModalForm();
-      onClose();
-      return;
-    }
-    setIsClosing(true);
-    closeTimerRef.current = window.setTimeout(() => {
-      closeTimerRef.current = null;
-      setIsClosing(false);
-      resetModalForm();
-      onClose();
-    }, MODAL_EXIT_MS);
-  }, [isBusy, isClosing, onClose, resetModalForm]);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    function handleKeyDown(event: KeyboardEvent) {
-      if (event.key === 'Escape' && !isBusy && !isSubmittingRef.current) {
-        handleRequestClose();
-      }
-    }
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, isBusy, handleRequestClose]);
-
-  if (!isOpen) {
-    return null;
-  }
+    if (isBusy || isSubmittingRef.current) return;
+    dialogRef.current?.requestClose();
+  }, [isBusy]);
 
   function handleToggleDdpWorker(workerId: string) {
     if (isBusy) return;
@@ -399,40 +354,16 @@ export function SubmitJobModal({
       : selectedWorkerIds.length >= 2;
 
   return (
-    <div
-      className={`modal-backdrop${isClosing ? ' is-exiting' : ''}`}
-      role="presentation"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) {
-          handleRequestClose();
-        }
-      }}
+    <ModalDialog
+      isOpen={isOpen}
+      title="New Job"
+      titleId="submit-job-modal-title"
+      closeLabel="Close submit job modal"
+      closeDisabled={isBusy}
+      onClose={handleCloseComplete}
+      dialogRef={dialogRef}
     >
-      <section
-        className={`modal-dialog${isClosing ? ' is-exiting' : ''}`}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="submit-job-modal-title"
-        onMouseMove={trackCardSpotlight}
-      >
-        <div className="modal-header">
-          <div>
-            <h2 id="submit-job-modal-title" className="modal-title">
-              New Job
-            </h2>
-          </div>
-          <button
-            type="button"
-            className="modal-close-btn"
-            onClick={handleRequestClose}
-            disabled={isBusy}
-            aria-label="Close submit job modal"
-          >
-            <X size={16} strokeWidth={1.75} aria-hidden="true" />
-          </button>
-        </div>
-
-        <form className="modal-form" onSubmit={(e) => void handleSubmit(e)}>
+      <form className="modal-form" onSubmit={(e) => void handleSubmit(e)}>
           <div className="field-group">
             <div className="modal-mode-row">
               <span className="field-label">Mode</span>
@@ -815,7 +746,6 @@ export function SubmitJobModal({
             </button>
           </div>
         </form>
-      </section>
-    </div>
+    </ModalDialog>
   );
 }

@@ -256,6 +256,101 @@ describe('Unified peer status, Run Job actions, and Recent Jobs badge hierarchy'
     expect(reachSpy).toHaveBeenCalledWith('worker-rohan');
   });
 
+  it('keeps Add Peer compact without format chip, softens Unfriend, and shows GPU/fallback metadata for Busy and Offline peers', async () => {
+    const busyFriend = makeFriend({
+      friendship_id: 'fr-busy',
+      peer_id: 'user-busy',
+      name: 'Rohan',
+      aether_id: 'AETH-ROHN-1111',
+      has_active_job: true,
+      active_jobs_count: 1,
+    });
+    const offlineWithGpu = makeFriend({
+      friendship_id: 'fr-off-gpu',
+      peer_id: 'user-off-gpu',
+      name: 'Kabir',
+      aether_id: 'AETH-KABR-3333',
+      node_label: 'kabir-node',
+      has_active_job: false,
+    });
+    const offlineNoGpu = makeFriend({
+      friendship_id: 'fr-off-none',
+      peer_id: 'user-off-none',
+      name: 'Meera',
+      aether_id: 'AETH-MERA-2222',
+      node_label: 'meera-node',
+      has_active_job: false,
+    });
+
+    const busyGpu = makePeerGpu({
+      availability: 'in_use',
+      worker_name: 'rohan-rtx',
+      gpu_name: 'NVIDIA GeForce RTX 4070',
+      free_vram_mb: 2048,
+      total_vram_mb: 12288,
+      cuda_version: 'CUDA 12.8',
+    });
+    const offlineGpu = makePeerGpu({
+      id: 'gpu-kabir',
+      worker_id: 'worker-kabir',
+      worker_name: 'kabir-3060',
+      owner_name: 'Kabir',
+      owner_aether_id: 'AETH-KABR-3333',
+      gpu_name: 'NVIDIA GeForce RTX 3060',
+      free_vram_mb: 0,
+      total_vram_mb: 12288,
+      availability: 'offline',
+      cuda_version: 'CUDA 12.4',
+    });
+
+    const adapter = makeAdapter(
+      {
+        friends: [busyFriend, offlineWithGpu, offlineNoGpu],
+        incoming_requests: [],
+        outgoing_requests: [],
+      },
+      [busyGpu, offlineGpu],
+    );
+
+    const { container } = render(
+      <ClusterSyncProvider user={makeUser()} adapter={adapter} pollIntervalMs={60_000}>
+        <PeersView user={makeUser()} onSubmitJobToWorker={vi.fn()} />
+      </ClusterSyncProvider>,
+    );
+
+    expect(await screen.findByText('Friends & Shared GPUs')).toBeTruthy();
+    expect(container.querySelector('.lookup-format-chip')).toBeNull();
+    expect(screen.queryByText('AETH-XXXX-XXXX')).toBeNull();
+    const sideColumn = container.querySelector('.peers-side-column');
+    expect(sideColumn?.querySelector('[aria-label="Exact Aether ID lookup"]')).not.toBeNull();
+    expect(sideColumn?.querySelector('[aria-label="Incoming friend requests"]')).not.toBeNull();
+    expect(sideColumn?.querySelector('[aria-label="Outgoing pending requests"]')).not.toBeNull();
+    expect(screen.getByText('Incoming Requests')).toBeTruthy();
+    expect(screen.getByText('Outgoing Requests')).toBeTruthy();
+    expect(screen.getByText('No outgoing requests.')).toBeTruthy();
+
+    expect(
+      screen.getByText(/rohan-rtx · NVIDIA GeForce RTX 4070 \(12 GB VRAM\) · 2,048 MB free/),
+    ).toBeTruthy();
+    expect(screen.getByText('Host: rohan-node')).toBeTruthy();
+    expect(screen.getByText('1 active job')).toBeTruthy();
+    expect(screen.getByText('CUDA 12.8')).toBeTruthy();
+    expect(
+      screen.getByText(/kabir-3060 · NVIDIA GeForce RTX 3060 \(12 GB VRAM\)/),
+    ).toBeTruthy();
+    expect(screen.getByText('Host: kabir-node')).toBeTruthy();
+    expect(screen.getByText('CUDA 12.4')).toBeTruthy();
+    expect(screen.getByText('Host: meera-node')).toBeTruthy();
+    expect(screen.getByText('No live GPU telemetry')).toBeTruthy();
+
+    const unfriendButtons = screen.getAllByRole('button', { name: 'Unfriend' });
+    expect(unfriendButtons).toHaveLength(3);
+    for (const button of unfriendButtons) {
+      expect(button.classList.contains('peer-unfriend-btn')).toBe(true);
+      expect(button.classList.contains('btn-danger-ghost')).toBe(false);
+    }
+  });
+
   it('shows monochrome job summary counts and plain muted DDP metadata without rainbow or boxed mode pills', () => {
     const nowIso = new Date().toISOString();
     const jobs: JobSummary[] = [

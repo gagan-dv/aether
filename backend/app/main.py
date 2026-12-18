@@ -3,7 +3,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 import logging
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
@@ -30,7 +30,7 @@ logger = logging.getLogger("aether.control_plane")
 
 
 @asynccontextmanager
-async def _app_lifespan(_app: FastAPI) -> AsyncIterator[None]:
+async def _app_lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Ensure bucket CORS at startup and periodically sweep stale jobs/orphan artifacts."""
     settings = get_settings()
     storage = get_storage_service()
@@ -40,6 +40,8 @@ async def _app_lifespan(_app: FastAPI) -> AsyncIterator[None]:
         logger.warning("RustFS bucket/CORS startup check deferred: %s", exc)
 
     stop_event = asyncio.Event()
+    app.state.shutdown_event = stop_event
+    active_websockets: set[WebSocket] = app.state.active_websockets
 
     async def _sweeper_loop() -> None:
         session_factory = get_session_factory()
@@ -55,6 +57,7 @@ async def _app_lifespan(_app: FastAPI) -> AsyncIterator[None]:
                         approved_offline_grace_seconds=settings.approved_offline_grace_seconds,
                         abandoned_upload_ttl_seconds=settings.abandoned_upload_ttl_seconds,
                         job_approval_ttl_minutes=settings.job_approval_ttl_minutes,
+                        artifact_retention_days=settings.artifact_retention_days,
                     )
                     await expire_stale_friend_requests(
                         db,
@@ -69,6 +72,7 @@ async def _app_lifespan(_app: FastAPI) -> AsyncIterator[None]:
                 continue
 
     sweeper_task = asyncio.create_task(_sweeper_loop(), name="aether-job-staleness-sweeper")
+    app.state.sweeper_task = sweeper_task
     stop_discovery = None
     if settings.lan_discovery_enabled:
         stop_discovery = await start_lan_discovery(
@@ -81,6 +85,19 @@ async def _app_lifespan(_app: FastAPI) -> AsyncIterator[None]:
         if stop_discovery is not None:
             await stop_discovery()
         stop_event.set()
+        if active_websockets:
+            sockets = list(active_websockets)
+            active_websockets.clear()
+
+            async def _close_ws(ws: WebSocket) -> None:
+                with suppress(WebSocketDisconnect, RuntimeError, OSError):
+                    await ws.close(code=1001, reason="Server shutting down")
+
+            with suppress(TimeoutError):
+                await asyncio.wait_for(
+                    asyncio.gather(*(_close_ws(ws) for ws in sockets), return_exceptions=True),
+                    timeout=5.0,
+                )
         sweeper_task.cancel()
         with suppress(asyncio.CancelledError):
             await sweeper_task
@@ -95,6 +112,9 @@ def create_app() -> FastAPI:
         version="0.1.0",
         lifespan=_app_lifespan,
     )
+    app.state.active_websockets = set()
+    app.state.shutdown_event = asyncio.Event()
+    app.state.sweeper_task = None
 
     app.add_middleware(
         CORSMiddleware,

@@ -1,6 +1,7 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronUp,
@@ -19,11 +20,12 @@ import {
   getApiBaseUrl,
   type ServerHealthResult,
 } from '../services/api';
+import { isLoopbackHost } from '../services/config';
 import type { LocalWorkerSummary, User } from '../types/aether';
-import type { ManagedWorkerStatus } from '../vite-env';
-import { trackCardSpotlight } from '../utils/spotlight';
-import { formatVramMb } from '../utils/format';
+import type { LanDiscoveredServer, ManagedWorkerStatus } from '../vite-env';
+import { buildHardwarePills } from '../utils/format';
 import { CopyIdControl } from './CopyIdControl';
+import { ModalDialog } from './ModalDialog';
 import { ServerUrlControl } from './ServerUrlControl';
 
 interface SettingsViewProps {
@@ -36,6 +38,7 @@ interface SettingsViewProps {
   onRefreshLocalWorker?: () => Promise<void>;
   onSwitchServerUrl: (nextUrl: string | null) => Promise<void>;
   onUserUpdated?: (user: User) => void;
+  onClose: () => void;
 }
 
 function formatHostDisplay(url: string): string {
@@ -43,6 +46,15 @@ function formatHostDisplay(url: string): string {
     return new URL(url).host;
   } catch {
     return url;
+  }
+}
+
+function isNonLoopbackUrlHost(url: string): boolean {
+  try {
+    const { hostname } = new URL(url);
+    return Boolean(hostname) && !isLoopbackHost(hostname);
+  } catch {
+    return false;
   }
 }
 
@@ -56,11 +68,15 @@ export function SettingsView({
   onRefreshLocalWorker,
   onSwitchServerUrl,
   onUserUpdated,
+  onClose,
 }: SettingsViewProps) {
   const [savedUrl, setSavedUrl] = useState(() => getApiBaseUrl());
   const [healthResult, setHealthResult] = useState<ServerHealthResult | null>(
     null,
   );
+  const [discoveredLanServers, setDiscoveredLanServers] = useState<
+    LanDiscoveredServer[]
+  >([]);
 
   const [isEditingName, setIsEditingName] = useState(false);
   const [nameInput, setNameInput] = useState(user.name);
@@ -68,6 +84,7 @@ export function SettingsView({
   const [nameSavedBadge, setNameSavedBadge] = useState(false);
   const [isSavingName, setIsSavingName] = useState(false);
   const [showCliCommand, setShowCliCommand] = useState(false);
+  const nameBadgeTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (!isEditingName) {
@@ -78,6 +95,15 @@ export function SettingsView({
   useEffect(() => {
     void onRefreshLocalWorker?.();
   }, [onRefreshLocalWorker]);
+
+  useEffect(() => {
+    return () => {
+      if (nameBadgeTimerRef.current !== null) {
+        window.clearTimeout(nameBadgeTimerRef.current);
+        nameBadgeTimerRef.current = null;
+      }
+    };
+  }, []);
 
   async function handleNameSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -104,7 +130,13 @@ export function SettingsView({
       onUserUpdated?.(updated);
       setIsEditingName(false);
       setNameSavedBadge(true);
-      window.setTimeout(() => setNameSavedBadge(false), 2200);
+      if (nameBadgeTimerRef.current !== null) {
+        window.clearTimeout(nameBadgeTimerRef.current);
+      }
+      nameBadgeTimerRef.current = window.setTimeout(() => {
+        nameBadgeTimerRef.current = null;
+        setNameSavedBadge(false);
+      }, 2200);
     } catch (error) {
       setNameError(
         error instanceof ApiError
@@ -117,7 +149,14 @@ export function SettingsView({
   }
 
   const launchCommand = `python agent.py --api-url ${savedUrl} --email ${user.email}`;
-  const workerOnline = localWorker?.status === 'online';
+  const hasLanServerDetected =
+    isNonLoopbackUrlHost(savedUrl) ||
+    discoveredLanServers.some((server) => Boolean(server.ip) && !isLoopbackHost(server.ip));
+  const showLoopbackDdpWarning = Boolean(
+    localWorker &&
+      isLoopbackHost(localWorker.advertised_host) &&
+      hasLanServerDetected,
+  );
   const hasDesktopWorkerBridge =
     typeof window !== 'undefined' &&
     Boolean(window.aetherWorker || onStartManagedWorker || onStopManagedWorker);
@@ -157,46 +196,29 @@ export function SettingsView({
       : `${formatHostDisplay(savedUrl)} · Unreachable`
     : formatHostDisplay(savedUrl);
 
-  const hardwarePills: string[] = [];
-  if (localWorker?.gpu_name) {
-    hardwarePills.push(localWorker.gpu_name);
-  }
-  if (localWorker?.total_vram_mb && localWorker.total_vram_mb > 0) {
-    const freeText =
-      localWorker.available_vram_mb !== null &&
-      localWorker.available_vram_mb !== undefined
-        ? `${formatVramMb(localWorker.available_vram_mb)} free / `
-        : '';
-    hardwarePills.push(`${freeText}${formatVramMb(localWorker.total_vram_mb)}`);
-  }
-  if (localWorker?.compute_capability) {
-    hardwarePills.push(`CC ${localWorker.compute_capability}`);
-  }
-  if (localWorker?.driver_version) {
-    hardwarePills.push(`Driver ${localWorker.driver_version}`);
-  }
-  if (localWorker?.cuda_version) {
-    hardwarePills.push(localWorker.cuda_version);
-  }
-  if (localWorker?.pytorch_version) {
-    hardwarePills.push(`PyTorch ${localWorker.pytorch_version}`);
-  }
+  const hardwarePills = buildHardwarePills(localWorker, {
+    includeGpuAndVram: true,
+  });
 
   return (
-    <main className="main-workspace view-enter">
-      <header className="workspace-header">
-        <h1 className="workspace-title">Settings</h1>
+    <ModalDialog
+      title="Settings"
+      titleId="settings-modal-title"
+      closeLabel="Close settings"
+      onClose={onClose}
+      backdropClassName="settings-modal-backdrop"
+      dialogClassName="settings-modal-dialog"
+      headerClassName="settings-modal-header"
+      headerMeta={
         <div className="workspace-meta">
           <span className={headerDotClass} aria-hidden="true" />
           <span className="mono-data">{headerLabel}</span>
         </div>
-      </header>
-
-      <div className="settings-bento-matrix bento-matrix-shell">
-        <div className="settings-bento-top">
+      }
+    >
+      <div className="settings-modal-body">
           <section
-            className="panel-card bento-card settings-card"
-            onMouseMove={trackCardSpotlight}
+            className="settings-modal-section"
             aria-label="Control Plane configuration"
           >
             <ServerUrlControl
@@ -204,14 +226,14 @@ export function SettingsView({
               variant="settings"
               onActiveUrlChange={setSavedUrl}
               onHealthResultChange={setHealthResult}
+              onDiscoveredServersChange={setDiscoveredLanServers}
               onSwitchServerUrl={onSwitchServerUrl}
             />
           </section>
 
           <section
-            className="panel-card bento-card settings-card"
-            onMouseMove={trackCardSpotlight}
-            aria-label="Operator identity and local worker"
+            className="settings-modal-section"
+            aria-label="Operator identity"
           >
             <div className="panel-header">
               <div className="panel-title-group">
@@ -322,36 +344,11 @@ export function SettingsView({
                   />
                 </div>
               </div>
-
-              <div className="settings-kv-row">
-                <span className="metric-label">Local Worker</span>
-                {localWorker ? (
-                  <div className="settings-worker-summary">
-                    <span
-                      className={`status-badge ${
-                        workerOnline ? 'is-sage' : 'is-neutral'
-                      }`}
-                    >
-                      {workerOnline ? 'Online' : 'Offline'}
-                    </span>
-                    <span className="settings-kv-val mono-data">
-                      {localWorker.hostname}
-                      {localWorker.advertised_host
-                        ? ` · ${localWorker.advertised_host}`
-                        : ''}
-                    </span>
-                  </div>
-                ) : (
-                  <span className="status-badge is-neutral">Requester Only</span>
-                )}
-              </div>
             </div>
           </section>
-        </div>
 
         <section
-          className="panel-card bento-card settings-launch-card"
-          onMouseMove={trackCardSpotlight}
+          className="settings-modal-section"
           aria-label="Local Worker Node"
         >
           <div className="panel-header">
@@ -423,6 +420,14 @@ export function SettingsView({
                   ? 'Start the background GPU daemon using your signed-in session.'
                   : 'Run worker/agent.py manually on headless Linux GPU hosts.'}
             </span>
+            {showLoopbackDdpWarning ? (
+              <span className="settings-ddp-hint" role="note">
+                <AlertTriangle size={13} strokeWidth={1.9} aria-hidden="true" />
+                <span>
+                  Loopback only — switch to LAN or mesh IP for multi-node DDP
+                </span>
+              </span>
+            ) : null}
           </div>
 
           {hardwarePills.length > 0 ? (
@@ -457,6 +462,6 @@ export function SettingsView({
           ) : null}
         </section>
       </div>
-    </main>
+    </ModalDialog>
   );
 }

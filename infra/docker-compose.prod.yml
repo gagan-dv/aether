@@ -70,6 +70,9 @@ services:
       S3_REGION: ${S3_REGION:-us-east-1}
       CORS_ORIGINS: ${CORS_ORIGINS:-["http://localhost:5173","file://","null"]}
       CORS_ORIGIN_REGEX: ${CORS_ORIGIN_REGEX:-^https?://(localhost|127\.0\.0\.1)(:\d+)?$}
+      HEADSCALE_URL: ${HEADSCALE_URL:-}
+      HEADSCALE_API_KEY: ${HEADSCALE_API_KEY:-}
+      HEADSCALE_USER: ${HEADSCALE_USER:-aether-peers}
     networks:
       - aether-internal
     healthcheck:
@@ -84,6 +87,43 @@ services:
       timeout: 5s
       retries: 4
       start_period: 20s
+
+  headscale:
+    image: headscale/headscale:0.26.1
+    container_name: aether-headscale-prod
+    profiles: ["mesh"]
+    restart: unless-stopped
+    command: serve
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./headscale/config.yaml:/etc/headscale/config.yaml:ro
+      - headscale-data:/var/lib/headscale
+    networks:
+      - aether-internal
+
+  backend-mesh:
+    image: tailscale/tailscale:stable
+    container_name: aether-backend-mesh-prod
+    profiles: ["mesh"]
+    restart: unless-stopped
+    network_mode: "service:backend"
+    depends_on:
+      backend:
+        condition: service_healthy
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "false"
+      TS_AUTHKEY: ${BACKEND_MESH_AUTH_KEY:-}
+      TS_EXTRA_ARGS: --login-server=${HEADSCALE_URL:-https://mesh.aether.example.com} --hostname=aether-control-plane
+    volumes:
+      - backend-mesh-data:/var/lib/tailscale
 
   caddy:
     image: caddy:2-alpine
@@ -102,6 +142,7 @@ services:
       AETHER_ACME_EMAIL: ${AETHER_ACME_EMAIL:-ops@aether.example.com}
       AETHER_API_DOMAIN: ${AETHER_API_DOMAIN:-api.aether.example.com}
       AETHER_S3_DOMAIN: ${AETHER_S3_DOMAIN:-s3.aether.example.com}
+      MESH_DOMAIN: ${MESH_DOMAIN:-mesh.aether.example.com}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
@@ -116,5 +157,7 @@ networks:
 volumes:
   postgres-data:
   rustfs-data:
+  headscale-data:
+  backend-mesh-data:
   caddy-data:
   caddy-config:

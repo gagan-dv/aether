@@ -1,4 +1,4 @@
-# Copy to infra/Caddyfile and replace domain names (or export AETHER_API_DOMAIN / AETHER_S3_DOMAIN).
+# Copy to infra/Caddyfile and replace domain names (or export AETHER_API_DOMAIN / AETHER_S3_DOMAIN / MESH_DOMAIN).
 {
 	email {$AETHER_ACME_EMAIL:ops@aether.example.com}
 }
@@ -24,6 +24,16 @@
 {$AETHER_S3_DOMAIN:s3.aether.example.com} {
 	# Preserve the exact public Host header so AWS SigV4 presigned URLs verify against RustFS
 	reverse_proxy rustfs:9000 {
+		header_up Host {host}
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		flush_interval -1
+	}
+}
+
+{$MESH_DOMAIN:mesh.aether.example.com} {
+	# Route self-hosted Headscale coordination & Noise/WebSocket control traffic
+	reverse_proxy headscale:8080 {
 		header_up Host {host}
 		header_up X-Real-IP {remote_host}
 		header_up X-Forwarded-Proto {scheme}

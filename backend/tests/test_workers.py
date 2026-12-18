@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+import json
+import urllib.error
 from uuid import UUID
 
 import httpx
@@ -538,3 +540,114 @@ async def test_gpu_hardware_runtime_telemetry_and_peer_reachability(
     assert lan_body["network_class"] == "lan"
     assert lan_body["reachable"] is True
     assert lan_body["latency_ms"] is not None and lan_body["latency_ms"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_headscale_preauth_key_minting_and_fallback(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.core import config as app_config
+    from app.services import headscale_service
+
+    alice = await register_user(client, "Alice Mesh", "alice-mesh@aether.dev")
+    alice_h = auth_headers(alice["token"])
+
+    # Unconfigured Headscale leaves mesh fields null and never blocks registration.
+    app_config.get_settings.cache_clear()
+    monkeypatch.delenv("HEADSCALE_URL", raising=False)
+    monkeypatch.delenv("HEADSCALE_API_KEY", raising=False)
+    reg_unset = await client.post(
+        "/api/v1/workers/register",
+        json=_sample_register_payload("lan-node", "lan.local"),
+        headers=alice_h,
+    )
+    assert reg_unset.status_code == 200
+    assert reg_unset.json()["mesh_login_server"] is None
+    assert reg_unset.json()["mesh_auth_key"] is None
+
+    # Invalid URL scheme (e.g. file://) is rejected before urlopen is called.
+    called_urlopen = False
+
+    def fail_if_called(_req: object, timeout: float = 5.0) -> object:
+        nonlocal called_urlopen
+        called_urlopen = True
+        raise AssertionError("urlopen must not be called for invalid HEADSCALE_URL")
+
+    monkeypatch.setattr(headscale_service.urllib.request, "urlopen", fail_if_called)
+    monkeypatch.setenv("HEADSCALE_URL", "file:///etc/passwd")
+    monkeypatch.setenv("HEADSCALE_API_KEY", "hs-admin-secret")
+    app_config.get_settings.cache_clear()
+    try:
+        reg_bad_scheme = await client.post(
+            "/api/v1/workers/register",
+            json=_sample_register_payload("bad-scheme-node", "bad.local"),
+            headers=alice_h,
+        )
+        assert reg_bad_scheme.status_code == 200
+        assert reg_bad_scheme.json()["mesh_login_server"] is None
+        assert reg_bad_scheme.json()["mesh_auth_key"] is None
+        assert called_urlopen is False
+    finally:
+        app_config.get_settings.cache_clear()
+
+    # Configured Headscale mints an ephemeral, non-reusable pre-auth key via POST /api/v1/preauthkey.
+    captured: dict[str, object] = {}
+
+    class FakeResp:
+        def __enter__(self) -> "FakeResp":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps({"preAuthKey": {"key": "hskey-ephemeral-123"}}).encode("utf-8")
+
+    def fake_urlopen(req: object, timeout: float = 5.0) -> FakeResp:
+        captured["url"] = getattr(req, "full_url")
+        captured["method"] = getattr(req, "get_method")()
+        captured["headers"] = dict(getattr(req, "headers"))
+        captured["body"] = json.loads(getattr(req, "data").decode("utf-8"))
+        captured["timeout"] = timeout
+        return FakeResp()
+
+    monkeypatch.setattr(headscale_service.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setenv("HEADSCALE_URL", "https://mesh.aether.example.com/")
+    monkeypatch.setenv("HEADSCALE_API_KEY", "hs-admin-secret")
+    monkeypatch.setenv("HEADSCALE_USER", "aether-peers")
+    app_config.get_settings.cache_clear()
+    try:
+        reg_mesh = await client.post(
+            "/api/v1/workers/register",
+            json=_sample_register_payload("mesh-node", "mesh.local"),
+            headers=alice_h,
+        )
+        assert reg_mesh.status_code == 200, reg_mesh.text
+        body = reg_mesh.json()
+        assert body["mesh_login_server"] == "https://mesh.aether.example.com"
+        assert body["mesh_auth_key"] == "hskey-ephemeral-123"
+        assert captured["url"] == "https://mesh.aether.example.com/api/v1/preauthkey"
+        assert captured["method"] == "POST"
+        sent_body = captured["body"]
+        assert isinstance(sent_body, dict)
+        assert sent_body["user"] == "aether-peers"
+        assert sent_body["reusable"] is False
+        assert sent_body["ephemeral"] is True
+        assert "expiration" in sent_body
+
+        # Headscale errors fail gracefully so worker registration still succeeds.
+        def fake_fail(_req: object, timeout: float = 5.0) -> FakeResp:
+            raise urllib.error.URLError("connection refused")
+
+        monkeypatch.setattr(headscale_service.urllib.request, "urlopen", fake_fail)
+        reg_fail = await client.post(
+            "/api/v1/workers/register",
+            json=_sample_register_payload("mesh-fallback", "mesh2.local"),
+            headers=alice_h,
+        )
+        assert reg_fail.status_code == 200
+        assert reg_fail.json()["mesh_login_server"] is None
+        assert reg_fail.json()["mesh_auth_key"] is None
+    finally:
+        app_config.get_settings.cache_clear()

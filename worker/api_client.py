@@ -33,6 +33,17 @@ def truncate_error(message: str | None) -> str | None:
 
 
 @dataclass(frozen=True, slots=True)
+class WorkerRegistrationResult:
+    """Worker registration response including optional ephemeral Headscale mesh credentials."""
+
+    worker_id: str
+    sharing_enabled: bool
+    gpu_ids: list[str]
+    mesh_login_server: str | None = None
+    mesh_auth_key: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class HeartbeatResult:
     """Authoritative worker sharing state and distributed cancellation signals from heartbeat."""
 
@@ -254,7 +265,7 @@ class WorkerControlPlaneClient:
         self._client.headers["Authorization"] = f"Bearer {token}"
         return token
 
-    def register_worker(
+    def register_worker_with_mesh(
         self,
         *,
         worker_name: str,
@@ -263,7 +274,7 @@ class WorkerControlPlaneClient:
         advertised_host: str,
         ddp_interface: str | None,
         probe: GpuProbeResult,
-    ) -> tuple[str, bool, list[str]]:
+    ) -> WorkerRegistrationResult:
         response = http_with_retry(
             lambda: self._client.post(
                 "/api/v1/workers/register",
@@ -283,7 +294,15 @@ class WorkerControlPlaneClient:
         )
         data = response.json()
         gpu_ids = [str(item["gpu_id"]) for item in data.get("gpus", [])]
-        return str(data["worker_id"]), bool(data["sharing_enabled"]), gpu_ids
+        raw_server = data.get("mesh_login_server")
+        raw_key = data.get("mesh_auth_key")
+        return WorkerRegistrationResult(
+            worker_id=str(data["worker_id"]),
+            sharing_enabled=bool(data["sharing_enabled"]),
+            gpu_ids=gpu_ids,
+            mesh_login_server=str(raw_server).strip() if isinstance(raw_server, str) and raw_server.strip() else None,
+            mesh_auth_key=str(raw_key).strip() if isinstance(raw_key, str) and raw_key.strip() else None,
+        )
 
     def send_heartbeat(
         self,

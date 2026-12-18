@@ -3,11 +3,9 @@ import {
   AlertTriangle,
   ArrowDown,
   Check,
-  Download,
   FileCode2,
   FileText,
   Loader2,
-  Package,
   Square,
   TerminalSquare,
   X,
@@ -21,17 +19,19 @@ import type {
   JobDetail,
   JobEvent,
   JobStreamConnectionState,
+  LocalGpuTelemetry,
+  PeerGpu,
 } from '../types/aether';
 import {
   JOB_STATUS_META,
   formatBytes,
   formatSeconds,
   isPendingJobStatus,
-  truncateSha256,
 } from '../utils/format';
 import { trackCardSpotlight } from '../utils/spotlight';
-import { CopyIdControl } from './CopyIdControl';
+import { JobArtifactsList } from './JobArtifactsList';
 import { JobCodePreviewPanel } from './JobCodePreviewPanel';
+import { JobGpuTelemetryStrip } from './JobGpuTelemetryStrip';
 
 interface JobDetailPanelProps {
   currentUserId: string;
@@ -41,6 +41,8 @@ interface JobDetailPanelProps {
   isLoading: boolean;
   actionBusy: boolean;
   actionError: string | null;
+  localGpu?: LocalGpuTelemetry | null;
+  peerGpus?: PeerGpu[];
   onApprove: (jobId: string, approvalId?: string) => void;
   onReject: (jobId: string, approvalId?: string) => void;
   onStop: (jobId: string) => void;
@@ -154,15 +156,16 @@ const EVENT_TAG_LABELS: Record<string, string> = {
   kill_switch_stopped: 'KILLSW',
   job_stopped: 'STOPPED',
   job_timed_out: 'TIMEOUT',
+  worker_lost: 'WORKER_LOST',
+  upload_abandoned: 'ABANDONED',
+  approval_expired: 'EXPIRED',
 };
 
 function getEventTag(eventType: string): {
   label: string;
   tone: 'is-log' | 'is-lifecycle' | 'is-warn' | 'is-error';
 } {
-  const label =
-    EVENT_TAG_LABELS[eventType] ??
-    eventType.toUpperCase().slice(0, 9);
+  const label = EVENT_TAG_LABELS[eventType] ?? eventType.toUpperCase();
   if (eventType === 'log') {
     return { label, tone: 'is-log' };
   }
@@ -172,7 +175,9 @@ function getEventTag(eventType: string): {
     eventType === 'upload_failed' ||
     eventType === 'runner_error' ||
     eventType === 'job_failed' ||
-    eventType === 'job_rejected'
+    eventType === 'job_rejected' ||
+    eventType === 'worker_lost' ||
+    eventType === 'upload_abandoned'
   ) {
     return { label, tone: 'is-error' };
   }
@@ -180,7 +185,8 @@ function getEventTag(eventType: string): {
     eventType === 'stop_requested' ||
     eventType === 'kill_switch_stopped' ||
     eventType === 'job_stopped' ||
-    eventType === 'job_timed_out'
+    eventType === 'job_timed_out' ||
+    eventType === 'approval_expired'
   ) {
     return { label, tone: 'is-warn' };
   }
@@ -225,6 +231,8 @@ export function JobDetailPanel({
   isLoading,
   actionBusy,
   actionError,
+  localGpu = null,
+  peerGpus = [],
   onApprove,
   onReject,
   onStop,
@@ -232,15 +240,12 @@ export function JobDetailPanel({
   loadPreview,
 }: JobDetailPanelProps) {
   const consoleRef = useRef<HTMLDivElement | null>(null);
-  const downloadAbortRef = useRef<AbortController | null>(null);
-  const isDownloadingRef = useRef(false);
   const [autoScroll, setAutoScroll] = useState(true);
-  const [downloadingId, setDownloadingId] = useState<string | null>(null);
-  const [downloadError, setDownloadError] = useState<string | null>(null);
   const [selectedRank, setSelectedRank] = useState<number | null>(null);
   const [streamHasDropped, setStreamHasDropped] = useState(false);
 
   const isTerminal = job ? isTerminalJobStatus(job.status) : true;
+  const hasUploadedArchive = Boolean(job && job.upload_verified);
   const hasInputArtifact = Boolean(
     job &&
       (job.upload_verified ||
@@ -257,7 +262,7 @@ export function JobDetailPanel({
   );
 
   const [previewOpen, setPreviewOpen] = useState(
-    () => isAwaitingCallerApproval && hasInputArtifact,
+    () => isAwaitingCallerApproval && hasUploadedArchive,
   );
   const [preview, setPreview] = useState<JobArchivePreview | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -267,26 +272,20 @@ export function JobDetailPanel({
 
   useEffect(() => {
     setAutoScroll(true);
-    setDownloadError(null);
     setSelectedRank(null);
     setStreamHasDropped(false);
     setPreview(null);
     setPreviewError(null);
     setSelectedPreviewPath(null);
     setPreviewLoading(false);
-    setPreviewOpen(isAwaitingCallerApproval && hasInputArtifact);
-    return () => {
-      downloadAbortRef.current?.abort();
-      downloadAbortRef.current = null;
-      isDownloadingRef.current = false;
-    };
+    setPreviewOpen(isAwaitingCallerApproval && hasUploadedArchive);
   }, [job?.job_id]);
 
   useEffect(() => {
-    if (isAwaitingCallerApproval && hasInputArtifact) {
+    if (isAwaitingCallerApproval && hasUploadedArchive) {
       setPreviewOpen(true);
     }
-  }, [isAwaitingCallerApproval, hasInputArtifact]);
+  }, [isAwaitingCallerApproval, hasUploadedArchive]);
 
   useEffect(() => {
     if (!job || !previewOpen) {
@@ -383,37 +382,6 @@ export function JobDetailPanel({
     }
   }
 
-  async function handleDownload(artifact: JobArtifact) {
-    if (!artifact.download_url || isDownloadingRef.current) return;
-    isDownloadingRef.current = true;
-    const controller = new AbortController();
-    downloadAbortRef.current = controller;
-    setDownloadError(null);
-    setDownloadingId(artifact.artifact_id);
-    try {
-      await onDownloadArtifact(artifact, controller.signal);
-    } catch (error) {
-      if (error instanceof DOMException && error.name === 'AbortError') {
-        return;
-      }
-      if (!controller.signal.aborted) {
-        setDownloadError(
-          error instanceof Error
-            ? error.message
-            : 'Unable to download artifact right now.',
-        );
-      }
-    } finally {
-      if (downloadAbortRef.current === controller) {
-        downloadAbortRef.current = null;
-      }
-      isDownloadingRef.current = false;
-      if (!controller.signal.aborted) {
-        setDownloadingId(null);
-      }
-    }
-  }
-
   if (isLoading && !job) {
     return (
       <section
@@ -475,7 +443,7 @@ export function JobDetailPanel({
   const canRespond =
     isPendingJobStatus(job.status) &&
     (myPendingApprovals.length > 0 || myPendingFallback !== null);
-  const canStop = STOPPABLE_STATUSES.has(job.status);
+  const canStop = STOPPABLE_STATUSES.has(job.status) && !canRespond;
 
   const datasetReference =
     typeof job.configuration?.dataset_reference === 'string'
@@ -683,6 +651,12 @@ export function JobDetailPanel({
         </div>
       ) : null}
 
+      <JobGpuTelemetryStrip
+        job={job}
+        localGpu={localGpu}
+        peerGpus={peerGpus}
+      />
+
       {isDistributed && sortedWorkers.length > 0 ? (
         <div className="ranks-strip-block" aria-label="Ranks">
           <div className="ranks-strip-header">
@@ -882,7 +856,9 @@ export function JobDetailPanel({
                   {isDistributed ? (
                     <span className="console-rank-tag">{rankLabel}</span>
                   ) : null}
-                  <span className={`console-tag ${tag.tone}`}>{tag.label}</span>
+                  <span className={`console-tag ${tag.tone}`} title={ev.event_type}>
+                    {tag.label}
+                  </span>
                   <span className="console-msg">{ev.message}</span>
                 </div>
               );
@@ -891,78 +867,13 @@ export function JobDetailPanel({
         </div>
       </div>
 
-      <div className="job-artifacts-section">
-        <div className="job-section-bar">
-          <div className="panel-title-group">
-            <Package size={14} strokeWidth={1.75} aria-hidden="true" />
-            <h3 className="panel-title">Output Artifacts</h3>
-            <span className="panel-count mono-data">
-              {outputArtifacts.length}
-            </span>
-          </div>
-          {downloadError ? (
-            <span className="field-error" role="alert">
-              {downloadError}
-            </span>
-          ) : null}
-        </div>
-
-        {outputArtifacts.length === 0 ? (
-          <p className="job-artifacts-empty">
-            {job.status === 'completed'
-              ? 'No output files.'
-              : 'No artifacts yet.'}
-          </p>
-        ) : (
-          <div className="artifacts-list">
-            {outputArtifacts.map((artifact) => {
-              const isDownloading = downloadingId === artifact.artifact_id;
-              return (
-                <div key={artifact.artifact_id} className="artifact-row">
-                  <div className="artifact-meta">
-                    <span className="cell-primary mono-data">
-                      {artifact.artifact_name}
-                    </span>
-                    <span className="cell-secondary mono-data">
-                      {formatBytes(artifact.size_bytes)} · sha256:
-                      {truncateSha256(artifact.file_hash)}
-                    </span>
-                  </div>
-                  <div className="artifact-actions">
-                    <CopyIdControl
-                      value={artifact.file_hash}
-                      variant="pill"
-                      idleLabel="SHA-256"
-                      labelPrefix="Copy SHA-256"
-                    />
-                    <button
-                      type="button"
-                      className="btn-secondary job-download-btn"
-                      disabled={!artifact.download_url || Boolean(downloadingId)}
-                      onClick={() => void handleDownload(artifact)}
-                    >
-                      {isDownloading ? (
-                        <Loader2
-                          size={13}
-                          className="spin"
-                          aria-hidden="true"
-                        />
-                      ) : (
-                        <Download
-                          size={13}
-                          strokeWidth={1.75}
-                          aria-hidden="true"
-                        />
-                      )}
-                      <span>Download</span>
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
+      <JobArtifactsList
+        resetKey={job.job_id}
+        jobStatus={job.status}
+        artifacts={outputArtifacts}
+        artifactsExpired={Boolean(job.runtime_metadata?.artifacts_expired_at)}
+        onDownloadArtifact={onDownloadArtifact}
+      />
     </section>
   );
 }

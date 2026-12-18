@@ -29,42 +29,44 @@
   font-size: 12.5px;
 }
 
-/* Settings Bento Workspace */
-.settings-bento-matrix {
+/* Settings Centered Modal Dialog */
+.settings-modal-backdrop {
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+.settings-modal-dialog {
+  max-width: 640px;
+  padding: 0;
+  gap: 0;
+}
+
+.settings-modal-header {
+  align-items: center;
+  padding: 16px 20px;
+}
+
+.settings-modal-body {
+  display: flex;
+  flex-direction: column;
+}
+
+.settings-modal-section {
+  padding: 16px 20px;
   display: flex;
   flex-direction: column;
   gap: 12px;
-  flex: 1;
-  min-height: 0;
+  border-top: 1px solid var(--border-subtle);
 }
 
-.settings-bento-top {
-  position: relative;
-  display: grid;
-  grid-template-columns: 1.28fr 1fr;
-  gap: 12px;
-  align-items: stretch;
-  flex: 1;
-  min-height: 0;
-}
-
-.settings-card {
-  height: 100%;
-  min-height: 0;
-  gap: 12px;
-}
-
-.settings-launch-card {
-  flex: 0.36;
-  min-height: 118px;
-  gap: 12px;
+.settings-modal-section:first-child {
+  border-top: none;
 }
 
 .settings-cp-form {
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  flex: 1;
+  gap: 12px;
   justify-content: flex-start;
 }
 
@@ -128,8 +130,7 @@
   white-space: nowrap;
 }
 
-.settings-id-inline,
-.settings-worker-summary {
+.settings-id-inline {
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -239,9 +240,26 @@
 }
 
 .settings-worker-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
   font-size: 12.5px;
   color: var(--text-secondary);
   line-height: 1.45;
+}
+
+.settings-ddp-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--signal-amber-border);
+  background: var(--signal-amber-dim);
+  color: var(--signal-amber-bright);
+  font-size: 12px;
+  line-height: 1.35;
 }
 
 .settings-cli-drawer {

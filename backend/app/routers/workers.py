@@ -16,9 +16,11 @@ from app.schemas.workers import (
     WorkerHeartbeatRequest,
     WorkerHeartbeatResponse,
     WorkerRegisterRequest,
+    WorkerRegisterResponse,
     WorkerResponse,
     WorkerSharingUpdate,
 )
+from app.services.headscale_service import mint_headscale_preauth_key
 from app.services.job_worker_ops import claim_next_worker_job
 from app.services.storage_service import StorageService, get_storage_service
 from app.services.worker_service import (
@@ -34,17 +36,33 @@ workers_router = APIRouter(prefix="/api/v1/workers", tags=["workers"])
 gpus_router = APIRouter(prefix="/api/v1/gpus", tags=["gpus"])
 
 
-@workers_router.post("/register", response_model=WorkerResponse)
+@workers_router.post("/register", response_model=WorkerRegisterResponse)
 async def register_local_worker(
     payload: WorkerRegisterRequest,
     auth: tuple[User, TokenClaims] = Depends(require_auth),
     db: AsyncSession = Depends(get_db),
     storage: StorageService = Depends(get_storage_service),
-) -> WorkerResponse:
-    """Idempotently register or refresh an owned worker, networking metadata, and GPUs."""
+) -> WorkerRegisterResponse:
+    """Idempotently register or refresh an owned worker, networking metadata, GPUs, and optional mesh key."""
     user, _claims = auth
-    timeout = get_settings().worker_heartbeat_timeout_seconds
-    return await register_worker(db, user, payload, timeout, storage=storage)
+    settings = get_settings()
+    worker_resp = await register_worker(
+        db,
+        user,
+        payload,
+        settings.worker_heartbeat_timeout_seconds,
+        storage=storage,
+    )
+    mesh_server, mesh_key = await mint_headscale_preauth_key(
+        headscale_url=settings.headscale_url,
+        headscale_api_key=settings.headscale_api_key,
+        headscale_user=settings.headscale_user,
+    )
+    return WorkerRegisterResponse(
+        **worker_resp.model_dump(),
+        mesh_login_server=mesh_server,
+        mesh_auth_key=mesh_key,
+    )
 
 
 @workers_router.post("/{worker_id}/heartbeat", response_model=WorkerHeartbeatResponse)

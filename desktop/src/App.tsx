@@ -23,6 +23,9 @@ interface AuthenticatedShellProps {
   user: User;
   activeNav: ActiveNavId;
   onSelectNav: (nav: ActiveNavId) => void;
+  settingsOpen: boolean;
+  onOpenSettings: () => void;
+  onCloseSettings: () => void;
   onLogout: () => void;
   isLoggingOut: boolean;
   managedWorkerStatus: ManagedWorkerStatus | null;
@@ -43,6 +46,9 @@ function AuthenticatedShell({
   user,
   activeNav,
   onSelectNav,
+  settingsOpen,
+  onOpenSettings,
+  onCloseSettings,
   onLogout,
   isLoggingOut,
   managedWorkerStatus,
@@ -87,9 +93,11 @@ function AuthenticatedShell({
       <TopNavBar
         user={user}
         activeNav={activeNav}
+        settingsOpen={settingsOpen}
         pendingApprovalCount={pendingApprovalCount}
         incomingFriendRequestCount={incomingFriendRequestCount}
         onSelectNav={onSelectNav}
+        onOpenSettings={onOpenSettings}
         onLogout={onLogout}
         isLoggingOut={isLoggingOut}
       />
@@ -109,18 +117,6 @@ function AuthenticatedShell({
               onConsumeIntent={onConsumeJobIntent}
               onNavigateToPeers={() => onSelectNav('peers')}
             />
-          ) : activeNav === 'settings' ? (
-            <SettingsView
-              user={user}
-              localWorker={localWorker}
-              managedWorkerStatus={managedWorkerStatus}
-              workerActionBusy={workerActionBusy}
-              onStartManagedWorker={handleStart}
-              onStopManagedWorker={handleStop}
-              onRefreshLocalWorker={refreshLocalWorker}
-              onSwitchServerUrl={onSwitchServerUrl}
-              onUserUpdated={onUserUpdated}
-            />
           ) : (
             <HomeView
               user={user}
@@ -136,6 +132,21 @@ function AuthenticatedShell({
           )}
         </div>
       </div>
+
+      {settingsOpen ? (
+        <SettingsView
+          user={user}
+          localWorker={localWorker}
+          managedWorkerStatus={managedWorkerStatus}
+          workerActionBusy={workerActionBusy}
+          onStartManagedWorker={handleStart}
+          onStopManagedWorker={handleStop}
+          onRefreshLocalWorker={refreshLocalWorker}
+          onSwitchServerUrl={onSwitchServerUrl}
+          onUserUpdated={onUserUpdated}
+          onClose={onCloseSettings}
+        />
+      ) : null}
     </div>
   );
 }
@@ -143,6 +154,7 @@ function AuthenticatedShell({
 export function App() {
   const [screen, setScreen] = useState<AppScreen>('login');
   const [activeNav, setActiveNav] = useState<ActiveNavId>('home');
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [managedWorkerStatus, setManagedWorkerStatus] =
     useState<ManagedWorkerStatus | null>(null);
@@ -160,6 +172,7 @@ export function App() {
     setRequestedJobId(null);
     setPreselectedWorkerId(null);
     setOpenSubmitOnMount(false);
+    setSettingsOpen(false);
     setActiveNav('home');
     setScreen('login');
   }, []);
@@ -265,6 +278,7 @@ export function App() {
     setRequestedJobId(null);
     setPreselectedWorkerId(null);
     setOpenSubmitOnMount(false);
+    setSettingsOpen(false);
     setActiveNav('home');
     setScreen('home');
     void syncManagedWorkerStatus();
@@ -340,6 +354,9 @@ export function App() {
           user={user}
           activeNav={activeNav}
           onSelectNav={setActiveNav}
+          settingsOpen={settingsOpen}
+          onOpenSettings={() => setSettingsOpen(true)}
+          onCloseSettings={() => setSettingsOpen(false)}
           onLogout={() => void handleLogout()}
           isLoggingOut={isLoggingOut}
           managedWorkerStatus={managedWorkerStatus}

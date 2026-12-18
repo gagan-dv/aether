@@ -59,6 +59,7 @@ __all__ = [
     "SafetyViolationError",
     "UnsafeArchiveError",
     "cleanup_orphan_containers",
+    "collect_checkpoint_artifacts",
     "compute_output_artifacts",
     "resolve_safe_project_file",
     "safe_extract_archive",
@@ -139,6 +140,7 @@ class JobRunConfig:
     ddp_backend: Literal["auto", "nccl", "gloo"] = "auto"
     ddp_interface: str | None = None
     advertise_host: str | None = None
+    resume_file: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,6 +175,39 @@ class JobRunResult:
     artifacts: list[OutputArtifact]
     timings: PhaseTimings
     error_message: str | None = None
+    checkpoint_artifacts: list[OutputArtifact] = field(default_factory=list)
+
+
+def is_checkpoint_artifact_path(relative_path: str) -> bool:
+    """Return True if a relative output path belongs to the checkpoint convention."""
+    return relative_path.startswith("checkpoints/") or Path(relative_path).name == "checkpoint_latest.pt"
+
+
+def collect_checkpoint_artifacts(output_dir: Path) -> list[OutputArtifact]:
+    """Collect saved checkpoint_latest.pt / checkpoints/*.pt files even after job failure."""
+    resolved_root = output_dir.resolve()
+    artifacts: list[OutputArtifact] = []
+    if not resolved_root.exists():
+        return artifacts
+    candidates: list[Path] = []
+    ckpt_dir = resolved_root / "checkpoints"
+    if ckpt_dir.is_dir():
+        candidates.extend(sorted(ckpt_dir.rglob("*.pt")))
+    top_latest = resolved_root / "checkpoint_latest.pt"
+    if top_latest.is_file():
+        candidates.append(top_latest)
+
+    seen: set[str] = set()
+    for path in candidates:
+        if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(resolved_root):
+            continue
+        rel = path.relative_to(resolved_root).as_posix()
+        if rel in seen:
+            continue
+        seen.add(rel)
+        sha256, size_bytes = compute_sha256_file(path)
+        artifacts.append(OutputArtifact(relative_path=rel, size_bytes=size_bytes, sha256=sha256))
+    return artifacts
 
 
 def compute_output_artifacts(output_dir: Path) -> list[OutputArtifact]:
@@ -267,6 +302,9 @@ class ContainerJobRunner:
         output_dir = job.output_dir.resolve() if job.output_dir is not None else (temp_root / "output")
         output_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(output_dir, 0o777)
+        checkpoint_dir = output_dir / "checkpoints"
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(checkpoint_dir, 0o777)
 
         with self._lock:
             self._active_temp_root = temp_root
@@ -356,6 +394,7 @@ class ContainerJobRunner:
                 input_dir=input_dir,
                 output_dir=output_dir,
                 deps_dir=deps_dir,
+                resume_file=job.resume_file.resolve() if job.resume_file is not None else None,
                 gpu_index=gpu_index,
                 training_mode=job.training_mode,
                 ddp_env=ddp_env,
@@ -392,6 +431,11 @@ class ContainerJobRunner:
 
             upload_start = time.monotonic()
             artifacts = compute_output_artifacts(output_dir) if outcome.status == "completed" else []
+            checkpoint_artifacts = (
+                collect_checkpoint_artifacts(output_dir)
+                if outcome.status in {"failed", "timed_out"}
+                else []
+            )
             if outcome.status == "completed" and job.upload_fn is not None:
                 job.upload_fn(artifacts, output_dir)
             t_upload = round(time.monotonic() - upload_start, 4)
@@ -406,6 +450,7 @@ class ContainerJobRunner:
                 artifacts=artifacts,
                 timings=PhaseTimings(t_download, t_setup, t_train, t_upload),
                 error_message=outcome.error_message,
+                checkpoint_artifacts=checkpoint_artifacts,
             )
         finally:
             with self._lock:

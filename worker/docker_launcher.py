@@ -233,6 +233,7 @@ def build_train_container_spec(
     input_dir: Path,
     output_dir: Path,
     deps_dir: Path | None,
+    resume_file: Path | None = None,
     gpu_index: int,
     training_mode: Literal["single", "distributed"],
     ddp_env: dict[str, str],
@@ -256,6 +257,7 @@ def build_train_container_spec(
     env: dict[str, str] = {
         "PYTHONUNBUFFERED": "1",
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+        "AETHER_CHECKPOINT_DIR": "/workspace/output/checkpoints",
         "HOME": "/tmp",
         "XDG_CACHE_HOME": "/tmp/.cache",
         "TORCH_HOME": "/tmp/.cache/torch",
@@ -273,6 +275,10 @@ def build_train_container_spec(
     }
     if deps_dir is not None:
         volumes[str(deps_dir)] = {"bind": "/workspace/deps", "mode": "ro"}
+    if resume_file is not None:
+        resume_container_path = f"/workspace/resume/{resume_file.name}"
+        volumes[str(resume_file.parent)] = {"bind": "/workspace/resume", "mode": "ro"}
+        env["AETHER_RESUME_FROM"] = resume_container_path
 
     return {
         "image": image,

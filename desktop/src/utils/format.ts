@@ -160,6 +160,55 @@ export function formatCompactGpuName(gpuName: string): string {
     .trim();
 }
 
+export interface HardwareTelemetryFields {
+  gpu_name?: string | null;
+  total_vram_mb?: number | null;
+  available_vram_mb?: number | null;
+  compute_capability?: string | null;
+  driver_version?: string | null;
+  cuda_version?: string | null;
+  pytorch_version?: string | null;
+}
+
+/**
+ * Formats GPU hardware and runtime metadata pills consistently across SettingsView and PeersView.
+ */
+export function buildHardwarePills(
+  source: HardwareTelemetryFields | null | undefined,
+  options: { includeGpuAndVram?: boolean } = {},
+): string[] {
+  if (!source) {
+    return [];
+  }
+  const pills: string[] = [];
+  if (options.includeGpuAndVram) {
+    if (source.gpu_name) {
+      pills.push(source.gpu_name);
+    }
+    if (source.total_vram_mb && source.total_vram_mb > 0) {
+      const freeText =
+        source.available_vram_mb !== null &&
+        source.available_vram_mb !== undefined
+          ? `${formatVramMb(source.available_vram_mb)} free / `
+          : '';
+      pills.push(`${freeText}${formatVramMb(source.total_vram_mb)}`);
+    }
+  }
+  if (source.compute_capability) {
+    pills.push(`CC ${source.compute_capability}`);
+  }
+  if (source.driver_version) {
+    pills.push(`Driver ${source.driver_version}`);
+  }
+  if (source.cuda_version) {
+    pills.push(source.cuda_version);
+  }
+  if (source.pytorch_version) {
+    pills.push(`PyTorch ${source.pytorch_version}`);
+  }
+  return pills;
+}
+
 export async function computeBlobSha256(blob: Blob): Promise<string> {
   const buffer = await blob.arrayBuffer();
   const digest = await crypto.subtle.digest('SHA-256', buffer);

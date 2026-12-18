@@ -1,4 +1,4 @@
-/* Jobs View, Inbox & Crisp Static Execution Console */
+/* Jobs View & Crisp Static Execution Console */
 .jobs-header-actions {
   display: flex;
   align-items: center;
@@ -11,65 +11,6 @@
   height: 34px;
   padding: 0 14px;
   font-size: 13px;
-}
-
-.approval-inbox-card {
-  gap: 8px;
-  flex-shrink: 0;
-}
-
-.approval-inbox-list {
-  display: flex;
-  flex-direction: column;
-  border-top: 1px solid var(--border-subtle);
-  max-height: 154px;
-  overflow-y: auto;
-}
-
-.approval-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-  padding: 9px 10px;
-  border-radius: var(--radius-sm);
-  border-bottom: 1px solid var(--border-subtle);
-  transition:
-    background-color var(--duration-fast) var(--ease-hover),
-    box-shadow var(--duration-fast) var(--ease-hover),
-    transform var(--duration-press) var(--ease-out);
-}
-
-.approval-row:last-child {
-  border-bottom: none;
-}
-
-.approval-row.is-selected {
-  background: var(--bg-active);
-  box-shadow: inset 0 1px 0 rgba(214, 188, 250, 0.3);
-}
-
-.approval-row-info {
-  flex: 1;
-  min-width: 0;
-  text-align: left;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.approval-row-top {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.approval-row-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  flex-shrink: 0;
 }
 
 .jobs-empty-shell {
@@ -88,7 +29,7 @@
 
 .jobs-workbench {
   display: grid;
-  grid-template-columns: minmax(290px, 356px) minmax(0, 1fr);
+  grid-template-columns: minmax(308px, 360px) minmax(0, 1fr);
   gap: 12px;
   align-items: stretch;
   flex: 1;
@@ -105,7 +46,7 @@
 }
 
 .jobs-list-toolbar {
-  padding: 11px 13px;
+  padding: 9px 10px;
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
   align-items: center;
@@ -114,9 +55,10 @@
 
 .jobs-filter-tabs {
   width: 100%;
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 4px;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex-wrap: nowrap;
   padding: 3px;
   border-radius: var(--radius-md);
   background: var(--bg-recessed);
@@ -124,17 +66,23 @@
 }
 
 .jobs-filter-tab {
-  height: 30px;
-  padding: 0 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 28px;
+  padding: 0 7px;
   border-radius: var(--radius-sm);
-  font-size: 13px;
+  border: 1px solid transparent;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
   color: var(--text-secondary);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 5px;
   transition:
     background-color var(--duration-fast) var(--ease-hover),
+    border-color var(--duration-fast) var(--ease-hover),
     color var(--duration-fast) var(--ease-hover),
     transform var(--duration-press) var(--ease-out);
 }
@@ -221,18 +169,19 @@
   height: 100%;
   min-height: 0;
   overflow-y: auto;
+  padding: 14px 16px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 
 .job-detail-header {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 14px;
+  gap: 10px;
   flex-wrap: wrap;
-  padding-bottom: 10px;
+  padding-bottom: 8px;
   border-bottom: 1px solid var(--border-subtle);
 }
 
@@ -313,15 +262,15 @@
 .phase-timings-block {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 9px 12px;
+  gap: 5px;
+  padding: 6px 10px;
   border-radius: var(--radius-md);
   background: var(--bg-recessed);
   border: 1px solid var(--border-subtle);
 }
 
 .phase-progress-track {
-  height: 6px;
+  height: 5px;
   border-radius: 3px;
   background: var(--bg-segment-idle);
   overflow: hidden;
@@ -364,10 +313,10 @@
 }
 
 .timing-cell {
-  padding: 0 12px;
+  padding: 0 10px;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
   font-variant-numeric: tabular-nums;
 }
 
@@ -393,7 +342,7 @@
 }
 
 .timing-value {
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--text-primary);
 }
@@ -404,9 +353,9 @@
   z-index: 2;
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  flex: 1 1 200px;
-  min-height: 168px;
+  gap: 5px;
+  flex: 1 1 150px;
+  min-height: 136px;
   overflow: hidden;
 }
 
@@ -421,9 +370,9 @@
   position: relative;
   z-index: 2;
   flex: 1;
-  min-height: 156px;
+  min-height: 124px;
   overflow-y: auto;
-  padding: 10px 12px;
+  padding: 8px 10px;
   border-radius: var(--radius-md);
   background: var(--bg-terminal);
   border: 1px solid var(--border-default);
@@ -441,7 +390,7 @@
 
 .console-line {
   display: grid;
-  grid-template-columns: 74px 86px minmax(0, 1fr);
+  grid-template-columns: 74px 104px minmax(0, 1fr);
   gap: 8px;
   align-items: baseline;
 }
@@ -506,8 +455,8 @@
 .job-artifacts-section {
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  padding-top: 9px;
+  gap: 5px;
+  padding-top: 7px;
   border-top: 1px solid var(--border-subtle);
 }
 
@@ -680,7 +629,7 @@
 }
 
 .console-line.is-distributed {
-  grid-template-columns: 74px 44px 86px minmax(0, 1fr);
+  grid-template-columns: 74px 44px 104px minmax(0, 1fr);
 }
 
 .console-rank-tag {
@@ -706,8 +655,8 @@
 .code-preview-panel {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
+  gap: 6px;
+  padding: 8px 10px;
   border-radius: var(--radius-md);
   background: var(--bg-recessed);
   border: 1px solid var(--border-default);
@@ -814,13 +763,13 @@
 }
 
 .code-preview-well {
-  min-height: 110px;
-  max-height: 240px;
+  min-height: 92px;
+  max-height: 176px;
   overflow: auto;
   border-radius: var(--radius-sm);
   background: var(--bg-terminal);
   border: 1px solid var(--border-subtle);
-  padding: 8px 0;
+  padding: 6px 0;
   font-size: 12.5px;
   line-height: 1.5;
   font-variant-numeric: tabular-nums;
@@ -875,9 +824,9 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   flex-wrap: wrap;
-  padding: 9px 12px;
+  padding: 7px 10px;
   border-radius: var(--radius-md);
   background: linear-gradient(90deg, rgba(255, 184, 108, 0.1) 0%, rgba(11, 13, 20, 0.92) 100%);
   border: 1px solid var(--signal-amber-border);
@@ -897,4 +846,91 @@
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
+}
+
+/* Live GPU Telemetry Strip inside JobDetailPanel */
+.job-gpu-telemetry-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 11px;
+  border-radius: var(--radius-md);
+  background: var(--bg-recessed);
+  border: 1px solid var(--border-subtle);
+}
+
+.job-gpu-telemetry-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.job-gpu-telemetry-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.job-gpu-telemetry-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.job-gpu-telemetry-identity {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.job-gpu-telemetry-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.job-gpu-telemetry-name {
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.job-gpu-telemetry-metrics {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.job-gpu-vram-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.job-gpu-vram-track {
+  width: 72px;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--bg-segment-idle);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.job-gpu-vram-fill {
+  height: 100%;
+  background: var(--signal-sage);
+  transition: width 220ms var(--ease-out);
+}
+
+.job-gpu-stat-value {
+  font-size: 12px;
+  color: var(--text-primary);
+  white-space: nowrap;
 }

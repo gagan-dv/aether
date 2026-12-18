@@ -4,6 +4,8 @@ import ipaddress
 import time
 from uuid import UUID
 
+from shared.aether_policy import TAILSCALE_IPV4_NET, TAILSCALE_IPV6_NET
+
 from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,9 +33,6 @@ from app.schemas.workers import (
     WorkerResponse,
 )
 
-_TAILSCALE_V4 = ipaddress.ip_network("100.64.0.0/10")
-_TAILSCALE_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
-
 
 def _clean_optional_text(value: str | None) -> str | None:
     if value is None:
@@ -55,7 +54,7 @@ def classify_peer_network(host: str | None) -> PeerNetworkClass:
         if lowered in {"localhost"} or lowered.endswith(".local"):
             return "lan"
         return "wan"
-    if (ip.version == 4 and ip in _TAILSCALE_V4) or (ip.version == 6 and ip in _TAILSCALE_V6):
+    if (ip.version == 4 and ip in TAILSCALE_IPV4_NET) or (ip.version == 6 and ip in TAILSCALE_IPV6_NET):
         return "tailscale"
     if ip.is_private or ip.is_loopback or ip.is_link_local:
         return "lan"

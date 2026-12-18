@@ -105,6 +105,21 @@ function tryNormalizeApiBaseUrl(rawUrl: string): string | null {
 }
 
 /**
+ * Returns true when a host or IP refers to the local loopback interface (handles bracketed IPv6).
+ */
+export function isLoopbackHost(host: string | null | undefined): boolean {
+  if (!host) {
+    return false;
+  }
+  const normalized = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return (
+    normalized === '127.0.0.1' ||
+    normalized === 'localhost' ||
+    normalized === '::1'
+  );
+}
+
+/**
  * Picks the best valid discovered control-plane URL, preferring non-loopback LAN hosts.
  */
 export function selectDiscoveredServerUrl(servers: unknown): string | null {
@@ -123,8 +138,7 @@ export function selectDiscoveredServerUrl(servers: unknown): string | null {
       continue;
     }
     const hostname = new URL(normalized).hostname;
-    const isLoopback = hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1';
-    if (!isLoopback) {
+    if (!isLoopbackHost(hostname)) {
       return normalized;
     }
     firstLoopback ??= normalized;

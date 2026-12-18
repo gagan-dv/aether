@@ -2,8 +2,7 @@ import { useRef, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
   Check,
-  ChevronDown,
-  ChevronUp,
+  Clock,
   Inbox,
   Loader2,
   Play,
@@ -23,7 +22,7 @@ import type {
   User,
 } from '../types/aether';
 import {
-  formatCompactGpuName,
+  buildHardwarePills,
   formatRelativeTime,
   formatVramMb,
 } from '../utils/format';
@@ -56,6 +55,18 @@ function clearLookupFriendship(prev: PeerLookupResult): PeerLookupResult {
   };
 }
 
+function getPeerInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return '??';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
+
+function formatVramGb(mb: number): string {
+  const gb = mb / 1024;
+  return Number.isInteger(gb) ? `${gb} GB` : `${gb.toFixed(1)} GB`;
+}
+
 export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
   const {
     friendsSnapshot: snapshot,
@@ -76,7 +87,6 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
   const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
   const [actionError, setActionError] = useState<string | null>(null);
   const [confirmUnfriendId, setConfirmUnfriendId] = useState<string | null>(null);
-  const [outgoingExpanded, setOutgoingExpanded] = useState(false);
   const [reachabilityByWorker, setReachabilityByWorker] = useState<
     Record<string, PeerReachabilityResult>
   >({});
@@ -421,112 +431,38 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
         </div>
       </header>
 
-      <div className="peers-lookup-section">
-        <section
-          className="lookup-card bento-card"
-          onMouseMove={trackCardSpotlight}
-          aria-label="Exact Aether ID lookup"
-        >
-          <div className="lookup-header">
-            <h2 className="panel-title">Add Peer</h2>
-          </div>
-
-          <form
-            className="lookup-form"
-            onSubmit={(e) => void handleLookupSubmit(e)}
-            noValidate
-          >
-            <div
-              className={`lookup-command-shell${
-                lookupError || lookupActionError ? ' has-error' : ''
-              }`}
-            >
-              <Search
-                size={15}
-                strokeWidth={1.75}
-                className="lookup-command-icon"
-                aria-hidden="true"
-              />
-              <input
-                type="text"
-                value={lookupInput}
-                onChange={(e) => handleLookupChange(e.target.value)}
-                placeholder="Aether ID (AETH-XXXX-XXXX)"
-                aria-label="Lookup peer by Aether ID"
-                aria-invalid={Boolean(lookupError)}
-                aria-describedby={lookupErrorMessage ? lookupErrorId : undefined}
-                disabled={isSearching || lookupActionBusy}
-                className="lookup-command-input mono-data"
-              />
-              <span className="lookup-format-chip mono-data" aria-hidden="true">
-                AETH-XXXX-XXXX
-              </span>
-            </div>
-            <button
-              type="submit"
-              className="btn-primary lookup-submit-btn"
-              disabled={isSearching || lookupActionBusy}
-            >
-              {isSearching ? (
-                <>
-                  <Loader2 size={14} className="spin" aria-hidden="true" />
-                  <span>Searching...</span>
-                </>
-              ) : (
-                <>
-                  <Search size={14} strokeWidth={2} aria-hidden="true" />
-                  <span>Search</span>
-                </>
-              )}
-            </button>
-          </form>
-
-          <div id={lookupErrorId} className="field-error-slot" role="alert">
-            {lookupErrorMessage}
-          </div>
-
-          {lookupResult ? (
-            <div className="lookup-result" aria-live="polite">
-              <div className="lookup-peer-meta">
-                <span className="lookup-peer-name">{lookupResult.peer.name}</span>
-                <span className="lookup-peer-sub">
-                  <span className="mono-data">{lookupResult.peer.aether_id}</span>
-                  <span>·</span>
-                  <span>{lookupResult.peer.node_label}</span>
-                </span>
-              </div>
-
-              <div className="lookup-peer-action">
-                {renderLookupAction(lookupResult)}
-              </div>
-            </div>
-          ) : null}
-        </section>
-
-        {inlineBannerError ? (
-          <div className="form-alert" role="alert">
-            <AlertCircle size={15} strokeWidth={1.75} aria-hidden="true" />
-            <span>{inlineBannerError}</span>
-          </div>
-        ) : null}
-      </div>
+      {inlineBannerError ? (
+        <div className="form-alert" role="alert">
+          <AlertCircle size={15} strokeWidth={1.75} aria-hidden="true" />
+          <span>{inlineBannerError}</span>
+        </div>
+      ) : null}
 
       {isLoading && !snapshot ? (
         <div className="peers-panels">
           <section className="panel-card peers-friends-card">
             <div className="panel-header">
-              <div className="skeleton-block" style={{ height: '24px', width: '160px' }} />
+              <div className="skeleton-block" style={{ height: '24px', width: '210px' }} />
             </div>
-            <div className="skeleton-block" style={{ height: '240px', width: '100%', marginTop: '14px' }} />
+            <div className="skeleton-block" style={{ height: '100%', minHeight: '280px', width: '100%', marginTop: '14px' }} />
           </section>
           <div className="peers-side-column">
+            <section className="lookup-card bento-card">
+              <div className="skeleton-block" style={{ height: '20px', width: '120px' }} />
+              <div className="skeleton-block" style={{ height: '44px', width: '100%', marginTop: '8px' }} />
+            </section>
             <section className="panel-card peers-requests-card">
               <div className="panel-header">
-                <div className="skeleton-block" style={{ height: '24px', width: '160px' }} />
+                <div className="skeleton-block" style={{ height: '22px', width: '160px' }} />
               </div>
-              <div className="skeleton-block" style={{ height: '180px', width: '100%', marginTop: '14px' }} />
+              <div className="skeleton-block" style={{ flex: 1, minHeight: '110px', width: '100%', marginTop: '14px' }} />
             </section>
-            <div className="skeleton-block" style={{ height: '52px', width: '100%' }} />
+            <section className="panel-card outgoing-card">
+              <div className="panel-header">
+                <div className="skeleton-block" style={{ height: '22px', width: '160px' }} />
+              </div>
+              <div className="skeleton-block" style={{ flex: 1, minHeight: '110px', width: '100%', marginTop: '14px' }} />
+            </section>
           </div>
         </div>
       ) : isInitialLoadError ? (
@@ -560,7 +496,7 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
           >
             <div className="panel-header">
               <div className="panel-title-group">
-                <h2 className="panel-title">Friends</h2>
+                <h2 className="panel-title">Friends &amp; Shared GPUs</h2>
                 <span className="panel-count mono-data">{friends.length}</span>
               </div>
             </div>
@@ -584,84 +520,104 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
                       peerStatus === 'busy' && friend.has_active_job
                         ? `${friend.active_jobs_count} active job${friend.active_jobs_count === 1 ? '' : 's'}`
                         : undefined;
+                    const busyDetail =
+                      peerStatus === 'busy'
+                        ? friend.has_active_job
+                          ? `${friend.active_jobs_count} active job${friend.active_jobs_count === 1 ? '' : 's'}`
+                          : liveGpu
+                            ? `${liveGpu.utilization_percent}% load`
+                            : null
+                        : null;
                     const reachability = liveGpu
                       ? reachabilityByWorker[liveGpu.worker_id]
                       : undefined;
                     const isProbing = Boolean(
                       liveGpu && probingWorkerIds[liveGpu.worker_id],
                     );
-                    const hwPills: string[] = [];
-                    if (liveGpu?.compute_capability) {
-                      hwPills.push(`CC ${liveGpu.compute_capability}`);
-                    }
-                    if (liveGpu?.driver_version) {
-                      hwPills.push(`Driver ${liveGpu.driver_version}`);
-                    }
-                    if (liveGpu?.cuda_version) {
-                      hwPills.push(liveGpu.cuda_version);
-                    }
-                    if (liveGpu?.pytorch_version) {
-                      hwPills.push(`PyTorch ${liveGpu.pytorch_version}`);
-                    }
+                    const hwPills = buildHardwarePills(liveGpu);
 
                     return (
                       <div key={friend.friendship_id} className="peer-list-row">
-                        <div className="peer-row-main">
-                          <div className="peer-row-identity">
-                            <span className="cell-primary">{friend.name}</span>
-                            <span className="mono-data peer-id-code">
-                              {friend.aether_id}
-                            </span>
+                        <div className="peer-row-left">
+                          <div
+                            className={`peer-avatar mono-data is-${peerStatus}`}
+                            aria-hidden="true"
+                          >
+                            {getPeerInitials(friend.name)}
                           </div>
-                          <div className="peer-live-meta">
-                            <PeerStatusBadge
-                              status={peerStatus}
-                              title={statusTitle}
-                            />
-                            {liveGpu ? (
-                              <span className="peer-live-hardware mono-data">
-                                {liveGpu.worker_name} ·{' '}
-                                {formatCompactGpuName(liveGpu.gpu_name)} ·{' '}
-                                {formatVramMb(liveGpu.free_vram_mb)} free
+                          <div className="peer-row-main">
+                            <div className="peer-row-identity">
+                              <span className="cell-primary peer-full-name">
+                                {friend.name}
                               </span>
-                            ) : null}
-                            {reachability ? (
-                              <span
-                                className={`reachability-pill mono-data ${
-                                  reachability.reachable ? 'is-ok' : 'is-fail'
-                                }`}
-                                title={
-                                  reachability.reachable
-                                    ? `${reachability.advertised_host ?? 'peer'} (${reachability.probe_mode === 'tcp_rst' ? 'host responded; DDP port idle' : 'TCP connected'})`
-                                    : 'Peer advertised host did not respond'
-                                }
-                              >
+                              <span className="mono-data peer-id-code">
+                                {friend.aether_id}
+                              </span>
+                            </div>
+                            <div className="peer-live-meta">
+                              <PeerStatusBadge
+                                status={peerStatus}
+                                title={statusTitle}
+                              />
+                              {busyDetail ? (
+                                <span className="peer-busy-detail mono-data">
+                                  {busyDetail}
+                                </span>
+                              ) : null}
+                              <span className="peer-host-label mono-data">
+                                Host: {friend.node_label}
+                              </span>
+                              {reachability ? (
                                 <span
-                                  className={`reachability-dot ${
+                                  className={`reachability-pill mono-data ${
                                     reachability.reachable ? 'is-ok' : 'is-fail'
                                   }`}
-                                  aria-hidden="true"
-                                />
-                                <span>
-                                  {reachability.reachable
-                                    ? `${reachability.latency_ms ?? reachability.control_plane_rtt_ms ?? 1} ms · ${NETWORK_CLASS_LABEL[reachability.network_class]}`
-                                    : `Unreachable · ${NETWORK_CLASS_LABEL[reachability.network_class]}`}
+                                  title={
+                                    reachability.reachable
+                                      ? `${reachability.advertised_host ?? 'peer'} (${reachability.probe_mode === 'tcp_rst' ? 'host responded; DDP port idle' : 'TCP connected'})`
+                                      : 'Peer advertised host did not respond'
+                                  }
+                                >
+                                  <span
+                                    className={`reachability-dot ${
+                                      reachability.reachable ? 'is-ok' : 'is-fail'
+                                    }`}
+                                    aria-hidden="true"
+                                  />
+                                  <span>
+                                    {reachability.reachable
+                                      ? `${reachability.latency_ms ?? reachability.control_plane_rtt_ms ?? 1} ms · ${NETWORK_CLASS_LABEL[reachability.network_class]}`
+                                      : `Unreachable · ${NETWORK_CLASS_LABEL[reachability.network_class]}`}
+                                  </span>
                                 </span>
-                              </span>
+                              ) : null}
+                            </div>
+                            <div className="peer-live-hardware mono-data">
+                              {liveGpu ? (
+                                <>
+                                  {liveGpu.worker_name} · {liveGpu.gpu_name} (
+                                  {formatVramGb(liveGpu.total_vram_mb)} VRAM)
+                                  {peerStatus !== 'offline'
+                                    ? ` · ${formatVramMb(liveGpu.free_vram_mb)} free`
+                                    : ''}
+                                </>
+                              ) : (
+                                <>No live GPU telemetry</>
+                              )}
+                            </div>
+                            {hwPills.length > 0 ? (
+                              <div
+                                className="hardware-pills-row mono-data"
+                                aria-label={`${friend.name} GPU hardware telemetry`}
+                              >
+                                {hwPills.map((label) => (
+                                  <span key={label} className="hardware-telemetry-pill">
+                                    {label}
+                                  </span>
+                                ))}
+                              </div>
                             ) : null}
                           </div>
-                          {hwPills.length > 0 ? (
-                            <div
-                              className="hardware-pills-row mono-data"
-                              aria-label={`${friend.name} GPU hardware telemetry`}
-                            >
-                              {hwPills.map((label) => (
-                                <span key={label} className="hardware-telemetry-pill">
-                                  {label}
-                                </span>
-                              ))}
-                            </div>
-                          ) : null}
                         </div>
 
                         <div className="peer-row-actions-fixed">
@@ -718,7 +674,7 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
                               ) : null}
                               <button
                                 type="button"
-                                className="btn-danger-ghost"
+                                className="btn-ghost-sm peer-unfriend-btn"
                                 disabled={isBusy}
                                 onClick={() =>
                                   setConfirmUnfriendId(friend.friendship_id)
@@ -739,6 +695,87 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
 
           <div className="peers-side-column">
             <section
+              className="lookup-card bento-card"
+              onMouseMove={trackCardSpotlight}
+              aria-label="Exact Aether ID lookup"
+            >
+              <div className="lookup-header">
+                <h2 className="panel-title">Add Peer</h2>
+                <p className="lookup-help-text">
+                  Search by exact Aether ID to connect a trusted peer node.
+                </p>
+              </div>
+
+              <form
+                className="lookup-form"
+                onSubmit={(e) => void handleLookupSubmit(e)}
+                noValidate
+              >
+                <div
+                  className={`lookup-command-shell${
+                    lookupError || lookupActionError ? ' has-error' : ''
+                  }`}
+                >
+                  <Search
+                    size={16}
+                    strokeWidth={1.75}
+                    className="lookup-command-icon"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="text"
+                    value={lookupInput}
+                    onChange={(e) => handleLookupChange(e.target.value)}
+                    placeholder="Enter Aether ID (AETH-XXXX-XXXX)"
+                    aria-label="Lookup peer by Aether ID"
+                    aria-invalid={Boolean(lookupError)}
+                    aria-describedby={lookupErrorMessage ? lookupErrorId : undefined}
+                    disabled={isSearching || lookupActionBusy}
+                    className="lookup-command-input mono-data"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="btn-primary lookup-submit-btn"
+                  disabled={isSearching || lookupActionBusy}
+                >
+                  {isSearching ? (
+                    <>
+                      <Loader2 size={14} className="spin" aria-hidden="true" />
+                      <span>Searching...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Search size={14} strokeWidth={2} aria-hidden="true" />
+                      <span>Search</span>
+                    </>
+                  )}
+                </button>
+              </form>
+
+              <div id={lookupErrorId} className="field-error-slot" role="alert">
+                {lookupErrorMessage}
+              </div>
+
+              {lookupResult ? (
+                <div className="lookup-result" aria-live="polite">
+                  <div className="lookup-peer-meta">
+                    <span className="lookup-peer-name">{lookupResult.peer.name}</span>
+                    <span className="lookup-peer-sub">
+                      <span className="mono-data">{lookupResult.peer.aether_id}</span>
+                      <span>·</span>
+                      <span>{lookupResult.peer.node_label}</span>
+                    </span>
+                  </div>
+
+                  <div className="lookup-peer-action">
+                    {renderLookupAction(lookupResult)}
+                  </div>
+                </div>
+              ) : null}
+            </section>
+
+            <section
               className={`panel-card bento-card peers-requests-card${
                 incoming.length > 0 ? ' is-wash-amber' : ''
               }`}
@@ -747,7 +784,7 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
             >
               <div className="panel-header">
                 <div className="panel-title-group">
-                  <h2 className="panel-title">Requests</h2>
+                  <h2 className="panel-title">Incoming Requests</h2>
                   <span className="panel-count mono-data">{incoming.length}</span>
                 </div>
               </div>
@@ -758,7 +795,7 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
                     <div className="empty-icon-frame">
                       <Inbox size={17} strokeWidth={1.75} aria-hidden="true" />
                     </div>
-                    <p className="empty-title">No requests</p>
+                    <p className="empty-title">No incoming requests</p>
                   </div>
                 ) : (
                   <div className="peer-list">
@@ -814,67 +851,54 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
               onMouseMove={trackCardSpotlight}
               aria-label="Outgoing pending requests"
             >
-              <h2 className="outgoing-heading">
-                <button
-                  type="button"
-                  className="outgoing-toggle-header"
-                  aria-expanded={outgoingExpanded}
-                  aria-controls="outgoing-pending-list"
-                  onClick={() => setOutgoingExpanded((prev) => !prev)}
-                >
-                  <span className="panel-title-group">
-                    <span className="panel-title">Outgoing</span>
-                    <span className="panel-count mono-data">{outgoing.length}</span>
-                  </span>
-                  <span className="outgoing-chevron">
-                    <span>{outgoingExpanded ? 'Hide' : 'Show'}</span>
-                    {outgoingExpanded ? (
-                      <ChevronUp size={14} strokeWidth={1.75} aria-hidden="true" />
-                    ) : (
-                      <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" />
-                    )}
-                  </span>
-                </button>
-              </h2>
-
-              {outgoingExpanded ? (
-                <div id="outgoing-pending-list" className="outgoing-body">
-                  {outgoing.length === 0 ? (
-                    <p className="outgoing-empty">No outgoing requests.</p>
-                  ) : (
-                    <div className="peer-list">
-                      {outgoing.map((req) => {
-                        const isBusy = Boolean(busyIds[req.friendship_id]);
-                        return (
-                          <div key={req.friendship_id} className="request-row">
-                            <div className="request-row-meta">
-                              <span className="cell-primary">{req.name}</span>
-                              <div className="request-row-sub">
-                                <span className="mono-data">{req.aether_id}</span>
-                                <span>·</span>
-                                <span className="mono-data">
-                                  {formatRelativeTime(req.created_at)}
-                                </span>
-                              </div>
-                            </div>
-
-                            <button
-                              type="button"
-                              className="btn-ghost-sm outgoing-cancel-btn"
-                              disabled={isBusy}
-                              onClick={() =>
-                                void handleCancelOutgoing(req.friendship_id)
-                              }
-                            >
-                              {isBusy ? 'Cancelling...' : 'Cancel'}
-                            </button>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
+              <div className="panel-header">
+                <div className="panel-title-group">
+                  <h2 className="panel-title">Outgoing Requests</h2>
+                  <span className="panel-count mono-data">{outgoing.length}</span>
                 </div>
-              ) : null}
+              </div>
+
+              <div className="panel-body">
+                {outgoing.length === 0 ? (
+                  <div className="empty-state">
+                    <div className="empty-icon-frame">
+                      <Clock size={17} strokeWidth={1.75} aria-hidden="true" />
+                    </div>
+                    <p className="empty-title">No outgoing requests.</p>
+                  </div>
+                ) : (
+                  <div className="peer-list">
+                    {outgoing.map((req) => {
+                      const isBusy = Boolean(busyIds[req.friendship_id]);
+                      return (
+                        <div key={req.friendship_id} className="request-row">
+                          <div className="request-row-meta">
+                            <span className="cell-primary">{req.name}</span>
+                            <div className="request-row-sub">
+                              <span className="mono-data">{req.aether_id}</span>
+                              <span>·</span>
+                              <span className="mono-data">
+                                {formatRelativeTime(req.created_at)}
+                              </span>
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            className="btn-ghost-sm outgoing-cancel-btn"
+                            disabled={isBusy}
+                            onClick={() =>
+                              void handleCancelOutgoing(req.friendship_id)
+                            }
+                          >
+                            {isBusy ? 'Cancelling...' : 'Cancel'}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             </section>
           </div>
         </div>

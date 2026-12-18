@@ -46,4 +46,5 @@ class JobEvent(Base):
 
     __table_args__ = (
         Index("ix_job_events_job_id_seq", "job_id", "seq"),
+        Index("ix_job_events_job_id_created_at", "job_id", "created_at"),
     )

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
   Check,
@@ -25,6 +25,7 @@ interface ServerUrlControlProps {
   disabled?: boolean;
   onActiveUrlChange?: (url: string) => void;
   onHealthResultChange?: (result: ServerHealthResult | null) => void;
+  onDiscoveredServersChange?: (servers: LanDiscoveredServer[]) => void;
   onSwitchServerUrl?: (nextUrl: string | null) => Promise<void>;
 }
 
@@ -38,6 +39,7 @@ export function ServerUrlControl({
   disabled = false,
   onActiveUrlChange,
   onHealthResultChange,
+  onDiscoveredServersChange,
   onSwitchServerUrl,
 }: ServerUrlControlProps) {
   const [savedUrl, setSavedUrl] = useState(() => getApiBaseUrl());
@@ -72,13 +74,18 @@ export function ServerUrlControl({
     onHealthResultChange?.(next);
   }
 
+  const discoveredCallbackRef = useRef(onDiscoveredServersChange);
+  discoveredCallbackRef.current = onDiscoveredServersChange;
+
   const runLanScan = useCallback(async () => {
     const scanFn = window.aetherDiscovery?.scan;
     if (!scanFn) return;
     setIsScanningLan(true);
     try {
       const found = await scanFn();
-      setDiscoveredServers(Array.isArray(found) ? found : []);
+      const normalizedFound = Array.isArray(found) ? found : [];
+      setDiscoveredServers(normalizedFound);
+      discoveredCallbackRef.current?.(normalizedFound);
     } catch {
       // LAN broadcast failures shouldn't clutter manual Server URL entry.
     } finally {

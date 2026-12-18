@@ -165,6 +165,34 @@
   border-color: var(--signal-sage-border);
 }
 
+.top-nav-settings-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition:
+    background-color var(--duration-fast) var(--ease-hover),
+    border-color var(--duration-fast) var(--ease-hover),
+    color var(--duration-fast) var(--ease-hover),
+    transform var(--duration-press) var(--ease-out);
+}
+
+.top-nav-settings-btn.is-active {
+  background: rgba(189, 147, 249, 0.18);
+  border-color: var(--signal-indigo);
+  color: var(--signal-indigo);
+}
+
+.top-nav-settings-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
 .top-nav-logout-btn {
   height: 36px;
   padding: 0 14px;

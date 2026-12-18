@@ -66,6 +66,7 @@
     color: var(--text-primary);
   }
 
+  .top-nav-settings-btn:hover:not(:disabled),
   .top-nav-logout-btn:hover:not(:disabled) {
     background: var(--bg-hover);
     border-color: var(--border-strong);
@@ -89,10 +90,15 @@
   }
 
   .btn-ghost-sm:hover:not(:disabled),
-  .outgoing-toggle-header:hover,
   .modal-close-btn:hover:not(:disabled) {
     background-color: var(--bg-hover);
     color: var(--text-primary);
+  }
+
+  .peer-unfriend-btn:hover:not(:disabled) {
+    color: var(--signal-crimson-ink);
+    background-color: var(--signal-crimson-dim);
+    border-color: var(--signal-crimson-border);
   }
 
   .peer-spotlight-row:hover {
@@ -121,8 +127,7 @@
     background: linear-gradient(90deg, rgba(189, 147, 249, 0.1) 0%, rgba(44, 47, 60, 0.45) 100%);
   }
 
-  .job-list-row:not(.is-selected):hover,
-  .approval-row:not(.is-selected):hover {
+  .job-list-row:not(.is-selected):hover {
     background: linear-gradient(90deg, rgba(189, 147, 249, 0.12) 0%, rgba(44, 47, 60, 0.6) 100%);
     color: var(--text-primary);
     box-shadow:
@@ -235,6 +240,7 @@
   .copy-btn-fixed:active,
   .copy-pill-btn:active,
   .top-nav-tab:active:not(:disabled),
+  .top-nav-settings-btn:active:not(:disabled),
   .top-nav-logout-btn:active:not(:disabled),
   .strip-switch-btn:active:not(:disabled),
   .modal-close-btn:active:not(:disabled),
@@ -243,7 +249,6 @@
   .rank-filter-pill:active:not(:disabled),
   .code-file-pill:active:not(:disabled),
   .lan-discovery-pill:active:not(:disabled),
-  .outgoing-toggle-header:active,
   .btn-sage:active:not(:disabled),
   .btn-sage-sm:active:not(:disabled),
   .btn-danger-ghost:active:not(:disabled),
@@ -253,8 +258,7 @@
   .recent-job-row-btn:hover:not(:disabled),
   .recent-job-row-btn:active:not(:disabled),
   .job-list-row:not(.is-selected):hover,
-  .job-list-row:active:not(:disabled),
-  .approval-row:not(.is-selected):hover {
+  .job-list-row:active:not(:disabled) {
     transform: none;
   }
 }
@@ -262,17 +266,19 @@
 @media (max-width: 1120px) {
   .home-split-grid,
   .peers-panels,
-  .jobs-workbench,
-  .settings-bento-top {
+  .jobs-workbench {
     grid-template-columns: 1fr;
+  }
+  .peers-panels {
+    grid-template-rows: auto;
   }
   .peers-friends-card,
   .peers-side-column,
   .peers-requests-card,
-  .settings-card,
-  .settings-launch-card,
+  .outgoing-card,
   .job-detail-card {
     height: auto;
+    max-height: none;
     flex: initial;
   }
   .phase-timings-strip {

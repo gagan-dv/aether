@@ -326,9 +326,15 @@ def to_job_detail_response(
     )
 
     serialized_artifacts: list[ArtifactResponse] = []
+    artifacts_expired = bool(meta.get("artifacts_expired_at"))
     for item in artifacts:
         download_url: str | None = None
-        if include_download_urls and storage is not None and item.artifact_type != "input_archive":
+        if (
+            include_download_urls
+            and storage is not None
+            and not artifacts_expired
+            and item.artifact_type != "input_archive"
+        ):
             download_url = storage.generate_presigned_get_url(item.storage_key, expires_in=900)
         serialized_artifacts.append(
             ArtifactResponse(
@@ -580,3 +586,87 @@ async def list_job_events_feed(
         has_more=has_more,
         next_after_event_id=next_cursor,
     )
+
+
+async def resolve_resume_checkpoint(
+    db: AsyncSession,
+    caller_user_id: UUID,
+    payload: Any,
+) -> dict[str, Any] | None:
+    """Validate and resolve optional checkpoint metadata from resume_from_artifact_id / resume_from_job_id."""
+    artifact_id: UUID | None = getattr(payload, "resume_from_artifact_id", None)
+    source_job_id: UUID | None = getattr(payload, "resume_from_job_id", None)
+    if artifact_id is None and source_job_id is None:
+        return None
+
+    artifact: Artifact | None = None
+    if artifact_id is not None:
+        artifact = await db.scalar(
+            select(Artifact).where(
+                Artifact.artifact_id == artifact_id,
+                Artifact.artifact_type.in_(("checkpoint", "output_artifact")),
+            )
+        )
+        if artifact is None:
+            raise JobServiceError(
+                status_code=404,
+                message="Resume checkpoint artifact not found.",
+                code="CHECKPOINT_NOT_FOUND",
+                field="resume_from_artifact_id",
+            )
+        src_job, _ = await get_job_for_participant(db, artifact.job_id, caller_user_id)
+        if source_job_id is not None and src_job.job_id != source_job_id:
+            raise JobServiceError(
+                status_code=422,
+                message="resume_from_artifact_id does not belong to resume_from_job_id.",
+                code="VALIDATION_ERROR",
+                field="resume_from_artifact_id",
+            )
+    else:
+        assert source_job_id is not None
+        src_job, _ = await get_job_for_participant(db, source_job_id, caller_user_id)
+        candidates = list(
+            (
+                await db.scalars(
+                    select(Artifact)
+                    .where(
+                        Artifact.job_id == src_job.job_id,
+                        Artifact.artifact_type.in_(("checkpoint", "output_artifact")),
+                    )
+                    .order_by(Artifact.uploaded_at.desc())
+                )
+            ).all()
+        )
+        artifact = next(
+            (item for item in candidates if item.artifact_type == "checkpoint" and item.artifact_name.endswith("checkpoint_latest.pt")),
+            None,
+        ) or next(
+            (item for item in candidates if item.artifact_type == "checkpoint"),
+            None,
+        ) or next(
+            (item for item in candidates if item.artifact_name.lower().endswith(".pt")),
+            None,
+        )
+        if artifact is None:
+            raise JobServiceError(
+                status_code=404,
+                message="No checkpoint (.pt) artifact found for the specified source job.",
+                code="CHECKPOINT_NOT_FOUND",
+                field="resume_from_job_id",
+            )
+
+    if (src_job.runtime_metadata or {}).get("artifacts_expired_at"):
+        raise JobServiceError(
+            status_code=409,
+            message="The referenced checkpoint artifact has expired past retention policy.",
+            code="CHECKPOINT_EXPIRED",
+        )
+
+    return {
+        "artifact_id": str(artifact.artifact_id),
+        "source_job_id": str(src_job.job_id),
+        "artifact_name": artifact.artifact_name,
+        "storage_key": artifact.storage_key,
+        "file_hash": artifact.file_hash,
+        "size_bytes": artifact.size_bytes,
+    }
