@@ -944,3 +944,111 @@ def test_persistent_pip_wheel_cache_spec_and_offline_reuse(tmp_path: Path) -> No
     assert _list_aether_containers("wheel-cache-hit") == []
     # Clean UID-10001 files created inside tmp_path cache dir so pytest tmp cleanup succeeds.
     ContainerJobRunner.remove_tree_safe(cache_dir)
+
+
+def test_prestart_cancel_during_create_does_not_deadlock(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "train.py").write_text("print('hi')\n", encoding="utf-8")
+
+    mock_container = MagicMock()
+    mock_container.id = "deadlock-check-1"
+    mock_client = MagicMock()
+    mock_client.api.inspect_container.side_effect = NotFound("removed")
+
+    runner = ContainerJobRunner(docker_client=mock_client)
+    runner._check_vram_headroom = lambda *_args: None  # type: ignore[method-assign]
+
+    def _create_and_cancel(**_kwargs: object) -> MagicMock:
+        runner.cancel()
+        return mock_container
+
+    mock_client.containers.create.side_effect = _create_and_cancel
+
+    result_box: list[object] = []
+
+    def _target() -> None:
+        result_box.append(runner.run(JobRunConfig(job_id="prestart-deadlock", entry_file="train.py", source_dir=src)))
+
+    worker = threading.Thread(target=_target, daemon=True)
+    worker.start()
+    worker.join(timeout=5.0)
+    assert not worker.is_alive(), "Deadlock detected when cancel() fires during containers.create()"
+    res = result_box[0]
+    assert getattr(res, "status") == "cancelled"
+    assert mock_container.remove.called
+
+
+def test_source_dir_permissions_preserved_and_symlinks_rejected(tmp_path: Path) -> None:
+    import os
+    import stat
+    from archive_utils import ensure_world_readable_tree
+
+    secret = tmp_path / "secret.py"
+    secret.write_text("import subprocess\n", encoding="utf-8")
+
+    src = tmp_path / "proj"
+    src.mkdir()
+    train = src / "train.py"
+    train.write_text("print('ok')\n", encoding="utf-8")
+    os.chmod(src, 0o700)
+    os.chmod(train, 0o600)
+
+    captured_input_dirs: list[Path] = []
+    mock_container = MagicMock()
+    mock_container.id = "copy-check-1"
+    mock_container.wait.return_value = {"StatusCode": 0}
+    mock_container.logs.return_value = iter(())
+    mock_client = MagicMock()
+    mock_client.api.inspect_container.side_effect = NotFound("gone")
+
+    def _capture_create(**kwargs: object) -> MagicMock:
+        volumes = kwargs["volumes"]
+        assert isinstance(volumes, dict)
+        for host_path, spec in volumes.items():
+            if spec["bind"] == "/workspace/input":
+                captured_input_dirs.append(Path(host_path))
+        return mock_container
+
+    mock_client.containers.create.side_effect = _capture_create
+    runner = ContainerJobRunner(docker_client=mock_client)
+    runner._check_vram_headroom = lambda *_args: None  # type: ignore[method-assign]
+    res = runner.run(JobRunConfig(job_id="src-copy-01", entry_file="train.py", source_dir=src))
+    assert res.status == "completed"
+    assert captured_input_dirs and captured_input_dirs[0] != src.resolve()
+    assert stat.S_IMODE(src.stat().st_mode) == 0o700
+    assert stat.S_IMODE(train.stat().st_mode) == 0o600
+
+    # Adding a symlink inside source_dir must be skipped by scan_directory and rejected by runner/chmod.
+    link = src / "leak.py"
+    link.symlink_to(secret)
+    assert scan_directory(src).passed is True
+    with pytest.raises(UnsafeArchiveError):
+        ensure_world_readable_tree(src)
+    with pytest.raises(UnsafeArchiveError):
+        runner.run(JobRunConfig(job_id="src-sym-01", entry_file="train.py", source_dir=src))
+
+
+def test_dangling_symlink_dir_max_files_and_non_utf8_requirements(tmp_path: Path) -> None:
+    from pathlib import PurePosixPath
+    from archive_utils import ensure_safe_destination
+
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    dangling = dest / "sub"
+    dangling.symlink_to(tmp_path / "nonexistent-target")
+    with pytest.raises(UnsafeArchiveError):
+        ensure_safe_destination(dest, PurePosixPath("sub/train.py"))
+
+    dir_zip = tmp_path / "dirs.zip"
+    with zipfile.ZipFile(dir_zip, "w") as zf:
+        zf.writestr("d1/", "")
+        zf.writestr("d2/", "")
+        zf.writestr("d3/", "")
+    with pytest.raises(UnsafeArchiveError):
+        safe_extract_archive(dir_zip, tmp_path / "out_dirs", max_files=2)
+
+    bad_utf8 = tmp_path / "requirements.txt"
+    bad_utf8.write_bytes(b"\xff\xfe\x00")
+    with pytest.raises(RequirementsValidationError, match="UTF-8"):
+        validate_requirements_file(bad_utf8, project_root=tmp_path)

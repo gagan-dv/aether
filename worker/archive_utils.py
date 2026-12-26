@@ -47,7 +47,7 @@ def ensure_safe_destination(dest_root: Path, rel_path: PurePosixPath) -> Path:
     current = dest_root
     for part in rel_path.parts:
         current = current / part
-        if current.exists() and current.is_symlink():
+        if current.is_symlink():
             raise UnsafeArchiveError(f"Existing symlink in extraction path: {current}")
     return target
 
@@ -66,12 +66,12 @@ def _safe_extract_zip(archive_path: Path, dest_root: Path, max_bytes: int, max_f
             if rel_path == PurePosixPath("."):
                 continue
             target = ensure_safe_destination(dest_root, rel_path)
-            if info.is_dir():
-                target.mkdir(parents=True, exist_ok=True)
-                continue
             file_count += 1
             if file_count > max_files:
                 raise UnsafeArchiveError(f"Archive exceeds maximum file limit ({max_files}).")
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
             target.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(info, "r") as src, target.open("wb") as dst:
                 while chunk := src.read(CHUNK_SIZE):
@@ -100,12 +100,12 @@ def _safe_extract_tar(archive_path: Path, dest_root: Path, max_bytes: int, max_f
             if rel_path == PurePosixPath("."):
                 continue
             target = ensure_safe_destination(dest_root, rel_path)
-            if member.isdir():
-                target.mkdir(parents=True, exist_ok=True)
-                continue
             file_count += 1
             if file_count > max_files:
                 raise UnsafeArchiveError(f"Archive exceeds maximum file limit ({max_files}).")
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
             target.parent.mkdir(parents=True, exist_ok=True)
             src = tf.extractfile(member)
             if src is None:
@@ -162,15 +162,22 @@ def copy_source_tree(source_dir: Path, input_dir: Path) -> None:
 
 
 def ensure_world_readable_tree(root: Path) -> None:
-    """Mark staged input files world-readable so UID-10001 trainer containers can execute read-only."""
+    """Mark staged input files world-readable while rejecting symlinks inside the staged tree."""
+    if root.is_symlink():
+        raise UnsafeArchiveError(f"Symlink is forbidden as staged input root: {root}")
     os.chmod(root, 0o755)
-    for current_root, dir_names, file_names in os.walk(root):
+    for current_root, dir_names, file_names in os.walk(root, followlinks=False):
         base = Path(current_root)
         for d in dir_names:
-            os.chmod(base / d, 0o755)
+            target = base / d
+            if target.is_symlink():
+                raise UnsafeArchiveError(f"Symlink is forbidden inside staged input tree: {target}")
+            os.chmod(target, 0o755)
         for f in file_names:
             target = base / f
-            os.chmod(target, 0o755 if (target.stat().st_mode & stat.S_IXUSR) else 0o644)
+            if target.is_symlink():
+                raise UnsafeArchiveError(f"Symlink is forbidden inside staged input tree: {target}")
+            os.chmod(target, 0o755 if (target.lstat().st_mode & stat.S_IXUSR) else 0o644)
 
 
 def validate_entry_file(input_dir: Path, entry_file: str) -> str:
@@ -201,6 +208,7 @@ def remove_tree_safe(
         pass
 
     cleanup_targets = [target_dir / "output", target_dir / "deps", target_dir]
+    owns_client = docker_client is None
     client = docker_client
     if client is None:
         try:
@@ -209,21 +217,26 @@ def remove_tree_safe(
             client = None
 
     if client is not None:
-        for candidate in cleanup_targets:
-            if not candidate.exists():
-                continue
-            try:
-                client.containers.run(
-                    image=image,
-                    command=["sh", "-c", "rm -rf /cleanup/* /cleanup/.[!.]* 2>/dev/null || true"],
-                    user=user,
-                    network_mode="none",
-                    cap_drop=["ALL"],
-                    security_opt=["no-new-privileges:true"],
-                    read_only=True,
-                    volumes={str(candidate): {"bind": "/cleanup", "mode": "rw"}},
-                    remove=True,
-                )
-            except (APIError, DockerException, RequestException, OSError):
-                pass
+        try:
+            for candidate in cleanup_targets:
+                if not candidate.exists():
+                    continue
+                try:
+                    client.containers.run(
+                        image=image,
+                        command=["sh", "-c", "rm -rf /cleanup/* /cleanup/.[!.]* 2>/dev/null || true"],
+                        user=user,
+                        network_mode="none",
+                        cap_drop=["ALL"],
+                        security_opt=["no-new-privileges:true"],
+                        read_only=True,
+                        labels={"aether.managed": "true"},
+                        volumes={str(candidate): {"bind": "/cleanup", "mode": "rw"}},
+                        remove=True,
+                    )
+                except (APIError, DockerException, RequestException, OSError):
+                    pass
+        finally:
+            if owns_client:
+                client.close()
     shutil.rmtree(target_dir, ignore_errors=True)

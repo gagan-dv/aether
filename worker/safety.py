@@ -60,7 +60,7 @@ def scan_directory(root_dir: Path) -> SafetyScanResult:
     scanned_files = 0
 
     for path in sorted(resolved_root.rglob("*")):
-        if not path.is_file() or "__pycache__" in path.parts:
+        if path.is_symlink() or not path.is_file() or "__pycache__" in path.parts:
             continue
         rel_path = path.relative_to(resolved_root).as_posix()
 

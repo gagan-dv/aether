@@ -31,12 +31,16 @@ def test_tun_resolution_command_builders_and_shared_cidr(
 ) -> None:
     assert mesh_manager.TAILSCALE_IPV4_NET is TAILSCALE_IPV4_NET
 
+    bin_dir = tmp_path / "bin"
+    ts_daemon, ts_cli = _make_fake_binaries(bin_dir)
     monkeypatch.delenv("AETHER_MESH_TUN", raising=False)
     monkeypatch.setattr(mesh_manager, "has_tun_device", lambda: True)
-    assert mesh_manager.resolve_tun_mode() == "tailscale0"
+    assert mesh_manager.resolve_mesh_runtime(bin_dir) == (str(ts_daemon), str(ts_cli), "tailscale0")
+    assert mesh_manager.resolve_mesh_runtime(bin_dir, "customtun0") == (str(ts_daemon), str(ts_cli), "customtun0")
+    assert mesh_manager.resolve_mesh_runtime(bin_dir, "userspace-networking") is None
     monkeypatch.setattr(mesh_manager, "has_tun_device", lambda: False)
-    assert mesh_manager.resolve_tun_mode() == "userspace-networking"
-    assert mesh_manager.resolve_tun_mode("customtun0") == "customtun0"
+    assert mesh_manager.resolve_mesh_runtime(bin_dir) is None
+    assert mesh_manager.resolve_mesh_runtime(bin_dir, "tailscale0") is None
 
     state_dir = tmp_path / "state"
     sock = tmp_path / "tailscaled.sock"
@@ -273,3 +277,11 @@ def test_agent_resolve_mesh_endpoint_uses_kernel_tun_interface() -> None:
         resolve_iface=lambda _ip: "tailscale0",
     )
     assert (host2, iface2, updated2) == ("100.64.0.99", "tailscale0", True)
+
+    host3, iface3, updated3 = agent._resolve_mesh_endpoint(
+        mesh_ip="100.64.0.99",
+        fallback_host="192.168.1.20",
+        fallback_interface="wlp3s0",
+        resolve_iface=lambda _ip: None,
+    )
+    assert (host3, iface3, updated3) == ("100.64.0.99", None, True)

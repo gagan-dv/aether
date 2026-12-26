@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 import ipaddress
 import logging
 import signal
@@ -189,7 +189,7 @@ def _resolve_mesh_endpoint(
     if mesh_ip is None:
         return fallback_host, fallback_interface, False
     mesh_iface = resolve_iface(mesh_ip)
-    return mesh_ip, mesh_iface or fallback_interface, True
+    return mesh_ip, mesh_iface, True
 
 
 def _run_heartbeat_loop(
@@ -269,15 +269,17 @@ def _run_heartbeat_loop(
                 except httpx.HTTPError:
                     pass
 
-                job_config = replace(
-                    config,
-                    advertised_host=active_advertised_host,
-                    ddp_interface=active_ddp_interface,
-                )
                 job_thread = threading.Thread(
                     target=execute_claimed_job,
-                    args=(job_config, token_mgr, worker_id, claimed_job, controller, stop_event),
-                    kwargs={"gpu_probe": gpu_probe},
+                    args=(token_mgr, worker_id, claimed_job, controller, stop_event),
+                    kwargs={
+                        "api_url": config.api_url,
+                        "event_flush_interval_seconds": config.event_flush_interval_seconds,
+                        "runner_config": config.runner_config,
+                        "ddp_interface": active_ddp_interface,
+                        "advertised_host": active_advertised_host,
+                        "gpu_probe": gpu_probe,
+                    },
                     daemon=True,
                 )
                 controller.set_thread(job_thread)
@@ -346,7 +348,7 @@ def run_agent(
             logger.error("Authentication failed: %s", exc)
             return 2
 
-        mesh_capable = is_mesh_capable(config.mesh_bin_dir, config.mesh_tun)
+        mesh_capable = (not config.once) and is_mesh_capable(config.mesh_bin_dir, config.mesh_tun)
         try:
             reg = api.register_worker_with_mesh(
                 worker_name=config.worker_name,

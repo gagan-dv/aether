@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 import hashlib
@@ -10,9 +10,10 @@ import logging
 from pathlib import Path
 import threading
 import time
-from typing import Literal
+from typing import Annotated, Literal, TypedDict
 
 import httpx
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from gpu_probe import GpuProbeResult
 
@@ -78,78 +79,146 @@ class ClaimedJob:
     timeout_seconds: float | None
 
 
-def parse_claimed_job(payload: dict[str, object]) -> ClaimedJob | None:
-    """Decode /jobs/claim JSON into a typed ClaimedJob, or None when no job is queued."""
-    raw_job = payload.get("job")
-    if not isinstance(raw_job, dict) or not raw_job.get("job_id"):
+class UploadedArtifact(TypedDict):
+    """Control-plane artifact descriptor produced after uploading to RustFS."""
+
+    artifact_name: str
+    artifact_type: Literal["output_artifact", "checkpoint"]
+    storage_key: str
+    file_hash: str
+    size_bytes: int
+
+
+def _opt_int(value: object) -> int | None:
+    if value is None:
         return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("Expected an integer (not bool).")
+    return value
 
-    assignment = (
-        raw_job.get("worker_assignment")
-        if isinstance(raw_job.get("worker_assignment"), dict)
-        else {}
-    )
-    raw_jwid = assignment.get("job_worker_id")
-    raw_req = raw_job.get("requirements_file")
-    requirements_file = raw_req.strip() if isinstance(raw_req, str) and raw_req.strip() else None
 
-    raw_mode = str(payload.get("training_mode") or raw_job.get("training_mode") or "single")
-    training_mode: Literal["single", "distributed"] = (
-        "distributed" if raw_mode == "distributed" else "single"
-    )
-    raw_rank = payload.get("worker_rank")
-    if raw_rank is None:
-        raw_rank = raw_job.get("worker_rank")
-    if raw_rank is None:
-        raw_rank = assignment.get("worker_rank", 0)
+def _opt_float(value: object) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("Expected a number (not bool).")
+    return float(value)
 
-    raw_world_size = payload.get("world_size")
-    if raw_world_size is None:
-        raw_world_size = raw_job.get("world_size", 1)
 
-    raw_addr = payload.get("master_addr") or raw_job.get("master_addr")
-    raw_port = payload.get("master_port") or raw_job.get("master_port")
-    raw_backend = str(payload.get("ddp_backend") or raw_job.get("ddp_backend") or "auto")
-    ddp_backend: Literal["auto", "nccl", "gloo"] = (
-        raw_backend if raw_backend in {"auto", "nccl", "gloo"} else "auto"  # type: ignore[assignment]
-    )
+def _safe_basename(value: object, *, default: str) -> str:
+    if value is None:
+        return default
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise ValueError("Filename must be a non-empty string without outer whitespace.")
+    if "\x00" in value or "/" in value or "\\" in value or value in {".", ".."}:
+        raise ValueError("Filename must be a single safe basename without path separators.")
+    return value
 
-    job_config = raw_job.get("configuration")
-    min_vram_mb = (
-        int(job_config["min_vram_mb"])
-        if isinstance(job_config, dict) and isinstance(job_config.get("min_vram_mb"), (int, float))
-        else 0
+
+_StrictOptInt = Annotated[int | None, BeforeValidator(_opt_int)]
+_StrictOptFloat = Annotated[float | None, BeforeValidator(_opt_float)]
+_ArchiveName = Annotated[str, BeforeValidator(lambda v: _safe_basename(v, default="input.zip"))]
+_ResumeName = Annotated[str, BeforeValidator(lambda v: _safe_basename(v, default="checkpoint_latest.pt"))]
+
+
+class _ClaimWorkerAssignment(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    job_worker_id: str | None = None
+    worker_rank: _StrictOptInt = None
+
+
+class _ClaimJobConfiguration(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    min_vram_mb: _StrictOptInt = 0
+    timeout_seconds: _StrictOptFloat = None
+
+
+class _ClaimJobInner(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    job_id: str = Field(min_length=1)
+    entry_file: str = Field(min_length=1)
+    requirements_file: str | None = None
+    training_mode: Literal["single", "distributed"] | None = None
+    worker_rank: _StrictOptInt = None
+    world_size: _StrictOptInt = None
+    master_addr: str | None = None
+    master_port: _StrictOptInt = None
+    ddp_backend: Literal["auto", "nccl", "gloo"] | None = None
+    configuration: _ClaimJobConfiguration = Field(default_factory=_ClaimJobConfiguration)
+    worker_assignment: _ClaimWorkerAssignment | None = None
+
+    @field_validator("entry_file")
+    @classmethod
+    def _validate_entry_file(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or "\x00" in cleaned or "\\" in cleaned or cleaned.startswith("/") or ".." in cleaned.split("/"):
+            raise ValueError("entry_file must be a safe relative POSIX path.")
+        return cleaned
+
+
+class _ClaimPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    job: _ClaimJobInner
+    input_download_url: str = Field(min_length=1)
+    input_sha256: str = Field(min_length=1)
+    archive_filename: _ArchiveName = "input.zip"
+    resume_download_url: str | None = None
+    resume_sha256: str | None = None
+    resume_filename: _ResumeName = "checkpoint_latest.pt"
+    training_mode: Literal["single", "distributed"] | None = None
+    worker_rank: _StrictOptInt = None
+    world_size: _StrictOptInt = None
+    master_addr: str | None = None
+    master_port: _StrictOptInt = None
+    ddp_backend: Literal["auto", "nccl", "gloo"] | None = None
+
+    @model_validator(mode="after")
+    def _validate_resume_pair(self) -> "_ClaimPayload":
+        has_url = bool(self.resume_download_url and self.resume_download_url.strip())
+        has_sha = bool(self.resume_sha256 and self.resume_sha256.strip())
+        if has_url != has_sha:
+            raise ValueError("resume_download_url and resume_sha256 must both be present or both omitted.")
+        return self
+
+
+def parse_claimed_job(payload: dict[str, object]) -> ClaimedJob | None:
+    """Decode /jobs/claim JSON into a strict typed ClaimedJob, or None when no job is queued."""
+    if not payload or payload.get("job") is None:
+        return None
+    try:
+        parsed = _ClaimPayload.model_validate(payload)
+    except ValidationError as exc:
+        raise ValueError(f"Malformed job claim payload: {exc}") from exc
+
+    job = parsed.job
+    assignment = job.worker_assignment
+    raw_req = job.requirements_file
+    raw_addr = parsed.master_addr if parsed.master_addr is not None else job.master_addr
+    worker_rank = next(
+        (v for v in (parsed.worker_rank, job.worker_rank, assignment.worker_rank if assignment else None) if v is not None),
+        0,
     )
-    timeout_seconds = (
-        float(job_config["timeout_seconds"])
-        if isinstance(job_config, dict) and isinstance(job_config.get("timeout_seconds"), (int, float))
-        else None
-    )
+    world_size = parsed.world_size if parsed.world_size is not None else (job.world_size if job.world_size is not None else 1)
 
     return ClaimedJob(
-        job_id=str(raw_job["job_id"]),
-        job_worker_id=str(raw_jwid) if raw_jwid else None,
-        entry_file=str(raw_job["entry_file"]),
-        requirements_file=requirements_file,
-        archive_filename=Path(str(payload.get("archive_filename") or "input.zip")).name or "input.zip",
-        input_download_url=str(payload["input_download_url"]),
-        input_sha256=str(payload["input_sha256"]),
-        resume_download_url=(
-            str(payload["resume_download_url"]) if payload.get("resume_download_url") else None
-        ),
-        resume_sha256=str(payload["resume_sha256"]) if payload.get("resume_sha256") else None,
-        resume_filename=(
-            Path(str(payload.get("resume_filename") or "checkpoint_latest.pt")).name
-            or "checkpoint_latest.pt"
-        ),
-        training_mode=training_mode,
-        worker_rank=int(raw_rank),
-        world_size=int(raw_world_size),
-        master_addr=str(raw_addr).strip() if raw_addr else None,
-        master_port=int(raw_port) if isinstance(raw_port, (int, float)) else None,
-        ddp_backend=ddp_backend,
-        min_vram_mb=min_vram_mb,
-        timeout_seconds=timeout_seconds,
+        job_id=job.job_id,
+        job_worker_id=(assignment.job_worker_id if assignment and assignment.job_worker_id else None),
+        entry_file=job.entry_file,
+        requirements_file=(raw_req.strip() if raw_req and raw_req.strip() else None),
+        archive_filename=parsed.archive_filename,
+        input_download_url=parsed.input_download_url,
+        input_sha256=parsed.input_sha256,
+        resume_download_url=(parsed.resume_download_url.strip() if parsed.resume_download_url and parsed.resume_download_url.strip() else None),
+        resume_sha256=(parsed.resume_sha256.strip() if parsed.resume_sha256 and parsed.resume_sha256.strip() else None),
+        resume_filename=parsed.resume_filename,
+        training_mode=parsed.training_mode or job.training_mode or "single",
+        worker_rank=worker_rank,
+        world_size=world_size,
+        master_addr=(raw_addr.strip() if raw_addr and raw_addr.strip() else None),
+        master_port=(parsed.master_port if parsed.master_port is not None else job.master_port),
+        ddp_backend=parsed.ddp_backend or job.ddp_backend or "auto",
+        min_vram_mb=max(0, job.configuration.min_vram_mb or 0),
+        timeout_seconds=job.configuration.timeout_seconds,
     )
 
 
@@ -211,11 +280,11 @@ def http_with_retry(
     on_unauthorized: Callable[[], None] | None = None,
     raise_for_status: bool = True,
 ) -> httpx.Response:
-    """Retry transient transport or 5xx responses with exponential backoff and 401 refresh."""
+    """Retry transient transport or 5xx responses without letting a 401 refresh consume attempts."""
     refreshed = False
-    last_exc: Exception | None = None
+    attempt = 0
 
-    for attempt in range(max_attempts):
+    while True:
         try:
             response = op()
             if response.status_code == 401 and on_unauthorized is not None and not refreshed:
@@ -224,18 +293,16 @@ def http_with_retry(
                 continue
             if response.status_code in RETRYABLE_STATUS_CODES and attempt < max_attempts - 1:
                 time.sleep(base_delay * (2**attempt))
+                attempt += 1
                 continue
             if raise_for_status:
                 response.raise_for_status()
             return response
-        except (httpx.TransportError, httpx.TimeoutException) as exc:
-            last_exc = exc
+        except (httpx.TransportError, httpx.TimeoutException):
             if attempt >= max_attempts - 1:
                 raise
             time.sleep(base_delay * (2**attempt))
-
-    assert last_exc is not None
-    raise last_exc
+            attempt += 1
 
 
 def _iter_file_chunks(path: Path, chunk_size: int = CHUNK_SIZE) -> Iterator[bytes]:
@@ -346,10 +413,6 @@ class WorkerControlPlaneClient:
 
     def __exit__(self, *args: object) -> None:
         self._client.__exit__(*args)
-
-    @property
-    def raw(self) -> httpx.Client:
-        return self._client
 
     def sync_auth_header(self) -> None:
         token = self.token_mgr.current()
@@ -480,7 +543,7 @@ class WorkerControlPlaneClient:
         claim_resp = self._request(
             "POST",
             f"/api/v1/workers/{worker_id}/jobs/claim",
-            max_attempts=2,
+            max_attempts=1,
         )
         payload = claim_resp.json()
         return parse_claimed_job(payload) if isinstance(payload, dict) else None
@@ -494,7 +557,7 @@ class WorkerControlPlaneClient:
         return self._request(
             "POST",
             f"/api/v1/jobs/{job_id}/events",
-            max_attempts=2,
+            max_attempts=1,
             raise_for_status=False,
             json={"worker_id": worker_id, "events": batch},
         )
@@ -542,7 +605,7 @@ class WorkerControlPlaneClient:
         t_upload: float,
         cuda_oom_detected: bool = False,
         error_message: str | None = None,
-        artifacts: list[dict[str, object]] | None = None,
+        artifacts: Sequence[UploadedArtifact] | None = None,
     ) -> None:
         payload: dict[str, object] = {
             "status": status,

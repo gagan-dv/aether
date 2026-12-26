@@ -1,4 +1,4 @@
-"""Optional Tailscale/Headscale mesh daemon lifecycle (kernel TUN preferred, userspace fallback)."""
+"""Optional Tailscale/Headscale mesh daemon lifecycle (kernel TUN only)."""
 
 from __future__ import annotations
 
@@ -24,7 +24,6 @@ from shared.aether_policy import TAILSCALE_IPV4_NET  # noqa: E402
 logger = logging.getLogger("aether.worker.mesh")
 
 KERNEL_TUN_NAME = "tailscale0"
-USERSPACE_TUN_MODE = "userspace-networking"
 _SAFE_HOSTNAME_RE = re.compile(r"[^a-z0-9-]+")
 DEFAULT_MESH_BASE_DIR = Path.home() / ".local" / "share" / "aether" / "mesh"
 
@@ -45,12 +44,19 @@ def has_tun_device(device_path: Path = Path("/dev/net/tun")) -> bool:
     return device_path.exists() and os.access(device_path, os.R_OK | os.W_OK)
 
 
-def resolve_tun_mode(configured_tun: str | None = None) -> str:
-    """Resolve `tailscale0` when /dev/net/tun is usable, else `userspace-networking`."""
-    explicit = (configured_tun if configured_tun is not None else os.environ.get("AETHER_MESH_TUN", "")).strip()
-    if explicit:
-        return explicit
-    return KERNEL_TUN_NAME if has_tun_device() else USERSPACE_TUN_MODE
+def resolve_mesh_runtime(
+    bin_dir: str | Path | None = None,
+    tun: str | None = None,
+) -> tuple[str, str, str] | None:
+    """Return `(tailscaled_bin, tailscale_bin, tun_name)` iff binaries and kernel TUN are usable."""
+    binaries = resolve_mesh_binaries(bin_dir)
+    if binaries is None:
+        return None
+    explicit = (tun if tun is not None else os.environ.get("AETHER_MESH_TUN", "")).strip()
+    tun_name = explicit or KERNEL_TUN_NAME
+    if tun_name == "userspace-networking" or not has_tun_device():
+        return None
+    return binaries[0], binaries[1], tun_name
 
 
 def is_mesh_capable(
@@ -58,7 +64,7 @@ def is_mesh_capable(
     tun: str | None = None,
 ) -> bool:
     """Return True only when Tailscale binaries exist and a kernel TUN device is usable."""
-    return resolve_mesh_binaries(bin_dir) is not None and resolve_tun_mode(tun) != USERSPACE_TUN_MODE
+    return resolve_mesh_runtime(bin_dir, tun) is not None
 
 
 def resolve_mesh_binaries(bin_dir: str | Path | None = None) -> tuple[str, str] | None:
@@ -90,7 +96,7 @@ def build_tailscaled_cmd(
     socket_path: Path,
     tun: str = KERNEL_TUN_NAME,
 ) -> list[str]:
-    """Build `tailscaled` command line using kernel TUN (`tailscale0`) or userspace fallback."""
+    """Build `tailscaled` command line using kernel TUN (`tailscale0`)."""
     return [
         tailscaled_bin,
         f"--tun={tun}",
@@ -274,23 +280,16 @@ class MeshManager:
         if not clean_server or not clean_key:
             return None
 
-        binaries = resolve_mesh_binaries(self.bin_dir)
-        if binaries is None:
+        runtime = resolve_mesh_runtime(self.bin_dir, self.configured_tun)
+        if runtime is None:
             logger.info(
-                "Headscale mesh key received, but tailscaled/tailscale binaries were not found "
-                "(set AETHER_MESH_BIN_DIR or install them on PATH); continuing without mesh."
+                "Skipping Headscale mesh startup: tailscaled/tailscale binaries or kernel /dev/net/tun "
+                "are unavailable (continuing without mesh)."
             )
             return None
 
-        tailscaled_bin, tailscale_bin = binaries
+        tailscaled_bin, tailscale_bin, tun_mode = runtime
         safe_id = sanitize_mesh_hostname(worker_id)
-        tun_mode = resolve_tun_mode(self.configured_tun)
-        if tun_mode == USERSPACE_TUN_MODE:
-            logger.info(
-                "Skipping Headscale mesh startup: /dev/net/tun is unavailable (userspace-networking "
-                "cannot route raw PyTorch DDP containers)."
-            )
-            return None
 
         self.stop()
         try:

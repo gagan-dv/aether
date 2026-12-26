@@ -234,7 +234,6 @@ class ContainerLimits:
     mem_limit: str = "4g"
     nano_cpus: int = 4_000_000_000
     pids_limit: int = 64
-    shm_size: str = "512m"
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,6 +250,7 @@ class TrainContainerSpec:
     deps_dir: Path | None = None
     resume_file: Path | None = None
     gpu_index: int = 0
+    shm_size: str = "512m"
     training_mode: Literal["single", "distributed"] = "single"
     ddp_env: dict[str, str] = field(default_factory=dict)
     extra_env: dict[str, str] = field(default_factory=dict)
@@ -288,7 +288,7 @@ def build_train_container_spec(spec: TrainContainerSpec) -> dict[str, Any]:
         volumes[str(spec.deps_dir)] = {"bind": "/workspace/deps", "mode": "ro"}
     if spec.resume_file is not None:
         resume_container_path = f"/workspace/resume/{spec.resume_file.name}"
-        volumes[str(spec.resume_file.parent)] = {"bind": "/workspace/resume", "mode": "ro"}
+        volumes[str(spec.resume_file)] = {"bind": resume_container_path, "mode": "ro"}
         env["AETHER_RESUME_FROM"] = resume_container_path
 
     limits = spec.limits
@@ -309,7 +309,7 @@ def build_train_container_spec(spec: TrainContainerSpec) -> dict[str, Any]:
         "mem_limit": limits.mem_limit,
         "nano_cpus": limits.nano_cpus,
         "pids_limit": limits.pids_limit,
-        "shm_size": limits.shm_size,
+        "shm_size": spec.shm_size,
         "labels": spec.labels,
     }
 
@@ -323,29 +323,37 @@ def cleanup_orphan_containers(
     labels = ["aether.managed=true"]
     if worker_id:
         labels.append(f"aether.worker_id={worker_id}")
+    owns_client = docker_client is None
+    client: docker.DockerClient | None = None
     try:
         client = docker_client or docker.from_env()
         rows = client.api.containers(all=True, filters={"label": labels})
     except (DockerException, RequestException, OSError) as exc:
         logger.warning("Unable to sweep orphan Aether containers: %s", exc)
+        if owns_client and client is not None:
+            client.close()
         return 0
 
     removed = 0
-    for row in rows:
-        cid = str(row.get("Id") or "")
-        if not cid:
-            continue
-        try:
-            client.api.kill(cid)
-        except (APIError, DockerException, RequestException):
-            pass
-        try:
-            client.api.remove_container(cid, force=True)
-            removed += 1
-        except NotFound:
-            pass
-        except (APIError, DockerException, RequestException) as exc:
-            logger.warning("Failed to remove orphan container %s: %s", cid, exc)
+    try:
+        for row in rows:
+            cid = str(row.get("Id") or "")
+            if not cid:
+                continue
+            try:
+                client.api.kill(cid)
+            except (APIError, DockerException, RequestException):
+                pass
+            try:
+                client.api.remove_container(cid, force=True)
+                removed += 1
+            except NotFound:
+                pass
+            except (APIError, DockerException, RequestException) as exc:
+                logger.warning("Failed to remove orphan container %s: %s", cid, exc)
+    finally:
+        if owns_client and client is not None:
+            client.close()
     return removed
 
 
@@ -362,19 +370,23 @@ class DockerContainerExecutor:
         self._logs_lock = threading.Lock()
         self._cancel_event = threading.Event()
         self._cancel_requested = False
+        self._external_stop_event: threading.Event | None = None
         self._active_container: Container | None = None
-        self._active_container_id: str | None = None
         self._active_log_stream: Any = None
 
-    def reset_for_run(self) -> None:
+    def reset_for_run(self, *, external_stop_event: threading.Event | None = None) -> None:
         with self._lock:
             self._cancel_requested = False
             self._cancel_event.clear()
+            self._external_stop_event = external_stop_event
             self._active_container = None
-            self._active_container_id = None
 
     def is_cancelled(self) -> bool:
-        return self._cancel_requested or self._cancel_event.is_set()
+        return (
+            self._cancel_requested
+            or self._cancel_event.is_set()
+            or (self._external_stop_event is not None and self._external_stop_event.is_set())
+        )
 
     @staticmethod
     def _close_stream(stream: Any) -> None:
@@ -453,7 +465,6 @@ class DockerContainerExecutor:
             with self._lock:
                 if self._active_container is container:
                     self._active_container = None
-                    self._active_container_id = None
         return True
 
     def _record_log_line(
@@ -521,14 +532,13 @@ class DockerContainerExecutor:
                 raise RunnerError(f"Failed to create Docker {stage_label} container: {exc}") from exc
 
             with self._lock:
-                if self._cancel_requested:
-                    self.force_kill_and_remove(container)
-                    container = None
+                if self.is_cancelled():
+                    # Return without calling force_kill_and_remove under _lock (non-reentrant);
+                    # the outer finally block cleans up container outside _lock.
                     return ContainerOutcome(
                         "cancelled", None, [], False, f"Job cancelled before {stage_label} container start.", 0.0
                     )
                 self._active_container = container
-                self._active_container_id = container.id
 
             try:
                 container.start()
@@ -618,4 +628,3 @@ class DockerContainerExecutor:
                     pass
             with self._lock:
                 self._active_container = None
-                self._active_container_id = None

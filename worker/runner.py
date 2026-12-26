@@ -19,13 +19,13 @@ from archive_utils import (
     DEFAULT_MAX_ARCHIVE_FILES,
     UnsafeArchiveError,
     compute_sha256_file,
+    copy_source_tree,
     ensure_world_readable_tree,
     remove_tree_safe,
     safe_extract_archive,
     validate_entry_file,
 )
 from deps_staging import (
-    DepsStageRequest,
     RequirementsValidationError,
     resolve_safe_project_file,
     stage_job_dependencies,
@@ -243,8 +243,6 @@ class ContainerJobRunner:
         self.config = config or RunnerConfig()
         self._executor = DockerContainerExecutor(docker_client=docker_client)
         self._gpu_probe = gpu_probe
-        self._lock = threading.Lock()
-        self._active_temp_root: Path | None = None
 
     def _check_vram_headroom(self, min_vram_mb: int, gpu_index: int) -> None:
         probe = self._gpu_probe()
@@ -282,43 +280,56 @@ class ContainerJobRunner:
         *,
         on_log: Callable[[str], None] | None = None,
         on_setup_log: Callable[[str], None] | None = None,
+        stop_event: threading.Event | None = None,
     ) -> JobRunResult:
         """Stage workspace and dependencies, verify VRAM/safety, execute container, and hash outputs."""
-        self._executor.reset_for_run()
+        self._executor.reset_for_run(external_stop_event=stop_event)
 
         if job.archive_path is not None and job.source_dir is not None:
             raise RunnerError("JobRunConfig must supply either source_dir or archive_path, not both.")
         if job.archive_path is None and job.source_dir is None:
             raise RunnerError("JobRunConfig must supply source_dir or archive_path.")
 
-        temp_root: Path | None = None
-        deps_dir: Path | None = None
+        resume_file: Path | None = None
+        if job.resume_file is not None:
+            if job.resume_file.is_symlink() or not job.resume_file.is_file():
+                raise RunnerError(f"Resume checkpoint must be a regular non-symlink file: {job.resume_file}")
+            resume_file = job.resume_file.resolve()
 
-        def _ensure_temp_root() -> Path:
-            nonlocal temp_root
-            if temp_root is None:
-                temp_root = Path(tempfile.mkdtemp(prefix=f"aether-job-{uuid4().hex[:8]}-"))
-                os.chmod(temp_root, 0o700)
-                with self._lock:
-                    self._active_temp_root = temp_root
-            return temp_root
-
+        temp_root = Path(tempfile.mkdtemp(prefix=f"aether-job-{uuid4().hex[:8]}-"))
+        os.chmod(temp_root, 0o700)
         caller_owns_output = job.output_dir is not None
-        output_dir = job.output_dir.resolve() if job.output_dir is not None else (_ensure_temp_root() / "output")
-        output_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(output_dir, 0o777)
-        checkpoint_dir = output_dir / "checkpoints"
-        checkpoint_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(checkpoint_dir, 0o777)
-
+        output_dir = job.output_dir.resolve() if job.output_dir is not None else (temp_root / "output")
         container_name = build_container_name(job.job_id, stage="train")
         t_download = t_setup = t_train = t_upload = 0.0
 
+        def _cancelled(logs: list[str] | None = None) -> JobRunResult:
+            return JobRunResult(
+                job_id=job.job_id,
+                status="cancelled",
+                exit_code=None,
+                container_name=container_name,
+                logs=list(logs or ()),
+                cuda_oom_detected=False,
+                artifacts=[],
+                timings=PhaseTimings(t_download, t_setup, t_train, t_upload),
+                error_message="Job cancelled before completion.",
+            )
+
         try:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(output_dir, 0o777)
+            checkpoint_dir = output_dir / "checkpoints"
+            checkpoint_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(checkpoint_dir, 0o777)
+
+            if self._executor.is_cancelled():
+                return _cancelled()
+
             dl_start = time.monotonic()
+            input_dir = temp_root / "input"
+            input_dir.mkdir(mode=0o755)
             if job.archive_path is not None:
-                input_dir = _ensure_temp_root() / "input"
-                input_dir.mkdir(mode=0o755)
                 safe_extract_archive(
                     job.archive_path,
                     input_dir,
@@ -327,9 +338,14 @@ class ContainerJobRunner:
                 )
             else:
                 assert job.source_dir is not None
-                input_dir = job.source_dir.resolve()
+                if job.source_dir.is_symlink():
+                    raise UnsafeArchiveError(f"Symlink is forbidden as staged source_dir: {job.source_dir}")
+                copy_source_tree(job.source_dir, input_dir)
             ensure_world_readable_tree(input_dir)
             t_download = round(time.monotonic() - dl_start, 4)
+
+            if self._executor.is_cancelled():
+                return _cancelled()
 
             setup_start = time.monotonic()
             gpu_index = self.config.gpu_index if job.gpu_index is None else job.gpu_index
@@ -340,6 +356,10 @@ class ContainerJobRunner:
                 scan_result = scan_directory(input_dir)
                 if not scan_result.passed:
                     raise SafetyViolationError(scan_result)
+
+            if self._executor.is_cancelled():
+                t_setup = round(time.monotonic() - setup_start, 4)
+                return _cancelled()
 
             ddp_env = (
                 build_distributed_env(
@@ -356,31 +376,26 @@ class ContainerJobRunner:
             )
             base_labels = build_base_labels(job.job_id, job.worker_id)
 
-            if job.requirements_file and job.requirements_file.strip():
-                deps_limits = ContainerLimits(
-                    image=self.config.image,
-                    user=self.config.user,
-                    tmpfs_size=self.config.tmpfs_size,
-                    mem_limit=self.config.deps_mem_limit,
-                    nano_cpus=self.config.deps_nano_cpus,
-                    pids_limit=self.config.deps_pids_limit,
-                )
-                deps_dir, setup_logs, deps_failure, deps_container_name = stage_job_dependencies(
-                    DepsStageRequest(
-                        job_id=job.job_id,
-                        requirements_file=job.requirements_file,
-                        input_dir=input_dir,
-                        temp_root=_ensure_temp_root(),
-                        limits=deps_limits,
-                        timeout_seconds=self.config.deps_timeout_seconds,
-                        base_labels=base_labels,
-                        on_setup_log=on_setup_log or on_log,
-                        pip_cache_dir=self.config.pip_cache_dir,
-                    ),
-                    executor=self._executor,
-                )
-            else:
-                deps_dir, setup_logs, deps_failure, deps_container_name = None, [], None, ""
+            deps_limits = ContainerLimits(
+                image=self.config.image,
+                user=self.config.user,
+                tmpfs_size=self.config.tmpfs_size,
+                mem_limit=self.config.deps_mem_limit,
+                nano_cpus=self.config.deps_nano_cpus,
+                pids_limit=self.config.deps_pids_limit,
+            )
+            deps_dir, setup_logs, deps_failure, deps_container_name = stage_job_dependencies(
+                job_id=job.job_id,
+                requirements_file=job.requirements_file,
+                input_dir=input_dir,
+                temp_root=temp_root,
+                limits=deps_limits,
+                timeout_seconds=self.config.deps_timeout_seconds,
+                base_labels=base_labels,
+                executor=self._executor,
+                on_setup_log=on_setup_log or on_log,
+                pip_cache_dir=self.config.pip_cache_dir,
+            )
             if deps_failure is not None:
                 t_setup = round(time.monotonic() - setup_start, 4)
                 return JobRunResult(
@@ -395,6 +410,10 @@ class ContainerJobRunner:
                     error_message=deps_failure.error_message,
                 )
 
+            if self._executor.is_cancelled():
+                t_setup = round(time.monotonic() - setup_start, 4)
+                return _cancelled(setup_logs)
+
             train_limits = ContainerLimits(
                 image=self.config.image,
                 user=self.config.user,
@@ -402,7 +421,6 @@ class ContainerJobRunner:
                 mem_limit=self.config.mem_limit,
                 nano_cpus=self.config.nano_cpus,
                 pids_limit=self.config.pids_limit,
-                shm_size=self.config.shm_size,
             )
             train_create_kwargs = build_train_container_spec(
                 TrainContainerSpec(
@@ -412,12 +430,13 @@ class ContainerJobRunner:
                     input_dir=input_dir,
                     output_dir=output_dir,
                     deps_dir=deps_dir,
-                    resume_file=job.resume_file.resolve() if job.resume_file is not None else None,
+                    resume_file=resume_file,
                     gpu_index=gpu_index,
                     training_mode=job.training_mode,
                     ddp_env=ddp_env,
                     extra_env=job.extra_env,
                     limits=train_limits,
+                    shm_size=self.config.shm_size,
                     labels={**base_labels, "aether.stage": "train"},
                 )
             )
@@ -465,12 +484,6 @@ class ContainerJobRunner:
                 checkpoint_artifacts=checkpoint_artifacts,
             )
         finally:
-            with self._lock:
-                self._active_temp_root = None
             should_remove_owned_output = caller_owns_output and self._executor.is_cancelled()
-            extra_cleanup: list[Path] = []
-            if deps_dir is not None:
-                extra_cleanup.append(deps_dir)
-            if should_remove_owned_output:
-                extra_cleanup.append(output_dir)
+            extra_cleanup = [output_dir] if should_remove_owned_output else []
             self._cleanup_temp_root(temp_root, extra_dirs=extra_cleanup)

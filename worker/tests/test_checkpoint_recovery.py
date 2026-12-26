@@ -31,7 +31,8 @@ def test_build_train_container_spec_sets_checkpoint_env_and_resume_mount(tmp_pat
     )
     assert spec["environment"]["AETHER_CHECKPOINT_DIR"] == "/workspace/output/checkpoints"
     assert spec["environment"]["AETHER_RESUME_FROM"] == "/workspace/resume/checkpoint_latest.pt"
-    assert spec["volumes"][str(resume_dir)] == {"bind": "/workspace/resume", "mode": "ro"}
+    assert spec["volumes"][str(resume_file)] == {"bind": "/workspace/resume/checkpoint_latest.pt", "mode": "ro"}
+    assert str(resume_dir) not in spec["volumes"]
     assert spec["command"] == ["python", "train.py"]
 
 

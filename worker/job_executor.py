@@ -5,12 +5,13 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 import logging
+import os
 from pathlib import Path
 import tarfile
 import tempfile
 import threading
 import time
-from typing import Literal, Protocol, TypedDict
+from typing import Literal
 import zipfile
 import zlib
 
@@ -20,10 +21,12 @@ import httpx
 from api_client import (
     ClaimedJob,
     TokenManager,
+    UploadedArtifact,
     WorkerControlPlaneClient,
     download_and_verify_archive,
     upload_file_to_presigned_url,
 )
+from archive_utils import remove_tree_safe
 from gpu_probe import GpuProbeError, GpuProbeResult, probe_gpus
 from runner import (
     ContainerJobRunner,
@@ -37,16 +40,6 @@ from runner import (
     UnsafeArchiveError,
     is_checkpoint_artifact_path,
 )
-
-
-class JobExecutionConfig(Protocol):
-    """Minimal structural config interface required by execute_claimed_job."""
-
-    api_url: str
-    event_flush_interval_seconds: float
-    runner_config: RunnerConfig
-    ddp_interface: str | None
-    advertised_host: str
 
 logger = logging.getLogger("aether.worker.executor")
 MAX_EVENT_BUFFER = 5_000
@@ -150,7 +143,9 @@ class JobEventStream:
         self._flush_interval = max(0.2, flush_interval_seconds)
         self._buffer: list[dict[str, str]] = []
         self._dropped_log_count = 0
+        self._dropped_front = 0
         self._lock = threading.Lock()
+        self._flush_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._terminal_on_server = threading.Event()
         self._thread = threading.Thread(target=self._flush_loop, daemon=True)
@@ -166,6 +161,7 @@ class JobEventStream:
                     self._dropped_log_count += 1
                     return
                 self._buffer.pop(0)
+                self._dropped_front += 1
             if self._dropped_log_count > 0 and event_type != "log":
                 self._buffer.append(
                     {"event_type": "log", "message": f"[... {self._dropped_log_count} noisy log lines omitted ...]"}
@@ -174,27 +170,33 @@ class JobEventStream:
             self._buffer.append({"event_type": event_type, "message": text})
 
     def flush_once(self, api: WorkerControlPlaneClient) -> None:
-        if self._terminal_on_server.is_set():
-            with self._lock:
-                self._buffer.clear()
-            return
-        with self._lock:
-            batch = list(self._buffer[:200])
-
-        if batch:
-            resp = api.post_job_events(self._job_id, self._worker_id, batch)
-            if resp.status_code == 409:
-                self._terminal_on_server.set()
+        with self._flush_lock:
+            if self._terminal_on_server.is_set():
                 with self._lock:
                     self._buffer.clear()
+                    self._dropped_front = 0
                 return
-            resp.raise_for_status()
             with self._lock:
-                del self._buffer[: len(batch)]
-            if resp.json().get("should_stop"):
+                self._dropped_front = 0
+                batch = list(self._buffer[:200])
+
+            if batch:
+                resp = api.post_job_events(self._job_id, self._worker_id, batch)
+                if resp.status_code == 409:
+                    self._terminal_on_server.set()
+                    with self._lock:
+                        self._buffer.clear()
+                        self._dropped_front = 0
+                    return
+                resp.raise_for_status()
+                with self._lock:
+                    remaining_to_drop = max(0, len(batch) - self._dropped_front)
+                    del self._buffer[:remaining_to_drop]
+                    self._dropped_front = 0
+                if resp.json().get("should_stop"):
+                    self._controller.request_remote_stop(expected_job_id=self._job_id)
+            elif api.get_job_status(self._job_id) in {"stopped", "failed"}:
                 self._controller.request_remote_stop(expected_job_id=self._job_id)
-        elif api.get_job_status(self._job_id) in {"stopped", "failed"}:
-            self._controller.request_remote_stop(expected_job_id=self._job_id)
 
     def _flush_loop(self) -> None:
         with WorkerControlPlaneClient(
@@ -224,16 +226,6 @@ class JobEventStream:
             except (httpx.HTTPError, ValueError) as exc:
                 logger.warning("Final event drain failed for job %s: %s", self._job_id, exc)
                 return
-
-
-class UploadedArtifact(TypedDict):
-    """Control-plane artifact descriptor produced after uploading to RustFS."""
-
-    artifact_name: str
-    artifact_type: Literal["output_artifact", "checkpoint"]
-    storage_key: str
-    file_hash: str
-    size_bytes: int
 
 
 @dataclass(slots=True)
@@ -376,31 +368,24 @@ def _preserve_failure_checkpoints(
 
 
 def execute_claimed_job(
-    config: JobExecutionConfig,
     token_mgr: TokenManager,
     worker_id: str,
     claimed: ClaimedJob,
     controller: ActiveJobController,
     shutdown_event: threading.Event,
     *,
+    api_url: str,
+    event_flush_interval_seconds: float,
+    runner_config: RunnerConfig,
+    ddp_interface: str | None = None,
+    advertised_host: str = "127.0.0.1",
     gpu_probe: Callable[[], GpuProbeResult] = probe_gpus,
 ) -> None:
     """Download input archive, run ContainerJobRunner (single owner for extract/scan/cleanup), upload outputs."""
     job_id = claimed.job_id
-    stage_root = Path(tempfile.mkdtemp(prefix=f"aether-exec-{job_id[:8]}-"))
-    archive_path = stage_root / claimed.archive_filename
-    output_dir = stage_root / "output"
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    events = JobEventStream(
-        api_url=config.api_url,
-        token_mgr=token_mgr,
-        job_id=job_id,
-        worker_id=worker_id,
-        controller=controller,
-        shutdown_event=shutdown_event,
-        flush_interval_seconds=config.event_flush_interval_seconds,
-    )
+    stage_root: Path | None = None
+    events: JobEventStream | None = None
+    active_api: WorkerControlPlaneClient | None = None
     state = _ExecutionState()
 
     def _finalize(
@@ -415,7 +400,8 @@ def execute_claimed_job(
         if state.completed_reported:
             return
         state.completed_reported = True
-        events.stop_and_drain(api, join_timeout=join_timeout)
+        if events is not None:
+            events.stop_and_drain(api, join_timeout=join_timeout)
         api.complete_job(
             job_id,
             worker_id=worker_id,
@@ -426,15 +412,30 @@ def execute_claimed_job(
             t_upload=state.t_upload,
             cuda_oom_detected=oom,
             error_message=error_message,
-            artifacts=[dict(item) for item in artifacts] if artifacts is not None else None,
+            artifacts=artifacts,
         )
 
-    with (
-        WorkerControlPlaneClient(api_url=config.api_url, token_mgr=token_mgr, timeout=30.0) as api,
-        httpx.Client(timeout=120.0, follow_redirects=True) as s3_client,
-    ):
-        events.start()
-        try:
+    try:
+        stage_root = Path(tempfile.mkdtemp(prefix=f"aether-exec-{job_id[:8]}-"))
+        archive_path = stage_root / claimed.archive_filename
+        output_dir = stage_root / "output"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        events = JobEventStream(
+            api_url=api_url,
+            token_mgr=token_mgr,
+            job_id=job_id,
+            worker_id=worker_id,
+            controller=controller,
+            shutdown_event=shutdown_event,
+            flush_interval_seconds=event_flush_interval_seconds,
+        )
+
+        with (
+            WorkerControlPlaneClient(api_url=api_url, token_mgr=token_mgr, timeout=30.0) as api,
+            httpx.Client(timeout=120.0, follow_redirects=True) as s3_client,
+        ):
+            active_api = api
+            events.start()
             dl_status, state.t_download, dl_err = _download_verified_stage_file(
                 claimed.input_download_url,
                 claimed.input_sha256,
@@ -475,11 +476,15 @@ def execute_claimed_job(
                         error_message=resume_err,
                     )
                     return
+                os.chmod(resume_path, 0o644)
                 events.enqueue("setup", f"Downloaded resume checkpoint '{claimed.resume_filename}'.")
 
             try:
-                runner = ContainerJobRunner(config=config.runner_config, gpu_probe=gpu_probe)
+                runner = ContainerJobRunner(config=runner_config, gpu_probe=gpu_probe)
                 controller.set_runner(runner, job_id=job_id)
+                if controller.remote_stop_event.is_set() or shutdown_event.is_set():
+                    _finalize(api, status="stopped", error_message="Job stopped before container execution.")
+                    return
                 run_result = runner.run(
                     JobRunConfig(
                         job_id=job_id,
@@ -497,12 +502,13 @@ def execute_claimed_job(
                         master_addr=claimed.master_addr,
                         master_port=claimed.master_port,
                         ddp_backend=claimed.ddp_backend,
-                        ddp_interface=config.ddp_interface,
-                        advertise_host=config.advertised_host,
+                        ddp_interface=ddp_interface,
+                        advertise_host=advertised_host,
                         resume_file=resume_path,
                     ),
                     on_log=lambda line: events.enqueue("log", line),
                     on_setup_log=lambda line: events.enqueue("setup", line),
+                    stop_event=controller.remote_stop_event,
                 )
             except SafetyViolationError as exc:
                 for violation in exc.scan_result.violations[:25]:
@@ -516,9 +522,12 @@ def execute_claimed_job(
                     error_message=f"Pre-flight AST check flagged {len(exc.scan_result.violations)} violation(s).",
                 )
                 return
+            except RequirementsValidationError as exc:
+                events.enqueue("preflight_failed", f"Invalid requirements file rejected: {exc}")
+                _finalize(api, status="stopped" if controller.remote_stop_event.is_set() else "failed", error_message=str(exc))
+                return
             except (
                 UnsafeArchiveError,
-                RequirementsValidationError,
                 zipfile.BadZipFile,
                 tarfile.TarError,
                 EOFError,
@@ -589,11 +598,14 @@ def execute_claimed_job(
                 join_timeout=5.0,
             )
             logger.info("Finished job %s with status=%s", job_id, final_status)
-        except Exception as exc:
-            logger.exception("Unexpected error executing job %s: %s", job_id, exc)
+    except Exception as exc:
+        logger.exception("Unexpected error executing job %s: %s", job_id, exc)
+        if events is not None:
             events.enqueue("runner_error", f"Worker unexpected error: {exc}")
-            _finalize(api, status="stopped" if controller.remote_stop_event.is_set() else "failed", error_message=str(exc))
-        finally:
-            events.stop_and_drain(api, join_timeout=2.0)
-            controller.finish_job(job_id)
-            ContainerJobRunner.remove_tree_safe(stage_root, config.runner_config)
+        if active_api is not None:
+            _finalize(active_api, status="stopped" if controller.remote_stop_event.is_set() else "failed", error_message=str(exc))
+    finally:
+        if events is not None and active_api is not None:
+            events.stop_and_drain(active_api, join_timeout=2.0)
+        controller.finish_job(job_id)
+        remove_tree_safe(stage_root, image=runner_config.image, user=runner_config.user)

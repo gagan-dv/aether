@@ -224,7 +224,10 @@ def validate_requirements_file(
             f"Requirements file exceeds maximum size ({MAX_REQUIREMENTS_FILE_BYTES} bytes)."
         )
 
-    text = path.read_text(encoding="utf-8")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise RequirementsValidationError(f"Requirements file must be valid UTF-8: {path}") from exc
     entries, violations = validate_requirements_text(text, path.name)
     if violations:
         raise RequirementsValidationError(violations[0].format_line())
@@ -257,21 +260,6 @@ class DepsContainerSpec:
     pip_cache_dir: Path
     limits: ContainerLimits
     labels: dict[str, str]
-
-
-@dataclass(frozen=True, slots=True)
-class DepsStageRequest:
-    """Typed request for validating requirements and staging wheels into temp_root/deps."""
-
-    job_id: str
-    requirements_file: str | None
-    input_dir: Path
-    temp_root: Path
-    limits: ContainerLimits
-    timeout_seconds: float
-    base_labels: dict[str, str]
-    on_setup_log: Callable[[str], None] | None = None
-    pip_cache_dir: Path | None = None
 
 
 def build_deps_container_spec(spec: DepsContainerSpec) -> dict[str, Any]:
@@ -309,47 +297,54 @@ def build_deps_container_spec(spec: DepsContainerSpec) -> dict[str, Any]:
 
 
 def stage_job_dependencies(
-    request: DepsStageRequest,
     *,
+    job_id: str,
+    requirements_file: str | None,
+    input_dir: Path,
+    temp_root: Path,
+    limits: ContainerLimits,
+    timeout_seconds: float,
+    base_labels: dict[str, str],
     executor: DockerContainerExecutor,
+    on_setup_log: Callable[[str], None] | None = None,
+    pip_cache_dir: Path | None = None,
 ) -> tuple[Path | None, list[str], ContainerOutcome | None, str]:
     """Validate requirements_file and run ephemeral CPU-only Stage-1 wheel installation."""
-    if not request.requirements_file or not request.requirements_file.strip():
+    if not requirements_file or not requirements_file.strip():
         return None, [], None, ""
 
     req_rel, req_abs = resolve_safe_project_file(
-        request.input_dir,
-        request.requirements_file.strip(),
+        input_dir,
+        requirements_file.strip(),
         label="requirements_file",
     )
-    req_entries = validate_requirements_file(req_abs, project_root=request.input_dir)
+    req_entries = validate_requirements_file(req_abs, project_root=input_dir)
+    if not req_entries:
+        return None, [], None, ""
 
-    deps_dir = request.temp_root / "deps"
+    deps_dir = temp_root / "deps"
     deps_dir.mkdir(mode=0o777, exist_ok=True)
     os.chmod(deps_dir, 0o777)
 
-    if not req_entries:
-        return deps_dir, [], None, ""
-
-    resolved_cache_dir = ensure_pip_wheel_cache_dir(request.pip_cache_dir, user=request.limits.user)
-    deps_container_name = build_container_name(request.job_id, stage="deps")
+    resolved_cache_dir = ensure_pip_wheel_cache_dir(pip_cache_dir, user=limits.user)
+    deps_container_name = build_container_name(job_id, stage="deps")
     create_kwargs = build_deps_container_spec(
         DepsContainerSpec(
             container_name=deps_container_name,
             req_rel=req_rel,
-            input_dir=request.input_dir,
+            input_dir=input_dir,
             deps_dir=deps_dir,
             pip_cache_dir=resolved_cache_dir,
-            limits=request.limits,
-            labels={**request.base_labels, "aether.stage": "deps"},
+            limits=limits,
+            labels={**base_labels, "aether.stage": "deps"},
         )
     )
     outcome = executor.run_container_lifecycle(
         create_kwargs=create_kwargs,
         container_name=deps_container_name,
-        timeout_seconds=request.timeout_seconds,
+        timeout_seconds=timeout_seconds,
         stage_label="deps",
-        on_log=request.on_setup_log,
+        on_log=on_setup_log,
         failure_formatter=format_deps_failure_message,
     )
     if outcome.status != "completed":

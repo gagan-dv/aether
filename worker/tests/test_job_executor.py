@@ -1,4 +1,4 @@
-"""Regression tests for execute_claimed_job -> ContainerJobRunner archive limits and probe injection."""
+"""Regression tests for execute_claimed_job -> ContainerJobRunner, stop races, and event flushing."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import zipfile
 
 import pytest
 
-from agent import WorkerConfig
 from api_client import ClaimedJob
 from gpu_probe import GpuProbeResult, GpuTelemetry
 import job_executor
@@ -40,6 +39,29 @@ def _fake_probe() -> GpuProbeResult:
                 status="available",
             )
         ],
+    )
+
+
+def _sample_claimed(job_id: str, sha256: str) -> ClaimedJob:
+    return ClaimedJob(
+        job_id=job_id,
+        job_worker_id="jw-1",
+        entry_file="train.py",
+        requirements_file=None,
+        archive_filename="bundle.zip",
+        input_download_url="https://s3.local/bundle.zip",
+        input_sha256=sha256,
+        resume_download_url=None,
+        resume_sha256=None,
+        resume_filename="checkpoint_latest.pt",
+        training_mode="single",
+        worker_rank=0,
+        world_size=1,
+        master_addr=None,
+        master_port=None,
+        ddp_backend="auto",
+        min_vram_mb=0,
+        timeout_seconds=None,
     )
 
 
@@ -111,47 +133,18 @@ def _run_executor_with_zip(
     monkeypatch.setattr(job_executor, "download_and_verify_archive", fake_download)
     monkeypatch.setattr(job_executor, "ContainerJobRunner", InstrumentedRunner)
 
-    config = WorkerConfig(
-        api_url="http://127.0.0.1:8000",
-        access_token="tok",
-        email=None,
-        password=None,
-        worker_name="test-worker",
-        hostname="test-host",
-        listen_port=8765,
-        heartbeat_interval_seconds=5.0,
-        once=False,
-        runner_config=runner_config,
-    )
-    claimed = ClaimedJob(
-        job_id="job-cap-test-0001",
-        job_worker_id="jw-1",
-        entry_file="train.py",
-        requirements_file=None,
-        archive_filename="bundle.zip",
-        input_download_url="https://s3.local/bundle.zip",
-        input_sha256=sha256,
-        resume_download_url=None,
-        resume_sha256=None,
-        resume_filename="checkpoint_latest.pt",
-        training_mode="single",
-        worker_rank=0,
-        world_size=1,
-        master_addr=None,
-        master_port=None,
-        ddp_backend="auto",
-        min_vram_mb=0,
-        timeout_seconds=None,
-    )
+    claimed = _sample_claimed("job-cap-test-0001", sha256)
     controller = job_executor.ActiveJobController()
     controller.begin_job("job-cap-test-0001")
     job_executor.execute_claimed_job(
-        config,
         job_executor.TokenManager(access_token="tok"),
         "worker-1",
         claimed,
         controller,
         threading.Event(),
+        api_url="http://127.0.0.1:8000",
+        event_flush_interval_seconds=0.6,
+        runner_config=runner_config,
         gpu_probe=_fake_probe,
     )
     return completed, emitted_events
@@ -191,3 +184,141 @@ def test_executor_rejects_archive_exceeding_max_files(
     assert completed[0]["status"] == "failed"
     assert "maximum file limit" in str(completed[0]["error_message"])
     assert any(ev_type == "preflight_failed" for ev_type, _msg in events)
+
+
+def test_executor_honors_stop_between_set_runner_and_run(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    source_zip = tmp_path / "source.zip"
+    sha256 = _build_zip(source_zip, {"train.py": b"print('ok')\n"})
+    completed: list[dict[str, object]] = []
+    run_called = False
+
+    class FakeApi:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def __enter__(self) -> "FakeApi":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def complete_job(self, job_id: str, **kwargs: object) -> None:
+            completed.append({"job_id": job_id, **kwargs})
+
+    class FakeEventStream:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def enqueue(self, *_args: object) -> None:
+            pass
+
+        def stop_and_drain(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+    class FakeRunner:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def cancel(self) -> bool:
+            return True
+
+        def run(self, *_args: object, **_kwargs: object) -> object:
+            nonlocal run_called
+            run_called = True
+            raise AssertionError("runner.run() must not execute after stop fired post-set_runner")
+
+    controller = job_executor.ActiveJobController()
+    controller.begin_job("job-stop-race")
+    orig_set_runner = controller.set_runner
+
+    def _race_set_runner(runner: object, *, job_id: str | None = None) -> None:
+        orig_set_runner(runner, job_id=job_id)  # type: ignore[arg-type]
+        if runner is not None:
+            controller.request_remote_stop(expected_job_id=job_id)
+
+    monkeypatch.setattr(controller, "set_runner", _race_set_runner)
+    monkeypatch.setattr(job_executor, "WorkerControlPlaneClient", FakeApi)
+    monkeypatch.setattr(job_executor, "JobEventStream", FakeEventStream)
+    monkeypatch.setattr(
+        job_executor,
+        "download_and_verify_archive",
+        lambda _u, _s, dest, **_kw: dest.write_bytes(source_zip.read_bytes()),
+    )
+    monkeypatch.setattr(job_executor, "ContainerJobRunner", FakeRunner)
+
+    job_executor.execute_claimed_job(
+        job_executor.TokenManager(access_token="tok"),
+        "worker-1",
+        _sample_claimed("job-stop-race", sha256),
+        controller,
+        threading.Event(),
+        api_url="http://127.0.0.1:8000",
+        event_flush_interval_seconds=0.6,
+        runner_config=RunnerConfig(),
+        gpu_probe=_fake_probe,
+    )
+    assert run_called is False
+    assert len(completed) == 1
+    assert completed[0]["status"] == "stopped"
+
+
+def test_event_stream_flush_once_serializes_and_tracks_dropped_front() -> None:
+    stream = job_executor.JobEventStream(
+        api_url="http://127.0.0.1:8000",
+        token_mgr=job_executor.TokenManager(access_token="tok"),
+        job_id="job-ev-1",
+        worker_id="w-1",
+        controller=job_executor.ActiveJobController(),
+        shutdown_event=threading.Event(),
+        flush_interval_seconds=0.5,
+    )
+    for i in range(job_executor.MAX_EVENT_BUFFER):
+        stream.enqueue("status", f"ev-{i}")
+
+    posted_batches: list[list[str]] = []
+    entered = threading.Event()
+    release = threading.Event()
+
+    class FakeResp:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            pass
+
+        def json(self) -> dict[str, object]:
+            return {"should_stop": False}
+
+    class FakeApi:
+        def post_job_events(self, _j: str, _w: str, batch: list[dict[str, str]]) -> FakeResp:
+            posted_batches.append([item["message"] for item in batch])
+            if len(posted_batches) == 1:
+                entered.set()
+                release.wait(timeout=3.0)
+            return FakeResp()
+
+        def get_job_status(self, _j: str) -> str | None:
+            return None
+
+    t1 = threading.Thread(target=stream.flush_once, args=(FakeApi(),))
+    t2 = threading.Thread(target=stream.flush_once, args=(FakeApi(),))
+    t1.start()
+    assert entered.wait(timeout=2.0)
+    t2.start()
+    # Two non-log enqueues while buffer is full pop ev-0 and ev-1 from the front.
+    stream.enqueue("status", "overflow-1")
+    stream.enqueue("status", "overflow-2")
+    release.set()
+    t1.join(timeout=3.0)
+    t2.join(timeout=3.0)
+
+    assert len(posted_batches) == 2
+    assert posted_batches[0][0] == "ev-0"
+    assert posted_batches[0][-1] == "ev-199"
+    # Second flush starts right at ev-200 (zero dropped unsent events, zero duplicates).
+    assert posted_batches[1][0] == "ev-200"
