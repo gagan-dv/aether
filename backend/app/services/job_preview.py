@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 import io
 from pathlib import PurePosixPath
@@ -11,6 +12,7 @@ from uuid import UUID
 import zipfile
 
 from shared.aether_policy import (
+    detect_archive_format,
     is_python_source_path,
     is_requirements_path,
     scan_python_source,
@@ -25,13 +27,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.models.artifact import Artifact
-from app.models.job import Job
-from app.models.job_approval import JobApproval
-from app.models.job_worker import JobWorker
 from app.models.user import User
-from app.models.worker import Worker
 from app.schemas.jobs import ArchiveFileEntry, JobArchivePreviewResponse
-from app.services.job_validation import JobServiceError
+from app.services.job_lifecycle import (
+    ARTIFACT_TYPE_INPUT,
+    JobServiceError,
+    authorize_job_participant,
+)
 from app.services.storage_service import StorageService, StorageServiceError
 
 MAX_LISTED_FILES = 200
@@ -112,7 +114,7 @@ def _read_tar_member_bounded(tf: tarfile.TarFile, member: tarfile.TarInfo, limit
 def _inspect_member_content(
     rel_path: str,
     reported_size: int,
-    read_fn: object,
+    read_fn: Callable[[int], bytes],
     *,
     entry_file: str,
     requirements_file: str | None,
@@ -130,7 +132,7 @@ def _inspect_member_content(
         )
 
     read_limit = MAX_SCAN_BYTES_PER_FILE if (is_python or is_req) else MAX_PREVIEW_BYTES
-    raw = read_fn(read_limit + 1)  # type: ignore[operator]
+    raw = read_fn(read_limit + 1)
     actual_size = max(reported_size, len(raw)) if len(raw) <= read_limit else max(reported_size, read_limit + 1)
     was_scan_clipped = len(raw) > read_limit
     full_for_scan = _decode_safe_utf8(raw[:read_limit], is_clipped=was_scan_clipped)
@@ -181,8 +183,9 @@ def _inspect_archive_bytes(
 ) -> tuple[int, list[ArchiveFileEntry], dict[str, str], list[str], list[str]]:
     raw_entries: list[_ParsedArchiveEntry] = []
     buf = io.BytesIO(archive_bytes)
+    archive_format = detect_archive_format(archive_filename, source=archive_bytes)
 
-    if archive_filename.lower().endswith(".zip") or zipfile.is_zipfile(io.BytesIO(archive_bytes)):
+    if archive_format == "zip":
         try:
             with zipfile.ZipFile(buf, "r") as zf:
                 for info in zf.infolist():
@@ -299,33 +302,12 @@ async def preview_job_archive(
     """Safely inspect uploaded job archive files and run AST safety checks before approval."""
     caller_user_id = current_user.user_id
 
-    job = await db.scalar(select(Job).where(Job.job_id == job_id))
-    if job is None:
-        raise JobServiceError(status_code=404, message="Training job not found.", code="JOB_NOT_FOUND")
-
-    is_sender = job.sender_user_id == caller_user_id
-    has_approval = (
-        await db.scalar(
-            select(JobApproval.approval_id)
-            .where(JobApproval.job_id == job.job_id, JobApproval.approver_user_id == caller_user_id)
-            .limit(1)
-        )
-    ) is not None
-    has_worker = (
-        await db.scalar(
-            select(JobWorker.job_worker_id)
-            .join(Worker, Worker.worker_id == JobWorker.worker_id)
-            .where(JobWorker.job_id == job.job_id, Worker.owner_user_id == caller_user_id)
-            .limit(1)
-        )
-    ) is not None
-    if not (is_sender or has_approval or has_worker):
-        raise JobServiceError(status_code=404, message="Training job not found.", code="JOB_NOT_FOUND")
+    job = await authorize_job_participant(db, job_id, caller_user_id)
 
     input_artifact = await db.scalar(
         select(Artifact).where(
             Artifact.job_id == job.job_id,
-            Artifact.artifact_type == "input_archive",
+            Artifact.artifact_type == ARTIFACT_TYPE_INPUT,
         )
     )
     if input_artifact is None:

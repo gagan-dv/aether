@@ -12,6 +12,9 @@ import { trackCardSpotlight } from '../utils/spotlight';
 
 export const MODAL_EXIT_MS = 160;
 
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
 export interface ModalDialogHandle {
   requestClose: () => void;
 }
@@ -52,6 +55,8 @@ export function ModalDialog({
   const [isClosing, setIsClosing] = useState(false);
   const closeTimerRef = useRef<number | null>(null);
   const mouseDownOnBackdropRef = useRef(false);
+  const dialogElementRef = useRef<HTMLElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
   const closeDisabledRef = useRef(closeDisabled);
   closeDisabledRef.current = closeDisabled;
   const onCloseRef = useRef(onClose);
@@ -98,10 +103,60 @@ export function ModalDialog({
 
   useEffect(() => {
     if (!isOpen) return;
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    const dialogEl = dialogElementRef.current;
+    if (dialogEl && !dialogEl.contains(document.activeElement)) {
+      const firstFocusable = dialogEl.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+      (firstFocusable ?? dialogEl).focus({ preventScroll: true });
+    }
+    return () => {
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (prev && prev.isConnected) {
+        prev.focus({ preventScroll: true });
+      }
+    };
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !closeDisabledRef.current) {
         event.preventDefault();
         requestClose();
+        return;
+      }
+      if (event.key !== 'Tab') {
+        return;
+      }
+      const dialogEl = dialogElementRef.current;
+      if (!dialogEl) {
+        return;
+      }
+      const focusables = Array.from(
+        dialogEl.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+      ).filter(
+        (el) => !el.hasAttribute('hidden') && el.getAttribute('aria-hidden') !== 'true',
+      );
+      if (focusables.length === 0) {
+        event.preventDefault();
+        dialogEl.focus({ preventScroll: true });
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (event.shiftKey) {
+        if (active === first || !dialogEl.contains(active) || active === dialogEl) {
+          event.preventDefault();
+          last.focus({ preventScroll: true });
+        }
+      } else if (active === last || !dialogEl.contains(active)) {
+        event.preventDefault();
+        first.focus({ preventScroll: true });
       }
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -147,10 +202,12 @@ export function ModalDialog({
       }}
     >
       <section
+        ref={dialogElementRef}
         className={dialogClasses}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
+        tabIndex={-1}
         onMouseMove={trackCardSpotlight}
       >
         <header className={headerClasses}>

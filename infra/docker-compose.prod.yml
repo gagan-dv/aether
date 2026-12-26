@@ -94,9 +94,6 @@ services:
     profiles: ["mesh"]
     restart: unless-stopped
     command: serve
-    depends_on:
-      postgres:
-        condition: service_healthy
     volumes:
       - ./headscale/config.yaml:/etc/headscale/config.yaml:ro
       - headscale-data:/var/lib/headscale

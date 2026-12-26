@@ -1,4 +1,5 @@
 import type { JobDetail, LocalGpuTelemetry, PeerGpu } from '../types/aether';
+import { formatVramMb } from '../utils/format';
 
 interface JobGpuTelemetryStripProps {
   job: JobDetail;
@@ -121,7 +122,7 @@ export function JobGpuTelemetryStrip({
                     />
                   </div>
                   <span className="job-gpu-stat-value">
-                    VRAM {metric.usedVramMb} / {metric.totalVramMb} MB
+                    VRAM {formatVramMb(metric.usedVramMb)} / {formatVramMb(metric.totalVramMb)}
                   </span>
                 </div>
                 <span className="job-gpu-stat-value">

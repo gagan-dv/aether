@@ -83,12 +83,39 @@ def test_mesh_manager_noops_when_key_missing_or_binaries_absent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    mgr = mesh_manager.UserspaceMeshManager(bin_dir=tmp_path / "missing", base_dir=tmp_path / "rt")
+    mgr = mesh_manager.MeshManager(bin_dir=tmp_path / "missing", base_dir=tmp_path / "rt")
     monkeypatch.setattr(mesh_manager.shutil, "which", lambda _name: None)
+    assert mesh_manager.is_mesh_capable(tmp_path / "missing") is False
     assert mgr.start(worker_id="w-1", login_server=None, auth_key=None) is None
     assert (
         mgr.start(
             worker_id="w-1",
+            login_server="https://mesh.aether.example.com",
+            auth_key="hskey-123",
+        )
+        is None
+    )
+    assert mgr.is_running is False
+
+
+def test_mesh_manager_skips_userspace_spawn_when_tun_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    _make_fake_binaries(bin_dir)
+    monkeypatch.delenv("AETHER_MESH_TUN", raising=False)
+    monkeypatch.setattr(mesh_manager, "has_tun_device", lambda: False)
+
+    def fail_if_spawned(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("tailscaled must not spawn in userspace-networking mode")
+
+    monkeypatch.setattr(mesh_manager.subprocess, "Popen", fail_if_spawned)
+    assert mesh_manager.is_mesh_capable(bin_dir) is False
+    mgr = mesh_manager.MeshManager(bin_dir=bin_dir, base_dir=tmp_path / "rt")
+    assert (
+        mgr.start(
+            worker_id="w-userspace",
             login_server="https://mesh.aether.example.com",
             auth_key="hskey-123",
         )
@@ -150,15 +177,13 @@ def test_mesh_manager_uses_kernel_tun_file_authkey_and_cleans_up(
     monkeypatch.setattr(mesh_manager.subprocess, "Popen", FakeProc)
     monkeypatch.setattr(mesh_manager.subprocess, "run", fake_run)
 
-    mgr = mesh_manager.UserspaceMeshManager(bin_dir=bin_dir, base_dir=base_dir)
+    mgr = mesh_manager.MeshManager(bin_dir=bin_dir, base_dir=base_dir)
     ip = mgr.start(
         worker_id="worker-uuid-1",
         login_server="https://mesh.aether.example.com",
         auth_key="hskey-secret-value",
     )
     assert ip == "100.64.0.42"
-    assert mgr.tun_mode == "tailscale0"
-    assert mgr.is_userspace is False
     assert "--tun=tailscale0" in seen_daemon_cmds[0]
     assert len(seen_key_files) == 1
     key_path, mode, contents = seen_key_files[0]
@@ -213,10 +238,11 @@ def test_mesh_manager_cleans_up_on_join_failure(
         leaked_key_paths.append(Path(auth_arg.removeprefix("--authkey=file:")))
         return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="invalid auth key")
 
+    monkeypatch.setattr(mesh_manager, "has_tun_device", lambda: True)
     monkeypatch.setattr(mesh_manager.subprocess, "Popen", FakeProc)
     monkeypatch.setattr(mesh_manager.subprocess, "run", fake_fail_run)
 
-    mgr = mesh_manager.UserspaceMeshManager(bin_dir=bin_dir, base_dir=base_dir)
+    mgr = mesh_manager.MeshManager(bin_dir=bin_dir, base_dir=base_dir)
     assert (
         mgr.start(
             worker_id="w-fail",
@@ -231,21 +257,17 @@ def test_mesh_manager_cleans_up_on_join_failure(
     assert not (base_dir / "aether-w-fail" / "tailscaled.sock").exists()
 
 
-def test_agent_resolve_mesh_endpoint_skips_unroutable_userspace_ip() -> None:
-    # Userspace mesh with no kernel interface must NOT overwrite LAN host or pin LAN iface to mesh IP.
+def test_agent_resolve_mesh_endpoint_uses_kernel_tun_interface() -> None:
     host, iface, updated = agent._resolve_mesh_endpoint(
-        mesh_ip="100.64.0.99",
-        is_userspace=True,
+        mesh_ip=None,
         fallback_host="192.168.1.20",
         fallback_interface="wlp3s0",
-        resolve_iface=lambda _ip: None,
+        resolve_iface=lambda _ip: "tailscale0",
     )
     assert (host, iface, updated) == ("192.168.1.20", "wlp3s0", False)
 
-    # Kernel TUN mode resolves real tailscale0 interface and advertises the mesh IP.
     host2, iface2, updated2 = agent._resolve_mesh_endpoint(
         mesh_ip="100.64.0.99",
-        is_userspace=False,
         fallback_host="192.168.1.20",
         fallback_interface="wlp3s0",
         resolve_iface=lambda _ip: "tailscale0",

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
   Check,
@@ -7,15 +7,17 @@ import {
   RotateCcw,
   Server,
 } from 'lucide-react';
+import { getErrorMessage } from '../services/apiClient';
+import { DEFAULT_API_BASE_URL, testServerHealth } from '../services/config';
 import {
-  DEFAULT_API_BASE_URL,
-  getApiBaseUrl,
-  resetApiBaseUrl,
-  setApiBaseUrl,
-  testServerHealth,
-  type ServerHealthResult,
-} from '../services/api';
-import { normalizeApiBaseUrl } from '../services/config';
+  resetServerUrl,
+  saveServerUrl,
+  setDiscoveredLanServers,
+  setServerHealthResult,
+  syncSavedServerUrl,
+  useServerConnection,
+} from '../sync/serverConnectionStore';
+import { normalizeApiBaseUrl } from '../utils/serverUrl';
 import type { LanDiscoveredServer } from '../vite-env';
 
 interface ServerUrlControlProps {
@@ -23,36 +25,35 @@ interface ServerUrlControlProps {
   panelId?: string;
   variant: 'drawer' | 'settings';
   disabled?: boolean;
-  onActiveUrlChange?: (url: string) => void;
-  onHealthResultChange?: (result: ServerHealthResult | null) => void;
-  onDiscoveredServersChange?: (servers: LanDiscoveredServer[]) => void;
   onSwitchServerUrl?: (nextUrl: string | null) => Promise<void>;
 }
 
 /**
- * Shared Control Plane Server URL probe/save/reset + LAN discovery control for LoginView and SettingsView.
+ * Shared Control Plane Server URL probe/save/reset + LAN discovery control backed by serverConnectionStore.
  */
 export function ServerUrlControl({
   inputId,
   panelId,
   variant,
   disabled = false,
-  onActiveUrlChange,
-  onHealthResultChange,
-  onDiscoveredServersChange,
   onSwitchServerUrl,
 }: ServerUrlControlProps) {
-  const [savedUrl, setSavedUrl] = useState(() => getApiBaseUrl());
-  const [serverInput, setServerInput] = useState(() => getApiBaseUrl());
+  const { savedUrl, healthResult, discoveredServers } = useServerConnection();
+  const [serverInput, setServerInput] = useState(savedUrl);
   const [urlError, setUrlError] = useState<string | null>(null);
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
   const [isTesting, setIsTesting] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [isScanningLan, setIsScanningLan] = useState(false);
-  const [discoveredServers, setDiscoveredServers] = useState<LanDiscoveredServer[]>([]);
-  const [healthResult, setHealthResult] = useState<ServerHealthResult | null>(
-    null,
-  );
+
+  useEffect(() => {
+    const current = syncSavedServerUrl();
+    setServerInput(current);
+  }, []);
+
+  useEffect(() => {
+    setServerInput(savedUrl);
+  }, [savedUrl]);
 
   const controlsDisabled = disabled || isTesting || isSaving;
   const hasLanDiscovery =
@@ -69,23 +70,13 @@ export function ServerUrlControl({
     normalizedCandidate !== null &&
     normalizedCandidate !== savedUrl;
 
-  function updateHealthResult(next: ServerHealthResult | null) {
-    setHealthResult(next);
-    onHealthResultChange?.(next);
-  }
-
-  const discoveredCallbackRef = useRef(onDiscoveredServersChange);
-  discoveredCallbackRef.current = onDiscoveredServersChange;
-
   const runLanScan = useCallback(async () => {
     const scanFn = window.aetherDiscovery?.scan;
     if (!scanFn) return;
     setIsScanningLan(true);
     try {
       const found = await scanFn();
-      const normalizedFound = Array.isArray(found) ? found : [];
-      setDiscoveredServers(normalizedFound);
-      discoveredCallbackRef.current?.(normalizedFound);
+      setDiscoveredLanServers(Array.isArray(found) ? found : []);
     } catch {
       // LAN broadcast failures shouldn't clutter manual Server URL entry.
     } finally {
@@ -107,12 +98,10 @@ export function ServerUrlControl({
     setIsTesting(true);
     try {
       const result = await testServerHealth(item.url);
-      updateHealthResult(result);
+      setServerHealthResult(result);
       if (!onSwitchServerUrl && result.ok) {
         try {
-          const persisted = setApiBaseUrl(item.url);
-          setSavedUrl(persisted);
-          onActiveUrlChange?.(persisted);
+          saveServerUrl(item.url);
           setSaveFeedback('Connected');
         } catch {
           // Keep selected input even if storage is unavailable.
@@ -130,7 +119,7 @@ export function ServerUrlControl({
     setIsTesting(true);
     try {
       const result = await testServerHealth(serverInput);
-      updateHealthResult(result);
+      setServerHealthResult(result);
     } finally {
       setIsTesting(false);
     }
@@ -146,9 +135,7 @@ export function ServerUrlControl({
     try {
       normalized = normalizeApiBaseUrl(serverInput);
     } catch (error) {
-      setUrlError(
-        error instanceof Error ? error.message : 'Enter a valid server URL.',
-      );
+      setUrlError(getErrorMessage(error, 'Enter a valid server URL.'));
       return;
     }
 
@@ -163,15 +150,11 @@ export function ServerUrlControl({
     }
 
     try {
-      const persisted = setApiBaseUrl(normalized);
-      setSavedUrl(persisted);
+      const persisted = saveServerUrl(normalized);
       setServerInput(persisted);
-      onActiveUrlChange?.(persisted);
       setSaveFeedback('Saved');
     } catch (error) {
-      setUrlError(
-        error instanceof Error ? error.message : 'Unable to save server URL.',
-      );
+      setUrlError(getErrorMessage(error, 'Unable to save server URL.'));
     }
   }
 
@@ -179,7 +162,7 @@ export function ServerUrlControl({
     if (controlsDisabled) return;
     setUrlError(null);
     setSaveFeedback(null);
-    updateHealthResult(null);
+    setServerHealthResult(null);
 
     if (onSwitchServerUrl && savedUrl !== DEFAULT_API_BASE_URL) {
       setIsSaving(true);
@@ -191,10 +174,8 @@ export function ServerUrlControl({
       return;
     }
 
-    const restored = resetApiBaseUrl();
-    setSavedUrl(restored);
+    const restored = resetServerUrl();
     setServerInput(restored);
-    onActiveUrlChange?.(restored);
     setSaveFeedback('Default restored');
   }
 
@@ -226,7 +207,7 @@ export function ServerUrlControl({
         setServerInput(e.target.value);
         setUrlError(null);
         setSaveFeedback(null);
-        updateHealthResult(null);
+        setServerHealthResult(null);
       }}
       className={`field-input mono-data${urlError ? ' has-error' : ''}`}
     />

@@ -19,13 +19,13 @@ from archive_utils import (
     DEFAULT_MAX_ARCHIVE_FILES,
     UnsafeArchiveError,
     compute_sha256_file,
-    copy_source_tree,
     ensure_world_readable_tree,
     remove_tree_safe,
     safe_extract_archive,
     validate_entry_file,
 )
 from deps_staging import (
+    DepsStageRequest,
     RequirementsValidationError,
     resolve_safe_project_file,
     stage_job_dependencies,
@@ -34,15 +34,17 @@ from deps_staging import (
 from docker_launcher import (
     DEFAULT_IMAGE,
     MAX_RETAINED_LOGS,
+    ContainerLimits,
     DockerContainerExecutor,
     RunnerError,
+    TrainContainerSpec,
     build_base_labels,
     build_container_name,
     build_distributed_env,
     build_train_container_spec,
     cleanup_orphan_containers,
 )
-from gpu_probe import GpuProbeError, probe_gpus
+from gpu_probe import GpuProbeError, GpuProbeResult, probe_gpus
 from safety import SafetyScanResult, scan_directory
 
 __all__ = [
@@ -128,8 +130,6 @@ class JobRunConfig:
     extra_env: dict[str, str] = field(default_factory=dict)
     run_safety_scan: bool = True
     gpu_index: int | None = None
-    download_fn: Callable[[Path], None] | None = None
-    upload_fn: Callable[[list[OutputArtifact], Path], None] | None = None
     worker_id: str | None = None
     requirements_file: str | None = None
     training_mode: Literal["single", "distributed"] = "single"
@@ -237,23 +237,17 @@ class ContainerJobRunner:
         self,
         config: RunnerConfig | None = None,
         docker_client: docker.DockerClient | None = None,
+        *,
+        gpu_probe: Callable[[], GpuProbeResult] = probe_gpus,
     ) -> None:
         self.config = config or RunnerConfig()
         self._executor = DockerContainerExecutor(docker_client=docker_client)
-        self._client = self._executor.client
+        self._gpu_probe = gpu_probe
         self._lock = threading.Lock()
         self._active_temp_root: Path | None = None
 
-    @property
-    def _cancel_requested(self) -> bool:
-        return self._executor._cancel_requested
-
-    @_cancel_requested.setter
-    def _cancel_requested(self, value: bool) -> None:
-        self._executor._cancel_requested = value
-
     def _check_vram_headroom(self, min_vram_mb: int, gpu_index: int) -> None:
-        probe = probe_gpus()
+        probe = self._gpu_probe()
         if gpu_index < 0 or gpu_index >= len(probe.gpus):
             raise GpuProbeError(
                 f"Requested GPU index {gpu_index}, but only {len(probe.gpus)} GPU(s) detected."
@@ -279,8 +273,8 @@ class ContainerJobRunner:
 
     def _cleanup_temp_root(self, temp_root: Path | None, extra_dirs: Sequence[Path] = ()) -> None:
         for extra in extra_dirs:
-            self.remove_tree_safe(extra, self.config, self._client)
-        self.remove_tree_safe(temp_root, self.config, self._client)
+            self.remove_tree_safe(extra, self.config, self._executor.client)
+        self.remove_tree_safe(temp_root, self.config, self._executor.client)
 
     def run(
         self,
@@ -292,41 +286,48 @@ class ContainerJobRunner:
         """Stage workspace and dependencies, verify VRAM/safety, execute container, and hash outputs."""
         self._executor.reset_for_run()
 
-        temp_root = Path(tempfile.mkdtemp(prefix=f"aether-job-{uuid4().hex[:8]}-"))
-        os.chmod(temp_root, 0o700)
-        input_dir = temp_root / "input"
-        input_dir.mkdir(mode=0o755)
+        if job.archive_path is not None and job.source_dir is not None:
+            raise RunnerError("JobRunConfig must supply either source_dir or archive_path, not both.")
+        if job.archive_path is None and job.source_dir is None:
+            raise RunnerError("JobRunConfig must supply source_dir or archive_path.")
+
+        temp_root: Path | None = None
         deps_dir: Path | None = None
 
+        def _ensure_temp_root() -> Path:
+            nonlocal temp_root
+            if temp_root is None:
+                temp_root = Path(tempfile.mkdtemp(prefix=f"aether-job-{uuid4().hex[:8]}-"))
+                os.chmod(temp_root, 0o700)
+                with self._lock:
+                    self._active_temp_root = temp_root
+            return temp_root
+
         caller_owns_output = job.output_dir is not None
-        output_dir = job.output_dir.resolve() if job.output_dir is not None else (temp_root / "output")
+        output_dir = job.output_dir.resolve() if job.output_dir is not None else (_ensure_temp_root() / "output")
         output_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(output_dir, 0o777)
         checkpoint_dir = output_dir / "checkpoints"
         checkpoint_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(checkpoint_dir, 0o777)
 
-        with self._lock:
-            self._active_temp_root = temp_root
-
         container_name = build_container_name(job.job_id, stage="train")
         t_download = t_setup = t_train = t_upload = 0.0
 
         try:
             dl_start = time.monotonic()
-            if job.download_fn is not None:
-                job.download_fn(input_dir)
             if job.archive_path is not None:
+                input_dir = _ensure_temp_root() / "input"
+                input_dir.mkdir(mode=0o755)
                 safe_extract_archive(
                     job.archive_path,
                     input_dir,
                     max_bytes=self.config.max_archive_bytes,
                     max_files=self.config.max_archive_files,
                 )
-            elif job.source_dir is not None:
-                copy_source_tree(job.source_dir, input_dir)
-            elif job.download_fn is None:
-                raise RunnerError("JobRunConfig must supply source_dir, archive_path, or download_fn.")
+            else:
+                assert job.source_dir is not None
+                input_dir = job.source_dir.resolve()
             ensure_world_readable_tree(input_dir)
             t_download = round(time.monotonic() - dl_start, 4)
 
@@ -355,23 +356,31 @@ class ContainerJobRunner:
             )
             base_labels = build_base_labels(job.job_id, job.worker_id)
 
-            deps_dir, setup_logs, deps_failure, deps_container_name = stage_job_dependencies(
-                executor=self._executor,
-                job_id=job.job_id,
-                requirements_file=job.requirements_file,
-                input_dir=input_dir,
-                temp_root=temp_root,
-                image=self.config.image,
-                user=self.config.user,
-                tmpfs_size=self.config.tmpfs_size,
-                mem_limit=self.config.deps_mem_limit,
-                nano_cpus=self.config.deps_nano_cpus,
-                pids_limit=self.config.deps_pids_limit,
-                timeout_seconds=self.config.deps_timeout_seconds,
-                base_labels=base_labels,
-                on_setup_log=on_setup_log or on_log,
-                pip_cache_dir=self.config.pip_cache_dir,
-            )
+            if job.requirements_file and job.requirements_file.strip():
+                deps_limits = ContainerLimits(
+                    image=self.config.image,
+                    user=self.config.user,
+                    tmpfs_size=self.config.tmpfs_size,
+                    mem_limit=self.config.deps_mem_limit,
+                    nano_cpus=self.config.deps_nano_cpus,
+                    pids_limit=self.config.deps_pids_limit,
+                )
+                deps_dir, setup_logs, deps_failure, deps_container_name = stage_job_dependencies(
+                    DepsStageRequest(
+                        job_id=job.job_id,
+                        requirements_file=job.requirements_file,
+                        input_dir=input_dir,
+                        temp_root=_ensure_temp_root(),
+                        limits=deps_limits,
+                        timeout_seconds=self.config.deps_timeout_seconds,
+                        base_labels=base_labels,
+                        on_setup_log=on_setup_log or on_log,
+                        pip_cache_dir=self.config.pip_cache_dir,
+                    ),
+                    executor=self._executor,
+                )
+            else:
+                deps_dir, setup_logs, deps_failure, deps_container_name = None, [], None, ""
             if deps_failure is not None:
                 t_setup = round(time.monotonic() - setup_start, 4)
                 return JobRunResult(
@@ -386,26 +395,31 @@ class ContainerJobRunner:
                     error_message=deps_failure.error_message,
                 )
 
-            train_create_kwargs = build_train_container_spec(
+            train_limits = ContainerLimits(
                 image=self.config.image,
-                container_name=container_name,
-                entry_rel=entry_rel,
-                command_args=job.command_args,
-                input_dir=input_dir,
-                output_dir=output_dir,
-                deps_dir=deps_dir,
-                resume_file=job.resume_file.resolve() if job.resume_file is not None else None,
-                gpu_index=gpu_index,
-                training_mode=job.training_mode,
-                ddp_env=ddp_env,
-                extra_env=job.extra_env,
                 user=self.config.user,
                 tmpfs_size=self.config.tmpfs_size,
                 mem_limit=self.config.mem_limit,
                 nano_cpus=self.config.nano_cpus,
                 pids_limit=self.config.pids_limit,
                 shm_size=self.config.shm_size,
-                labels={**base_labels, "aether.stage": "train"},
+            )
+            train_create_kwargs = build_train_container_spec(
+                TrainContainerSpec(
+                    container_name=container_name,
+                    entry_rel=entry_rel,
+                    command_args=job.command_args,
+                    input_dir=input_dir,
+                    output_dir=output_dir,
+                    deps_dir=deps_dir,
+                    resume_file=job.resume_file.resolve() if job.resume_file is not None else None,
+                    gpu_index=gpu_index,
+                    training_mode=job.training_mode,
+                    ddp_env=ddp_env,
+                    extra_env=job.extra_env,
+                    limits=train_limits,
+                    labels={**base_labels, "aether.stage": "train"},
+                )
             )
             timeout_seconds = (
                 self.config.default_timeout_seconds
@@ -436,8 +450,6 @@ class ContainerJobRunner:
                 if outcome.status in {"failed", "timed_out"}
                 else []
             )
-            if outcome.status == "completed" and job.upload_fn is not None:
-                job.upload_fn(artifacts, output_dir)
             t_upload = round(time.monotonic() - upload_start, 4)
 
             return JobRunResult(

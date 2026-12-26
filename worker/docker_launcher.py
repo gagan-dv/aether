@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import ipaddress
 import json
 import logging
@@ -224,35 +224,46 @@ def build_distributed_env(
     return env
 
 
-def build_train_container_spec(
-    *,
-    image: str,
-    container_name: str,
-    entry_rel: str,
-    command_args: tuple[str, ...],
-    input_dir: Path,
-    output_dir: Path,
-    deps_dir: Path | None,
-    resume_file: Path | None = None,
-    gpu_index: int,
-    training_mode: Literal["single", "distributed"],
-    ddp_env: dict[str, str],
-    extra_env: dict[str, str],
-    user: str,
-    tmpfs_size: str,
-    mem_limit: str,
-    nano_cpus: int,
-    pids_limit: int,
-    shm_size: str,
-    labels: dict[str, str],
-) -> dict[str, Any]:
+@dataclass(frozen=True, slots=True)
+class ContainerLimits:
+    """Shared container image, identity, and resource caps for Stage-1 and Stage-2."""
+
+    image: str = DEFAULT_IMAGE
+    user: str = "10001:10001"
+    tmpfs_size: str = "256m"
+    mem_limit: str = "4g"
+    nano_cpus: int = 4_000_000_000
+    pids_limit: int = 64
+    shm_size: str = "512m"
+
+
+@dataclass(frozen=True, slots=True)
+class TrainContainerSpec:
+    """Typed specification for building a hardened Stage-2 GPU training container."""
+
+    container_name: str
+    entry_rel: str
+    input_dir: Path
+    output_dir: Path
+    limits: ContainerLimits
+    labels: dict[str, str]
+    command_args: tuple[str, ...] = ()
+    deps_dir: Path | None = None
+    resume_file: Path | None = None
+    gpu_index: int = 0
+    training_mode: Literal["single", "distributed"] = "single"
+    ddp_env: dict[str, str] = field(default_factory=dict)
+    extra_env: dict[str, str] = field(default_factory=dict)
+
+
+def build_train_container_spec(spec: TrainContainerSpec) -> dict[str, Any]:
     """Construct the hardened Docker create kwargs for Stage-2 GPU training execution."""
-    if training_mode == "distributed":
+    if spec.training_mode == "distributed":
         network_mode = "host"
-    elif training_mode == "single":
+    elif spec.training_mode == "single":
         network_mode = "none"
     else:
-        raise RunnerError(f"Unsupported training_mode: {training_mode!r}")
+        raise RunnerError(f"Unsupported training_mode: {spec.training_mode!r}")
 
     env: dict[str, str] = {
         "PYTHONUNBUFFERED": "1",
@@ -263,42 +274,43 @@ def build_train_container_spec(
         "TORCH_HOME": "/tmp/.cache/torch",
         "TRITON_CACHE_DIR": "/tmp/.cache/triton",
     }
-    env.update(ddp_env)
-    env.update(extra_env)
-    if deps_dir is not None:
+    env.update(spec.ddp_env)
+    env.update(spec.extra_env)
+    if spec.deps_dir is not None:
         existing_pp = env.get("PYTHONPATH", "").strip()
         env["PYTHONPATH"] = f"/workspace/deps:{existing_pp}" if existing_pp else "/workspace/deps"
 
     volumes: dict[str, dict[str, str]] = {
-        str(input_dir): {"bind": "/workspace/input", "mode": "ro"},
-        str(output_dir): {"bind": "/workspace/output", "mode": "rw"},
+        str(spec.input_dir): {"bind": "/workspace/input", "mode": "ro"},
+        str(spec.output_dir): {"bind": "/workspace/output", "mode": "rw"},
     }
-    if deps_dir is not None:
-        volumes[str(deps_dir)] = {"bind": "/workspace/deps", "mode": "ro"}
-    if resume_file is not None:
-        resume_container_path = f"/workspace/resume/{resume_file.name}"
-        volumes[str(resume_file.parent)] = {"bind": "/workspace/resume", "mode": "ro"}
+    if spec.deps_dir is not None:
+        volumes[str(spec.deps_dir)] = {"bind": "/workspace/deps", "mode": "ro"}
+    if spec.resume_file is not None:
+        resume_container_path = f"/workspace/resume/{spec.resume_file.name}"
+        volumes[str(spec.resume_file.parent)] = {"bind": "/workspace/resume", "mode": "ro"}
         env["AETHER_RESUME_FROM"] = resume_container_path
 
+    limits = spec.limits
     return {
-        "image": image,
-        "name": container_name,
-        "command": ["python", entry_rel, *command_args],
+        "image": limits.image,
+        "name": spec.container_name,
+        "command": ["python", spec.entry_rel, *spec.command_args],
         "working_dir": "/workspace/input",
-        "user": user,
+        "user": limits.user,
         "environment": env,
         "network_mode": network_mode,
         "cap_drop": ["ALL"],
         "security_opt": ["no-new-privileges:true"],
         "read_only": True,
-        "tmpfs": {"/tmp": f"rw,nosuid,nodev,size={tmpfs_size}"},
+        "tmpfs": {"/tmp": f"rw,nosuid,nodev,size={limits.tmpfs_size}"},
         "volumes": volumes,
-        "device_requests": [DeviceRequest(device_ids=[str(gpu_index)], capabilities=[["gpu"]])],
-        "mem_limit": mem_limit,
-        "nano_cpus": nano_cpus,
-        "pids_limit": pids_limit,
-        "shm_size": shm_size,
-        "labels": labels,
+        "device_requests": [DeviceRequest(device_ids=[str(spec.gpu_index)], capabilities=[["gpu"]])],
+        "mem_limit": limits.mem_limit,
+        "nano_cpus": limits.nano_cpus,
+        "pids_limit": limits.pids_limit,
+        "shm_size": limits.shm_size,
+        "labels": spec.labels,
     }
 
 

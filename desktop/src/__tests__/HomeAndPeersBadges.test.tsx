@@ -7,7 +7,7 @@ import {
   ClusterSyncProvider,
   type ClusterSyncAdapter,
 } from '../context/ClusterSyncContext';
-import { api } from '../services/api';
+import { workersApi } from '../services/workersApi';
 import type {
   FriendsSnapshot,
   JobDetail,
@@ -79,9 +79,24 @@ function makeAdapter(
     stopJob: vi.fn(),
     getAvailablePeerGpus: vi.fn().mockResolvedValue(peerGpus),
     getFriendsSnapshot: vi.fn().mockResolvedValue(friends),
-    getMyWorkersRaw: vi.fn().mockResolvedValue({
-      workers: [],
-      heartbeat_timeout_seconds: 30,
+    getLocalWorkerState: vi.fn().mockResolvedValue({
+      localGpu: {
+        worker_id: null,
+        gpu_name: 'No Local GPU Worker Registered',
+        architecture: 'offline',
+        worker_name: 'unregistered',
+        hostname: null,
+        advertised_host: null,
+        cuda_version: 'NVML offline',
+        available_vram_mb: 0,
+        total_vram_mb: 0,
+        utilization_percent: 0,
+        temperature_c: null,
+        sharing_enabled: false,
+        worker_status: 'offline',
+        listen_port: null,
+      },
+      localWorker: null,
     }),
     toggleGpuSharing: vi.fn(),
   };
@@ -220,7 +235,7 @@ describe('Unified peer status, Run Job actions, and Recent Jobs badge hierarchy'
       pytorch_version: '2.6.0',
     });
 
-    const reachSpy = vi.spyOn(api, 'checkPeerReachability').mockResolvedValue({
+    const reachSpy = vi.spyOn(workersApi, 'checkPeerReachability').mockResolvedValue({
       worker_id: 'worker-rohan',
       advertised_host: '100.64.0.12',
       listen_port: 8765,

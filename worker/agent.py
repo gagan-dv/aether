@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 import ipaddress
 import logging
@@ -16,34 +17,17 @@ from urllib.parse import urlparse
 import httpx
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from api_client import (
-    MAX_ERROR_MESSAGE_LEN as _MAX_ERROR_MESSAGE_LEN,
-    HeartbeatResult as _HeartbeatResult,
-    TokenManager,
-    WorkerControlPlaneClient,
-    truncate_error as _truncate_error,
-)
+from api_client import TokenManager, WorkerControlPlaneClient
 from docker_launcher import resolve_interface_for_host
-from gpu_probe import GpuProbeError, probe_gpus
-from job_executor import (
-    MAX_EVENT_BUFFER as _MAX_EVENT_BUFFER,
-    ActiveJobController,
-    JobEventStream,
-    execute_claimed_job,
-)
-from mesh_manager import UserspaceMeshManager
+from gpu_probe import GpuProbeError, GpuProbeResult, probe_gpus
+from job_executor import ActiveJobController, execute_claimed_job
+from mesh_manager import MeshManager, is_mesh_capable
 from runner import RunnerConfig, cleanup_orphan_containers
 
 __all__ = [
     "TokenManager",
     "WorkerConfig",
     "WorkerSettings",
-    "_HeartbeatResult",
-    "_MAX_ERROR_MESSAGE_LEN",
-    "_MAX_EVENT_BUFFER",
-    "_TokenManager",
-    "_execute_claimed_job",
-    "_truncate_error",
     "main",
     "parse_args",
     "resolve_outbound_ipv4",
@@ -51,10 +35,6 @@ __all__ = [
 ]
 
 logger = logging.getLogger("aether.worker")
-_TokenManager = TokenManager
-_ActiveJobController = ActiveJobController
-_JobEventStream = JobEventStream
-_execute_claimed_job = execute_claimed_job
 
 
 class WorkerSettings(BaseSettings):
@@ -201,24 +181,14 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
 def _resolve_mesh_endpoint(
     *,
     mesh_ip: str | None,
-    is_userspace: bool,
     fallback_host: str,
     fallback_interface: str | None,
     resolve_iface=resolve_interface_for_host,
 ) -> tuple[str, str | None, bool]:
-    """Return `(advertised_host, ddp_interface, updated)` without advertising unroutable userspace IPs."""
+    """Return `(advertised_host, ddp_interface, updated)` for a kernel-TUN mesh IP."""
     if mesh_ip is None:
         return fallback_host, fallback_interface, False
     mesh_iface = resolve_iface(mesh_ip)
-    if is_userspace and mesh_iface is None:
-        logger.warning(
-            "Mesh joined in userspace-networking mode (%s) without a kernel interface; "
-            "keeping advertised_host=%s (ddp_interface=%s) because raw PyTorch DDP containers cannot route userspace IPs.",
-            mesh_ip,
-            fallback_host,
-            fallback_interface,
-        )
-        return fallback_host, fallback_interface, False
     return mesh_ip, mesh_iface or fallback_interface, True
 
 
@@ -232,14 +202,15 @@ def _run_heartbeat_loop(
     worker_id: str,
     sharing_enabled: bool,
     gpu_ids: list[str],
-    initial_probe,
+    initial_probe: GpuProbeResult,
     active_advertised_host: str,
     active_ddp_interface: str | None,
+    gpu_probe: Callable[[], GpuProbeResult] = probe_gpus,
 ) -> None:
     last_probe = initial_probe
     while not stop_event.wait(timeout=config.heartbeat_interval_seconds):
         try:
-            last_probe = probe_gpus()
+            last_probe = gpu_probe()
         except GpuProbeError as exc:
             logger.warning("NVML probe skipped during heartbeat; reusing last snapshot: %s", exc)
 
@@ -279,21 +250,13 @@ def _run_heartbeat_loop(
 
         if config.enable_job_execution and not controller.busy_event.is_set():
             try:
-                claim_data = api.claim_next_job(worker_id)
+                claimed_job = api.claim_next_job(worker_id)
             except (httpx.HTTPError, ValueError) as exc:
                 logger.warning("Job claim poll failed: %s", exc)
                 continue
 
-            claimed_job = claim_data.get("job")
-            if isinstance(claimed_job, dict) and claimed_job.get("job_id"):
-                job_id = str(claimed_job["job_id"])
-                assignment = (
-                    claimed_job.get("worker_assignment")
-                    if isinstance(claimed_job.get("worker_assignment"), dict)
-                    else {}
-                )
-                raw_jwid = assignment.get("job_worker_id")
-                controller.begin_job(job_id, job_worker_id=str(raw_jwid) if raw_jwid else None)
+            if claimed_job is not None:
+                controller.begin_job(claimed_job.job_id, job_worker_id=claimed_job.job_worker_id)
                 try:
                     api.send_heartbeat(
                         worker_id,
@@ -313,7 +276,8 @@ def _run_heartbeat_loop(
                 )
                 job_thread = threading.Thread(
                     target=execute_claimed_job,
-                    args=(job_config, token_mgr, worker_id, claim_data, controller, stop_event),
+                    args=(job_config, token_mgr, worker_id, claimed_job, controller, stop_event),
+                    kwargs={"gpu_probe": gpu_probe},
                     daemon=True,
                 )
                 controller.set_thread(job_thread)
@@ -341,6 +305,7 @@ def run_agent(
     config: WorkerConfig,
     *,
     external_stop_event: threading.Event | None = None,
+    gpu_probe: Callable[[], GpuProbeResult] = probe_gpus,
 ) -> int:
     """Authenticate, register worker + NVML GPUs, stream heartbeats, and dispatch claimed jobs."""
     stop_event = external_stop_event or threading.Event()
@@ -362,7 +327,7 @@ def run_agent(
         )
 
     try:
-        initial_probe = probe_gpus()
+        initial_probe = gpu_probe()
     except GpuProbeError as exc:
         logger.error("%s", exc)
         return 1
@@ -381,6 +346,7 @@ def run_agent(
             logger.error("Authentication failed: %s", exc)
             return 2
 
+        mesh_capable = is_mesh_capable(config.mesh_bin_dir, config.mesh_tun)
         try:
             reg = api.register_worker_with_mesh(
                 worker_name=config.worker_name,
@@ -389,6 +355,7 @@ def run_agent(
                 advertised_host=config.advertised_host,
                 ddp_interface=config.ddp_interface,
                 probe=initial_probe,
+                mesh_capable=mesh_capable,
             )
         except httpx.HTTPError as exc:
             logger.error("Worker registration failed: %s", exc)
@@ -417,29 +384,35 @@ def run_agent(
                 logger.error("Single heartbeat failed: %s", exc)
                 return 1
 
-        with UserspaceMeshManager(bin_dir=config.mesh_bin_dir, tun=config.mesh_tun) as mesh_mgr:
-            mesh_ip = mesh_mgr.start(
-                worker_id=worker_id,
-                login_server=reg.mesh_login_server,
-                auth_key=reg.mesh_auth_key,
-            )
-            active_advertised_host, active_ddp_interface, mesh_updated = _resolve_mesh_endpoint(
-                mesh_ip=mesh_ip,
-                is_userspace=mesh_mgr.is_userspace,
-                fallback_host=config.advertised_host,
-                fallback_interface=config.ddp_interface,
-            )
-            if mesh_updated:
-                try:
-                    api.send_heartbeat(
-                        worker_id,
-                        initial_probe,
-                        gpu_ids,
-                        advertised_host=active_advertised_host,
-                        ddp_interface=active_ddp_interface,
-                    )
-                except httpx.HTTPError as exc:
-                    logger.warning("Could not advertise mesh IP %s on initial heartbeat: %s", mesh_ip, exc)
+        active_advertised_host = config.advertised_host
+        active_ddp_interface = config.ddp_interface
+
+        with ExitStack() as stack:
+            if mesh_capable and reg.mesh_login_server and reg.mesh_auth_key:
+                mesh_mgr = stack.enter_context(
+                    MeshManager(bin_dir=config.mesh_bin_dir, tun=config.mesh_tun)
+                )
+                mesh_ip = mesh_mgr.start(
+                    worker_id=worker_id,
+                    login_server=reg.mesh_login_server,
+                    auth_key=reg.mesh_auth_key,
+                )
+                active_advertised_host, active_ddp_interface, mesh_updated = _resolve_mesh_endpoint(
+                    mesh_ip=mesh_ip,
+                    fallback_host=config.advertised_host,
+                    fallback_interface=config.ddp_interface,
+                )
+                if mesh_updated:
+                    try:
+                        api.send_heartbeat(
+                            worker_id,
+                            initial_probe,
+                            gpu_ids,
+                            advertised_host=active_advertised_host,
+                            ddp_interface=active_ddp_interface,
+                        )
+                    except httpx.HTTPError as exc:
+                        logger.warning("Could not advertise mesh IP %s on initial heartbeat: %s", mesh_ip, exc)
 
             logger.info(
                 "Registered worker=%s (%s) advertised_host=%s ddp_interface=%s with %d GPU(s); sharing_enabled=%s",
@@ -462,6 +435,7 @@ def run_agent(
                 initial_probe=initial_probe,
                 active_advertised_host=active_advertised_host,
                 active_ddp_interface=active_ddp_interface,
+                gpu_probe=gpu_probe,
             )
 
     return 0

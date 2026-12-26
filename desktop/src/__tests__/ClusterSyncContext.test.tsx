@@ -170,9 +170,24 @@ describe('ClusterSyncContext', () => {
         incoming_requests: [],
         outgoing_requests: [],
       }),
-      getMyWorkersRaw: vi.fn().mockResolvedValue({
-        workers: [],
-        heartbeat_timeout_seconds: 30,
+      getLocalWorkerState: vi.fn().mockResolvedValue({
+        localGpu: {
+          worker_id: null,
+          gpu_name: 'No Local GPU Worker Registered',
+          architecture: 'offline',
+          worker_name: 'unregistered',
+          hostname: null,
+          advertised_host: null,
+          cuda_version: 'NVML offline',
+          available_vram_mb: 0,
+          total_vram_mb: 0,
+          utilization_percent: 0,
+          temperature_c: null,
+          sharing_enabled: false,
+          worker_status: 'offline',
+          listen_port: null,
+        },
+        localWorker: null,
       }),
       toggleGpuSharing: vi.fn(),
     };

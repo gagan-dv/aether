@@ -22,6 +22,7 @@ if find_spec("shared") is None:
         sys.path.insert(0, str(_repo_root))
 
 from shared.aether_policy import (  # noqa: E402
+    detect_archive_format,
     validate_relative_posix_path,
     validate_tar_member,
     validate_zip_entry_mode,
@@ -129,11 +130,12 @@ def safe_extract_archive(
     """Safely extract .zip or .tar* archive while blocking traversal, symlinks, and bombs."""
     dest_root = dest_dir.resolve()
     dest_root.mkdir(parents=True, exist_ok=True)
-    lower_name = archive_path.name.lower()
-    if lower_name.endswith(".zip"):
+    with archive_path.open("rb") as handle:
+        archive_format = detect_archive_format(archive_path.name, source=handle)
+    if archive_format == "zip":
         _safe_extract_zip(archive_path, dest_root, max_bytes, max_files)
         return
-    if lower_name.endswith((".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz")):
+    if archive_format == "tar":
         _safe_extract_tar(archive_path, dest_root, max_bytes, max_files)
         return
     raise UnsafeArchiveError(f"Unsupported archive format: {archive_path.name}")

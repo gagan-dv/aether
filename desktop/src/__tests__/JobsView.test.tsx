@@ -114,9 +114,24 @@ beforeEach(() => {
       incoming_requests: [],
       outgoing_requests: [],
     }),
-    getMyWorkersRaw: vi.fn().mockResolvedValue({
-      workers: [],
-      heartbeat_timeout_seconds: 30,
+    getLocalWorkerState: vi.fn().mockResolvedValue({
+      localGpu: {
+        worker_id: null,
+        gpu_name: 'No Local GPU Worker Registered',
+        architecture: 'offline',
+        worker_name: 'unregistered',
+        hostname: null,
+        advertised_host: null,
+        cuda_version: 'NVML offline',
+        available_vram_mb: 0,
+        total_vram_mb: 0,
+        utilization_percent: 0,
+        temperature_c: null,
+        sharing_enabled: false,
+        worker_status: 'offline',
+        listen_port: null,
+      },
+      localWorker: null,
     }),
     toggleGpuSharing: vi.fn(),
   };
@@ -363,31 +378,24 @@ describe('JobsView live Ranks and Refresh sync via ClusterSyncContext', () => {
   });
 
   it('renders live GPU telemetry strip inside JobDetailPanel only for running/approved jobs', async () => {
-    adapter.getMyWorkersRaw = vi.fn().mockResolvedValue({
-      heartbeat_timeout_seconds: 30,
-      workers: [
-        {
-          worker_id: 'w-0',
-          owner_user_id: user.id,
-          worker_name: 'node-0',
-          hostname: 'host-0',
-          status: 'online',
-          sharing_enabled: true,
-          last_seen: '2026-12-16T00:00:05Z',
-          gpus: [
-            {
-              gpu_id: 'g-0',
-              worker_id: 'w-0',
-              gpu_name: 'RTX 3050',
-              total_vram_mb: 4096,
-              available_vram_mb: 2048,
-              utilization_percent: 78,
-              temperature_c: 64,
-              status: 'busy',
-            },
-          ],
-        },
-      ],
+    adapter.getLocalWorkerState = vi.fn().mockResolvedValue({
+      localGpu: {
+        worker_id: 'w-0',
+        gpu_name: 'RTX 3050',
+        architecture: '4 GB VRAM · host-0',
+        worker_name: 'node-0',
+        hostname: 'host-0',
+        advertised_host: null,
+        cuda_version: 'CUDA --',
+        available_vram_mb: 2048,
+        total_vram_mb: 4096,
+        utilization_percent: 78,
+        temperature_c: 64,
+        sharing_enabled: true,
+        worker_status: 'busy',
+        listen_port: null,
+      },
+      localWorker: null,
     });
     adapter.getAvailablePeerGpus = vi.fn().mockResolvedValue([
       {
@@ -419,10 +427,10 @@ describe('JobsView live Ranks and Refresh sync via ClusterSyncContext', () => {
     );
 
     const strip = await screen.findByLabelText('Live GPU telemetry');
-    expect(strip.textContent).toContain('VRAM 2048 / 4096 MB');
+    expect(strip.textContent).toContain('VRAM 2,048 MB / 4,096 MB');
     expect(strip.textContent).toContain('Load 78%');
     expect(strip.textContent).toContain('Temp 64°C');
-    expect(strip.textContent).toContain('VRAM 4096 / 12288 MB');
+    expect(strip.textContent).toContain('VRAM 4,096 MB / 12,288 MB');
     expect(strip.textContent).toContain('Load 55%');
 
     // Completed jobs do not show the live GPU telemetry strip.

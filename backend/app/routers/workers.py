@@ -21,7 +21,7 @@ from app.schemas.workers import (
     WorkerSharingUpdate,
 )
 from app.services.headscale_service import mint_headscale_preauth_key
-from app.services.job_worker_ops import claim_next_worker_job
+from app.services.job_lifecycle import claim_next_worker_job
 from app.services.storage_service import StorageService, get_storage_service
 from app.services.worker_service import (
     list_available_peer_gpus,
@@ -53,11 +53,14 @@ async def register_local_worker(
         settings.worker_heartbeat_timeout_seconds,
         storage=storage,
     )
-    mesh_server, mesh_key = await mint_headscale_preauth_key(
-        headscale_url=settings.headscale_url,
-        headscale_api_key=settings.headscale_api_key,
-        headscale_user=settings.headscale_user,
-    )
+    mesh_server: str | None = None
+    mesh_key: str | None = None
+    if payload.mesh_capable:
+        mesh_server, mesh_key = await mint_headscale_preauth_key(
+            headscale_url=settings.headscale_url,
+            headscale_api_key=settings.headscale_api_key,
+            headscale_user=settings.headscale_user,
+        )
     return WorkerRegisterResponse(
         **worker_resp.model_dump(),
         mesh_login_server=mesh_server,

@@ -16,11 +16,12 @@ from app.models.job import Job
 from app.models.job_event import JobEvent
 from app.models.job_worker import JobWorker
 from app.models.worker import Worker
-from app.services.job_state_machine import (
+from app.services.job_lifecycle import sweep_stale_jobs_and_workers
+from app.services.job_lifecycle._quorum import (
+    SiblingCancelSpec,
     cancel_sibling_workers,
     reclaim_prefixes_for_finished_job,
 )
-from app.services.job_sweeper import sweep_stale_jobs_and_workers
 from app.services.storage_service import StorageServiceError
 from tests.conftest import auth_headers, register_user
 
@@ -238,8 +239,13 @@ async def test_sweeper_expires_old_terminal_job_objects_and_preserves_db_history
         )
 
     assert completed_row is not None and completed_row.runtime_metadata.get("artifacts_expired_at")
+    assert not completed_row.runtime_metadata.get("artifacts_purge_pending")
     assert failed_row is not None and failed_row.runtime_metadata.get("artifacts_expired_at")
-    assert rejected_row is not None and not rejected_row.runtime_metadata.get("artifacts_expired_at")
+    assert not failed_row.runtime_metadata.get("artifacts_purge_pending")
+    # Two-phase expiry stamps artifacts_expired_at immediately before S3 IO and retains
+    # artifacts_purge_pending=True until a retry succeeds.
+    assert rejected_row is not None and rejected_row.runtime_metadata.get("artifacts_expired_at")
+    assert rejected_row.runtime_metadata.get("artifacts_purge_pending") is True
     assert recent_row is not None and not recent_row.runtime_metadata.get("artifacts_expired_at")
     assert running_row is not None and not running_row.runtime_metadata.get("artifacts_expired_at")
     assert len(artifacts_left) == 3
@@ -264,6 +270,10 @@ async def test_sweeper_expires_old_terminal_job_objects_and_preserves_db_history
         )
     assert swept_retry == 1
     assert retry_storage.deleted_prefixes == [f"jobs/{old_rejected_id}/"]
+    async with db_session_factory() as db:
+        rejected_after = await db.scalar(select(Job).where(Job.job_id == old_rejected_id))
+    assert rejected_after is not None and rejected_after.runtime_metadata.get("artifacts_expired_at")
+    assert not rejected_after.runtime_metadata.get("artifacts_purge_pending")
 
 
 @pytest.mark.asyncio
@@ -316,12 +326,14 @@ async def test_failed_ddp_job_defers_s3_cleanup_until_all_siblings_finish(
         prefixes_while_sibling_active = await cancel_sibling_workers(
             db,
             job,
-            trigger_worker_id=w1.worker_id,
-            terminal_job_status="failed",
-            reason="Rank 1 crashed",
+            SiblingCancelSpec(
+                terminal_status="failed",
+                reason="Rank 1 crashed",
+                event_type="job_failed",
+                trigger_worker_id=w1.worker_id,
+                mark_trigger_status="failed",
+            ),
             now=now,
-            event_type="job_failed",
-            mark_trigger_status="failed",
         )
         assert prefixes_while_sibling_active == []
         assert jw0.status == "cancelling"

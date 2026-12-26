@@ -12,8 +12,11 @@ from app.models.job import Job
 from app.models.job_worker import JobWorker
 from app.models.user import User
 from app.models.worker import Worker
-from app.services.job_state_machine import job_transaction
-from app.services.job_validation import ACTIVE_JOB_STATUSES
+from app.services.job_lifecycle import (
+    ACTIVE_JOB_STATUSES,
+    find_friendship_between,
+    job_transaction,
+)
 from app.services.storage_service import StorageService
 from app.schemas.friends import (
     FriendActionResponse,
@@ -35,30 +38,6 @@ class FriendServiceError(AppServiceError):
 def normalize_aether_id(raw_aether_id: str) -> str:
     """Trim surrounding whitespace and uppercase an Aether ID."""
     return raw_aether_id.strip().upper()
-
-
-async def _find_friendship_between(
-    db: AsyncSession,
-    user_a_id: UUID,
-    user_b_id: UUID,
-    *,
-    for_update: bool = False,
-) -> Friendship | None:
-    stmt = select(Friendship).where(
-        or_(
-            and_(
-                Friendship.requester_id == user_a_id,
-                Friendship.receiver_id == user_b_id,
-            ),
-            and_(
-                Friendship.requester_id == user_b_id,
-                Friendship.receiver_id == user_a_id,
-            ),
-        )
-    )
-    if for_update:
-        stmt = stmt.with_for_update()
-    return await db.scalar(stmt)
 
 
 def _map_relationship_status(
@@ -129,7 +108,7 @@ async def search_peer_by_aether_id(
             field="aether_id",
         )
 
-    friendship = await _find_friendship_between(
+    friendship = await find_friendship_between(
         db,
         current_user.user_id,
         target.user_id,
@@ -217,7 +196,7 @@ async def send_friend_request(
     """Create or re-open a pending friend request between the caller and target."""
     target = await _resolve_request_target(db, current_user, payload)
 
-    existing = await _find_friendship_between(
+    existing = await find_friendship_between(
         db,
         current_user.user_id,
         target.user_id,

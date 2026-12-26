@@ -1,7 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
-  ArrowDown,
   Check,
   FileCode2,
   FileText,
@@ -10,7 +9,7 @@ import {
   TerminalSquare,
   X,
 } from 'lucide-react';
-import { ApiError, api, isTerminalJobStatus } from '../services/api';
+import { isTerminalJobStatus, jobsApi } from '../services/jobsApi';
 import type {
   DdpBackend,
   JobApproval,
@@ -22,6 +21,7 @@ import type {
   LocalGpuTelemetry,
   PeerGpu,
 } from '../types/aether';
+import { STOPPABLE_JOB_STATUSES } from '../utils/domainPolicy';
 import {
   JOB_STATUS_META,
   formatBytes,
@@ -29,8 +29,14 @@ import {
   isPendingJobStatus,
 } from '../utils/format';
 import { trackCardSpotlight } from '../utils/spotlight';
+import {
+  exportJobLogs,
+  fetchJobPreview,
+  getRankStatusMeta,
+} from '../workflows/jobPreview';
 import { JobArtifactsList } from './JobArtifactsList';
 import { JobCodePreviewPanel } from './JobCodePreviewPanel';
+import { JobExecutionConsole } from './JobExecutionConsole';
 import { JobGpuTelemetryStrip } from './JobGpuTelemetryStrip';
 
 interface JobDetailPanelProps {
@@ -47,181 +53,13 @@ interface JobDetailPanelProps {
   onReject: (jobId: string, approvalId?: string) => void;
   onStop: (jobId: string) => void;
   onDownloadArtifact: (artifact: JobArtifact, signal?: AbortSignal) => Promise<void>;
-  loadPreview?: (jobId: string, signal?: AbortSignal) => Promise<JobArchivePreview>;
 }
-
-const STREAM_BADGE: Record<
-  JobStreamConnectionState,
-  { label: string; tone: 'is-indigo' | 'is-amber' | 'is-neutral' }
-> = {
-  connected: { label: 'LIVE WS', tone: 'is-indigo' },
-  reconnecting: { label: 'CONNECTING', tone: 'is-amber' },
-  stale: { label: 'Stream Stale · Reconnecting', tone: 'is-amber' },
-  closed: { label: 'SYNCED', tone: 'is-neutral' },
-};
-
-const STOPPABLE_STATUSES = new Set([
-  'pending',
-  'pending_approval',
-  'approved',
-  'running',
-]);
 
 const DDP_BACKEND_LABEL: Record<DdpBackend, string> = {
   auto: 'Auto',
   nccl: 'NCCL',
   gloo: 'Gloo',
 };
-
-function sanitizeLogFilename(jobName: string, jobId: string): string {
-  const slug = jobName
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 48) || 'job';
-  return `${slug}-${jobId.slice(0, 8)}-logs.txt`;
-}
-
-export function formatJobLogsExport(job: JobDetail, events: JobEvent[]): string {
-  const headerLines = [
-    `Aether Training Log Export`,
-    `Job: ${job.job_name} (${job.job_id})`,
-    `Status: ${job.status}`,
-    `Mode: ${job.training_mode}${job.training_mode === 'distributed' ? ` (world_size=${job.world_size}, backend=${job.ddp_backend})` : ''}`,
-    `Entry File: ${job.entry_file}`,
-    `Sender: ${job.sender_name} (${job.sender_aether_id})`,
-    `Target: ${job.training_mode === 'distributed' ? `${job.world_size} workers` : `${job.target_worker_name ?? 'worker'} (${job.target_gpu_name ?? 'GPU'})`}`,
-    `Exported At: ${new Date().toISOString()}`,
-    `Events: ${events.length}`,
-    '------------------------------------------------------------------------',
-  ];
-
-  const ordered = [...events].sort((a, b) => a.seq - b.seq);
-  const bodyLines = ordered.map((ev) => {
-    const rankTag =
-      ev.worker_rank !== null && ev.worker_rank !== undefined
-        ? `[R${ev.worker_rank}]`
-        : '[SYS]';
-    const tag = getEventTag(ev.event_type).label;
-    return `${ev.created_at} ${rankTag} [${tag}] ${ev.message}`;
-  });
-
-  return [...headerLines, ...bodyLines].join('\n') + '\n';
-}
-
-function triggerTextDownload(filename: string, content: string): void {
-  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-  const objectUrl = URL.createObjectURL(blob);
-  try {
-    const anchor = document.createElement('a');
-    anchor.href = objectUrl;
-    anchor.download = filename;
-    anchor.style.display = 'none';
-    document.body.appendChild(anchor);
-    anchor.click();
-    document.body.removeChild(anchor);
-  } finally {
-    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
-  }
-}
-
-function formatEventTime(iso: string): string {
-  const parsed = new Date(iso);
-  if (Number.isNaN(parsed.getTime())) return '--:--:--';
-  return parsed.toLocaleTimeString('en-US', {
-    hour12: false,
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  });
-}
-
-const EVENT_TAG_LABELS: Record<string, string> = {
-  log: 'OUT',
-  job_created: 'CREATED',
-  upload_verified: 'VERIFIED',
-  peer_approved: 'PEER_OK',
-  job_approved: 'APPROVED',
-  job_rejected: 'REJECTED',
-  job_claimed: 'CLAIMED',
-  job_running: 'RUNNING',
-  rank_completed: 'RANK_OK',
-  job_completed: 'DONE',
-  job_failed: 'FAILED',
-  preflight_failed: 'PREFLIGHT',
-  download_failed: 'DL_FAIL',
-  upload_failed: 'UL_FAIL',
-  runner_error: 'ERR',
-  stop_requested: 'STOP_REQ',
-  kill_switch_stopped: 'KILLSW',
-  job_stopped: 'STOPPED',
-  job_timed_out: 'TIMEOUT',
-  worker_lost: 'WORKER_LOST',
-  upload_abandoned: 'ABANDONED',
-  approval_expired: 'EXPIRED',
-};
-
-function getEventTag(eventType: string): {
-  label: string;
-  tone: 'is-log' | 'is-lifecycle' | 'is-warn' | 'is-error';
-} {
-  const label = EVENT_TAG_LABELS[eventType] ?? eventType.toUpperCase();
-  if (eventType === 'log') {
-    return { label, tone: 'is-log' };
-  }
-  if (
-    eventType === 'preflight_failed' ||
-    eventType === 'download_failed' ||
-    eventType === 'upload_failed' ||
-    eventType === 'runner_error' ||
-    eventType === 'job_failed' ||
-    eventType === 'job_rejected' ||
-    eventType === 'worker_lost' ||
-    eventType === 'upload_abandoned'
-  ) {
-    return { label, tone: 'is-error' };
-  }
-  if (
-    eventType === 'stop_requested' ||
-    eventType === 'kill_switch_stopped' ||
-    eventType === 'job_stopped' ||
-    eventType === 'job_timed_out' ||
-    eventType === 'approval_expired'
-  ) {
-    return { label, tone: 'is-warn' };
-  }
-  return { label, tone: 'is-lifecycle' };
-}
-
-function getRankStatusMeta(
-  workerStatus: string,
-  approval?: JobApproval,
-): {
-  label: string;
-  tone: 'is-sage' | 'is-indigo' | 'is-amber' | 'is-crimson' | 'is-neutral';
-} {
-  if (workerStatus === 'pending' && approval?.decision === 'approved') {
-    return { label: 'Approved', tone: 'is-sage' };
-  }
-  switch (workerStatus) {
-    case 'running':
-      return { label: 'Running', tone: 'is-indigo' };
-    case 'assigned':
-      return { label: 'Assigned', tone: 'is-sage' };
-    case 'completed':
-      return { label: 'Completed', tone: 'is-sage' };
-    case 'failed':
-      return { label: 'Failed', tone: 'is-crimson' };
-    case 'rejected':
-      return { label: 'Rejected', tone: 'is-crimson' };
-    case 'stopped':
-      return { label: 'Stopped', tone: 'is-amber' };
-    case 'cancelling':
-      return { label: 'Stopping', tone: 'is-amber' };
-    default:
-      return { label: 'Pending', tone: 'is-amber' };
-  }
-}
 
 export function JobDetailPanel({
   currentUserId,
@@ -237,13 +75,7 @@ export function JobDetailPanel({
   onReject,
   onStop,
   onDownloadArtifact,
-  loadPreview,
 }: JobDetailPanelProps) {
-  const consoleRef = useRef<HTMLDivElement | null>(null);
-  const [autoScroll, setAutoScroll] = useState(true);
-  const [selectedRank, setSelectedRank] = useState<number | null>(null);
-  const [streamHasDropped, setStreamHasDropped] = useState(false);
-
   const isTerminal = job ? isTerminalJobStatus(job.status) : true;
   const hasUploadedArchive = Boolean(job && job.upload_verified);
   const hasInputArtifact = Boolean(
@@ -271,9 +103,6 @@ export function JobDetailPanel({
   const [previewReloadSeq, setPreviewReloadSeq] = useState(0);
 
   useEffect(() => {
-    setAutoScroll(true);
-    setSelectedRank(null);
-    setStreamHasDropped(false);
     setPreview(null);
     setPreviewError(null);
     setSelectedPreviewPath(null);
@@ -291,52 +120,31 @@ export function JobDetailPanel({
     if (!job || !previewOpen) {
       return;
     }
-    const targetJobId = job.job_id;
     const controller = new AbortController();
-    const fetcher = loadPreview ?? api.getJobPreview;
     setPreviewLoading(true);
     setPreviewError(null);
 
-    fetcher(targetJobId, controller.signal)
-      .then((data) => {
-        if (controller.signal.aborted) return;
-        setPreview(data);
-        setSelectedPreviewPath((prev) => {
-          if (prev && data.files.some((item) => item.path === prev)) {
-            return prev;
-          }
-          return data.files[0]?.path ?? null;
-        });
-      })
-      .catch((error) => {
-        if (controller.signal.aborted) return;
-        if (error instanceof DOMException && error.name === 'AbortError') return;
-        if (error instanceof ApiError && error.code === 'INPUT_ARCHIVE_NOT_READY') {
-          setPreviewError('Archive is not uploaded yet or was cleaned up.');
-          return;
+    void fetchJobPreview(jobsApi.getJobPreview, job.job_id, controller.signal).then(
+      (outcome) => {
+        if (outcome.kind === 'aborted') return;
+        if (outcome.kind === 'ok') {
+          setPreview(outcome.data);
+          setSelectedPreviewPath((prev) =>
+            prev && outcome.data.files.some((item) => item.path === prev)
+              ? prev
+              : (outcome.data.files[0]?.path ?? null),
+          );
+        } else {
+          setPreviewError(outcome.message);
         }
-        setPreviewError(
-          error instanceof Error ? error.message : 'Unable to load code preview.',
-        );
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) {
-          setPreviewLoading(false);
-        }
-      });
+        setPreviewLoading(false);
+      },
+    );
 
     return () => {
       controller.abort();
     };
-  }, [job?.job_id, previewOpen, previewReloadSeq, loadPreview]);
-
-  useEffect(() => {
-    if (isTerminal || streamState === 'connected' || streamState === 'closed') {
-      setStreamHasDropped(false);
-    } else if (streamState === 'stale') {
-      setStreamHasDropped(true);
-    }
-  }, [streamState, isTerminal]);
+  }, [job?.job_id, previewOpen, previewReloadSeq]);
 
   const isDistributed = job?.training_mode === 'distributed';
 
@@ -352,35 +160,6 @@ export function JobDetailPanel({
     }
     return Array.from({ length: Math.max(1, job.world_size) }, (_, i) => i);
   }, [isDistributed, job, sortedWorkers]);
-
-  const visibleEvents = useMemo(() => {
-    if (!isDistributed || selectedRank === null) {
-      return events;
-    }
-    return events.filter((ev) => ev.worker_rank === selectedRank);
-  }, [events, isDistributed, selectedRank]);
-
-  useEffect(() => {
-    const el = consoleRef.current;
-    if (!el || !autoScroll) return;
-    el.scrollTop = el.scrollHeight;
-  }, [visibleEvents, autoScroll]);
-
-  function handleConsoleScroll() {
-    const el = consoleRef.current;
-    if (!el) return;
-    const distanceFromBottom =
-      el.scrollHeight - el.scrollTop - el.clientHeight;
-    setAutoScroll(distanceFromBottom <= 28);
-  }
-
-  function jumpToLatest() {
-    const el = consoleRef.current;
-    setAutoScroll(true);
-    if (el) {
-      el.scrollTop = el.scrollHeight;
-    }
-  }
 
   if (isLoading && !job) {
     return (
@@ -419,14 +198,6 @@ export function JobDetailPanel({
   }
 
   const statusBadge = JOB_STATUS_META[job.status];
-  const isStaleStream =
-    !isTerminal &&
-    (streamState === 'stale' ||
-      (streamHasDropped && streamState === 'reconnecting'));
-  const streamMeta = isStaleStream
-    ? STREAM_BADGE.stale
-    : STREAM_BADGE[streamState];
-
   const myPendingApprovals = (job.approvals ?? []).filter(
     (a) => a.approver_user_id === currentUserId && a.decision === 'pending',
   );
@@ -443,7 +214,7 @@ export function JobDetailPanel({
   const canRespond =
     isPendingJobStatus(job.status) &&
     (myPendingApprovals.length > 0 || myPendingFallback !== null);
-  const canStop = STOPPABLE_STATUSES.has(job.status) && !canRespond;
+  const canStop = STOPPABLE_JOB_STATUSES.has(job.status) && !canRespond;
 
   const datasetReference =
     typeof job.configuration?.dataset_reference === 'string'
@@ -536,12 +307,7 @@ export function JobDetailPanel({
                 ? 'No events recorded yet'
                 : 'Export full timestamped event and rank log stream'
             }
-            onClick={() =>
-              triggerTextDownload(
-                sanitizeLogFilename(job.job_name, job.job_id),
-                formatJobLogsExport(job, events),
-              )
-            }
+            onClick={() => exportJobLogs(job, events)}
           >
             <FileText size={13} strokeWidth={1.85} aria-hidden="true" />
             <span>Download Logs (.txt)</span>
@@ -757,115 +523,14 @@ export function JobDetailPanel({
         </div>
       </div>
 
-      <div className="job-console-section">
-        <div className="job-section-bar">
-          <div className="panel-title-group">
-            <h3 className="panel-title">Execution Console</h3>
-            <span
-              className={`status-badge ${streamMeta.tone}`}
-              role={isStaleStream ? 'status' : undefined}
-            >
-              {streamState === 'connected' ? (
-                <span className="pulse-dot is-indigo" aria-hidden="true" />
-              ) : null}
-              <span>{streamMeta.label}</span>
-            </span>
-          </div>
-
-          <div className="job-console-controls">
-            {isDistributed && rankNumbers.length > 0 ? (
-              <div
-                className="rank-filter-bar"
-                role="group"
-                aria-label="Filter console logs by rank"
-              >
-                <button
-                  type="button"
-                  className={`rank-filter-pill mono-data${
-                    selectedRank === null ? ' is-active' : ''
-                  }`}
-                  aria-pressed={selectedRank === null}
-                  onClick={() => setSelectedRank(null)}
-                >
-                  All
-                </button>
-                {rankNumbers.map((rank) => (
-                  <button
-                    key={rank}
-                    type="button"
-                    className={`rank-filter-pill mono-data${
-                      selectedRank === rank ? ' is-active' : ''
-                    }`}
-                    aria-pressed={selectedRank === rank}
-                    onClick={() => setSelectedRank(rank)}
-                  >
-                    Rank {rank}
-                  </button>
-                ))}
-              </div>
-            ) : null}
-
-            {!autoScroll ? (
-              <button
-                type="button"
-                className="btn-ghost-sm"
-                onClick={jumpToLatest}
-              >
-                <ArrowDown size={12} strokeWidth={2} aria-hidden="true" />
-                <span>Follow latest</span>
-              </button>
-            ) : (
-              <span className="cell-secondary mono-data">
-                {visibleEvents.length} lines
-              </span>
-            )}
-          </div>
-        </div>
-
-        <div
-          ref={consoleRef}
-          className="job-console-well mono-data"
-          onScroll={handleConsoleScroll}
-          role="log"
-          aria-live="polite"
-          aria-label="Job execution console output"
-        >
-          {visibleEvents.length === 0 ? (
-            <div className="job-console-empty">
-              {selectedRank !== null
-                ? `No log events recorded for Rank ${selectedRank} yet.`
-                : 'Waiting for worker events and container stdout/stderr...'}
-            </div>
-          ) : (
-            visibleEvents.map((ev) => {
-              const tag = getEventTag(ev.event_type);
-              const rankLabel =
-                ev.worker_rank !== null && ev.worker_rank !== undefined
-                  ? `R${ev.worker_rank}`
-                  : 'SYS';
-              return (
-                <div
-                  key={`${ev.event_id}-${ev.seq}`}
-                  className={`console-line ${tag.tone}${
-                    isDistributed ? ' is-distributed' : ''
-                  }`}
-                >
-                  <span className="console-ts">
-                    {formatEventTime(ev.created_at)}
-                  </span>
-                  {isDistributed ? (
-                    <span className="console-rank-tag">{rankLabel}</span>
-                  ) : null}
-                  <span className={`console-tag ${tag.tone}`} title={ev.event_type}>
-                    {tag.label}
-                  </span>
-                  <span className="console-msg">{ev.message}</span>
-                </div>
-              );
-            })
-          )}
-        </div>
-      </div>
+      <JobExecutionConsole
+        jobId={job.job_id}
+        isDistributed={isDistributed}
+        isTerminal={isTerminal}
+        rankNumbers={rankNumbers}
+        events={events}
+        streamState={streamState}
+      />
 
       <JobArtifactsList
         resetKey={job.job_id}

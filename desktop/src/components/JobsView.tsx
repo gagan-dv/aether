@@ -6,15 +6,12 @@ import {
   TerminalSquare,
 } from 'lucide-react';
 import { useClusterSync } from '../context/ClusterSyncContext';
-import { api } from '../services/api';
-import { JOB_LIFECYCLE_EVENT_TYPES } from '../services/jobsApi';
+import { jobsApi } from '../services/jobsApi';
 import type { JobArtifact, JobDetail, User } from '../types/aether';
 import { JOB_STATUS_META, formatRelativeTime } from '../utils/format';
 import { trackCardSpotlight } from '../utils/spotlight';
 import { JobDetailPanel } from './JobDetailPanel';
 import { SubmitJobModal } from './SubmitJobModal';
-
-export { JOB_LIFECYCLE_EVENT_TYPES };
 
 interface JobsViewProps {
   user: User;
@@ -136,7 +133,7 @@ export function JobsView({
 
   async function handleDownloadArtifact(artifact: JobArtifact, signal?: AbortSignal) {
     if (!artifact.download_url) return;
-    await api.downloadJobArtifact(artifact.download_url, artifact.artifact_name, signal);
+    await jobsApi.downloadJobArtifact(artifact.download_url, artifact.artifact_name, signal);
   }
 
   function handleJobCreated(created: JobDetail) {

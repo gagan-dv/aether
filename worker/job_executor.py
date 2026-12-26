@@ -1,7 +1,8 @@
-"""Per-job execution lifecycle: archive staging, AST filter, container run, and event streaming."""
+"""Per-job execution lifecycle: download, handoff to ContainerJobRunner, events, and uploads."""
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 import logging
 from pathlib import Path
@@ -9,7 +10,7 @@ import tarfile
 import tempfile
 import threading
 import time
-from typing import TYPE_CHECKING, Literal
+from typing import Literal, Protocol, TypedDict
 import zipfile
 import zlib
 
@@ -17,27 +18,35 @@ from docker.errors import DockerException
 import httpx
 
 from api_client import (
+    ClaimedJob,
     TokenManager,
     WorkerControlPlaneClient,
     download_and_verify_archive,
     upload_file_to_presigned_url,
 )
-from gpu_probe import GpuProbeError
+from gpu_probe import GpuProbeError, GpuProbeResult, probe_gpus
 from runner import (
     ContainerJobRunner,
     InsufficientVramError,
     JobRunConfig,
+    OutputArtifact,
     RequirementsValidationError,
     RunnerConfig,
     RunnerError,
+    SafetyViolationError,
     UnsafeArchiveError,
     is_checkpoint_artifact_path,
-    safe_extract_archive,
 )
-from safety import scan_directory
 
-if TYPE_CHECKING:
-    from agent import WorkerConfig
+
+class JobExecutionConfig(Protocol):
+    """Minimal structural config interface required by execute_claimed_job."""
+
+    api_url: str
+    event_flush_interval_seconds: float
+    runner_config: RunnerConfig
+    ddp_interface: str | None
+    advertised_host: str
 
 logger = logging.getLogger("aether.worker.executor")
 MAX_EVENT_BUFFER = 5_000
@@ -217,6 +226,16 @@ class JobEventStream:
                 return
 
 
+class UploadedArtifact(TypedDict):
+    """Control-plane artifact descriptor produced after uploading to RustFS."""
+
+    artifact_name: str
+    artifact_type: Literal["output_artifact", "checkpoint"]
+    storage_key: str
+    file_hash: str
+    size_bytes: int
+
+
 @dataclass(slots=True)
 class _ExecutionState:
     t_download: float = 0.0
@@ -224,91 +243,153 @@ class _ExecutionState:
     t_train: float = 0.0
     t_upload: float = 0.0
     completed_reported: bool = False
-    uploaded_artifacts: list[dict[str, object]] = field(default_factory=list)
+    uploaded_artifacts: list[UploadedArtifact] = field(default_factory=list)
 
 
-def _extract_ddp_params(
-    claim_data: dict[str, object],
-    job: dict[str, object],
-) -> tuple[Literal["single", "distributed"], int, int, str | None, int | None, Literal["auto", "nccl", "gloo"]]:
-    raw_mode = str(claim_data.get("training_mode") or job.get("training_mode") or "single")
-    training_mode: Literal["single", "distributed"] = (
-        "distributed" if raw_mode == "distributed" else "single"
+def _download_verified_stage_file(
+    download_url: str,
+    expected_sha256: str,
+    target_path: Path,
+    *,
+    label: str,
+    controller: ActiveJobController,
+    shutdown_event: threading.Event,
+    events: JobEventStream,
+    s3_client: httpx.Client,
+) -> tuple[Literal["ok", "cancelled", "failed"], float, str | None]:
+    """Download and SHA-256-verify a staged archive or checkpoint with cancel handling."""
+    start = time.monotonic()
+    try:
+        download_and_verify_archive(
+            download_url,
+            expected_sha256,
+            target_path,
+            stop_check=lambda: controller.remote_stop_event.is_set() or shutdown_event.is_set(),
+            s3_client=s3_client,
+        )
+        return "ok", time.monotonic() - start, None
+    except Exception as exc:  # noqa: BLE001
+        is_cancel = controller.remote_stop_event.is_set() or shutdown_event.is_set()
+        events.enqueue(
+            "job_stopped" if is_cancel else "download_failed",
+            f"{label} download interrupted: {exc}",
+        )
+        return ("cancelled" if is_cancel else "failed"), time.monotonic() - start, str(exc)
+
+
+def _presign_and_upload_one(
+    api: WorkerControlPlaneClient,
+    s3_client: httpx.Client,
+    artifact: OutputArtifact,
+    *,
+    job_id: str,
+    worker_id: str,
+    output_dir: Path,
+    artifact_type: Literal["output_artifact", "checkpoint"],
+) -> UploadedArtifact:
+    rel_path = artifact.relative_path
+    storage_key, upload_url = api.presign_output_artifact(job_id, worker_id, rel_path)
+    upload_file_to_presigned_url(upload_url, output_dir / rel_path, s3_client=s3_client)
+    return UploadedArtifact(
+        artifact_name=rel_path,
+        artifact_type=artifact_type,
+        storage_key=storage_key,
+        file_hash=artifact.sha256,
+        size_bytes=artifact.size_bytes,
     )
-    assignment = job.get("worker_assignment") if isinstance(job.get("worker_assignment"), dict) else {}
-    raw_rank = claim_data.get("worker_rank")
-    if raw_rank is None:
-        raw_rank = job.get("worker_rank")
-    if raw_rank is None:
-        raw_rank = assignment.get("worker_rank", 0)
-    worker_rank = int(raw_rank)
 
-    raw_world_size = claim_data.get("world_size")
-    if raw_world_size is None:
-        raw_world_size = job.get("world_size", 1)
-    world_size = int(raw_world_size)
 
-    raw_addr = claim_data.get("master_addr") or job.get("master_addr")
-    master_addr = str(raw_addr).strip() if raw_addr else None
-    raw_port = claim_data.get("master_port") or job.get("master_port")
-    master_port = int(raw_port) if isinstance(raw_port, (int, float)) else None
+def _upload_completed_outputs(
+    api: WorkerControlPlaneClient,
+    s3_client: httpx.Client,
+    artifacts: Sequence[OutputArtifact],
+    *,
+    job_id: str,
+    worker_id: str,
+    output_dir: Path,
+    controller: ActiveJobController,
+    shutdown_event: threading.Event,
+    events: JobEventStream,
+) -> tuple[list[UploadedArtifact], float, str | None]:
+    """Fail-fast upload of completed job outputs, halting immediately on cancellation."""
+    start = time.monotonic()
+    uploaded: list[UploadedArtifact] = []
+    for artifact in artifacts:
+        if controller.remote_stop_event.is_set() or shutdown_event.is_set():
+            break
+        artifact_type: Literal["output_artifact", "checkpoint"] = (
+            "checkpoint" if is_checkpoint_artifact_path(artifact.relative_path) else "output_artifact"
+        )
+        try:
+            uploaded.append(
+                _presign_and_upload_one(
+                    api,
+                    s3_client,
+                    artifact,
+                    job_id=job_id,
+                    worker_id=worker_id,
+                    output_dir=output_dir,
+                    artifact_type=artifact_type,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            events.enqueue("upload_failed", f"Output artifact upload failed: {exc}")
+            return uploaded, time.monotonic() - start, str(exc)
+    return uploaded, time.monotonic() - start, None
 
-    raw_backend = str(claim_data.get("ddp_backend") or job.get("ddp_backend") or "auto")
-    ddp_backend: Literal["auto", "nccl", "gloo"] = (
-        raw_backend if raw_backend in {"auto", "nccl", "gloo"} else "auto"  # type: ignore[assignment]
-    )
-    return training_mode, worker_rank, world_size, master_addr, master_port, ddp_backend
+
+def _preserve_failure_checkpoints(
+    api: WorkerControlPlaneClient,
+    s3_client: httpx.Client,
+    artifacts: Sequence[OutputArtifact],
+    *,
+    job_id: str,
+    worker_id: str,
+    output_dir: Path,
+    events: JobEventStream,
+) -> tuple[list[UploadedArtifact], float]:
+    """Best-effort checkpoint preservation after job failure so retries can resume."""
+    start = time.monotonic()
+    uploaded: list[UploadedArtifact] = []
+    for artifact in artifacts:
+        try:
+            uploaded.append(
+                _presign_and_upload_one(
+                    api,
+                    s3_client,
+                    artifact,
+                    job_id=job_id,
+                    worker_id=worker_id,
+                    output_dir=output_dir,
+                    artifact_type="checkpoint",
+                )
+            )
+            events.enqueue("setup", f"Preserved checkpoint '{artifact.relative_path}' after job failure.")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Failed preserving checkpoint '%s' for job %s: %s",
+                artifact.relative_path,
+                job_id,
+                exc,
+            )
+    return uploaded, time.monotonic() - start
 
 
 def execute_claimed_job(
-    config: WorkerConfig,
+    config: JobExecutionConfig,
     token_mgr: TokenManager,
     worker_id: str,
-    claim_data: dict[str, object],
+    claimed: ClaimedJob,
     controller: ActiveJobController,
     shutdown_event: threading.Event,
+    *,
+    gpu_probe: Callable[[], GpuProbeResult] = probe_gpus,
 ) -> None:
-    """Download input archive, validate safety, run GPU container, upload outputs, and complete job."""
-    job = claim_data["job"]
-    assert isinstance(job, dict)
-    job_id = str(job["job_id"])
-    entry_file = str(job["entry_file"])
-    raw_req = job.get("requirements_file")
-    requirements_file = raw_req.strip() if isinstance(raw_req, str) and raw_req.strip() else None
-    archive_filename = Path(str(claim_data.get("archive_filename") or "input.zip")).name or "input.zip"
-    input_download_url = str(claim_data["input_download_url"])
-    input_sha256 = str(claim_data["input_sha256"])
-    resume_download_url = (
-        str(claim_data["resume_download_url"])
-        if claim_data.get("resume_download_url")
-        else None
-    )
-    resume_sha256 = str(claim_data["resume_sha256"]) if claim_data.get("resume_sha256") else None
-    resume_filename = (
-        Path(str(claim_data.get("resume_filename") or "checkpoint_latest.pt")).name
-        or "checkpoint_latest.pt"
-    )
-
-    training_mode, worker_rank, world_size, master_addr, master_port, ddp_backend = _extract_ddp_params(
-        claim_data, job
-    )
-    job_config = job.get("configuration")
-    min_vram_mb = (
-        int(job_config.get("min_vram_mb", 0))
-        if isinstance(job_config, dict) and isinstance(job_config.get("min_vram_mb"), (int, float))
-        else 0
-    )
-    timeout_seconds = (
-        float(job_config["timeout_seconds"])
-        if isinstance(job_config, dict) and isinstance(job_config.get("timeout_seconds"), (int, float))
-        else None
-    )
-
+    """Download input archive, run ContainerJobRunner (single owner for extract/scan/cleanup), upload outputs."""
+    job_id = claimed.job_id
     stage_root = Path(tempfile.mkdtemp(prefix=f"aether-exec-{job_id[:8]}-"))
-    archive_path = stage_root / archive_filename
-    extract_dir = stage_root / "input"
+    archive_path = stage_root / claimed.archive_filename
     output_dir = stage_root / "output"
-    extract_dir.mkdir(parents=True, exist_ok=True)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     events = JobEventStream(
@@ -328,7 +409,7 @@ def execute_claimed_job(
         status: str,
         error_message: str | None,
         oom: bool = False,
-        artifacts: list[dict[str, object]] | None = None,
+        artifacts: Sequence[UploadedArtifact] | None = None,
         join_timeout: float = 3.0,
     ) -> None:
         if state.completed_reported:
@@ -345,7 +426,7 @@ def execute_claimed_job(
             t_upload=state.t_upload,
             cuda_oom_detected=oom,
             error_message=error_message,
-            artifacts=artifacts,
+            artifacts=[dict(item) for item in artifacts] if artifacts is not None else None,
         )
 
     with (
@@ -354,34 +435,18 @@ def execute_claimed_job(
     ):
         events.start()
         try:
-            dl_start = time.monotonic()
-            try:
-                download_and_verify_archive(
-                    input_download_url,
-                    input_sha256,
-                    archive_path,
-                    stop_check=lambda: controller.remote_stop_event.is_set() or shutdown_event.is_set(),
-                )
-            except Exception as exc:
-                state.t_download = time.monotonic() - dl_start
-                is_cancel = controller.remote_stop_event.is_set() or shutdown_event.is_set()
-                events.enqueue("job_stopped" if is_cancel else "download_failed", f"Input archive download interrupted: {exc}")
-                _finalize(api, status="stopped" if is_cancel else "failed", error_message=str(exc))
-                return
-            state.t_download = time.monotonic() - dl_start
-
-            try:
-                safe_extract_archive(archive_path, extract_dir)
-                scan_result = scan_directory(extract_dir)
-            except (UnsafeArchiveError, zipfile.BadZipFile, tarfile.TarError, EOFError, zlib.error, OSError, RecursionError) as exc:
-                events.enqueue("preflight_failed", f"Invalid or unsafe archive rejected: {exc}")
-                _finalize(api, status="failed", error_message=str(exc))
-                return
-
-            if not scan_result.passed:
-                for violation in scan_result.violations[:25]:
-                    events.enqueue("preflight_failed", f"{violation.file_path}:{violation.line} [{violation.rule}] {violation.message}")
-                _finalize(api, status="failed", error_message=f"Pre-flight AST check flagged {len(scan_result.violations)} violation(s).")
+            dl_status, state.t_download, dl_err = _download_verified_stage_file(
+                claimed.input_download_url,
+                claimed.input_sha256,
+                archive_path,
+                label="Input archive",
+                controller=controller,
+                shutdown_event=shutdown_event,
+                events=events,
+                s3_client=s3_client,
+            )
+            if dl_status != "ok":
+                _finalize(api, status="stopped" if dl_status == "cancelled" else "failed", error_message=dl_err)
                 return
 
             if controller.remote_stop_event.is_set() or shutdown_event.is_set():
@@ -389,47 +454,49 @@ def execute_claimed_job(
                 return
 
             resume_path: Path | None = None
-            if resume_download_url and resume_sha256:
+            if claimed.resume_download_url and claimed.resume_sha256:
                 resume_dir = stage_root / "resume"
                 resume_dir.mkdir(parents=True, exist_ok=True)
-                resume_path = resume_dir / resume_filename
-                try:
-                    download_and_verify_archive(
-                        resume_download_url,
-                        resume_sha256,
-                        resume_path,
-                        stop_check=lambda: controller.remote_stop_event.is_set() or shutdown_event.is_set(),
+                resume_path = resume_dir / claimed.resume_filename
+                resume_status, _resume_elapsed, resume_err = _download_verified_stage_file(
+                    claimed.resume_download_url,
+                    claimed.resume_sha256,
+                    resume_path,
+                    label="Resume checkpoint",
+                    controller=controller,
+                    shutdown_event=shutdown_event,
+                    events=events,
+                    s3_client=s3_client,
+                )
+                if resume_status != "ok":
+                    _finalize(
+                        api,
+                        status="stopped" if resume_status == "cancelled" else "failed",
+                        error_message=resume_err,
                     )
-                    events.enqueue("setup", f"Downloaded resume checkpoint '{resume_filename}'.")
-                except Exception as exc:
-                    is_cancel = controller.remote_stop_event.is_set() or shutdown_event.is_set()
-                    events.enqueue(
-                        "job_stopped" if is_cancel else "download_failed",
-                        f"Resume checkpoint download failed: {exc}",
-                    )
-                    _finalize(api, status="stopped" if is_cancel else "failed", error_message=str(exc))
                     return
+                events.enqueue("setup", f"Downloaded resume checkpoint '{claimed.resume_filename}'.")
 
             try:
-                runner = ContainerJobRunner(config=config.runner_config)
+                runner = ContainerJobRunner(config=config.runner_config, gpu_probe=gpu_probe)
                 controller.set_runner(runner, job_id=job_id)
                 run_result = runner.run(
                     JobRunConfig(
                         job_id=job_id,
-                        entry_file=entry_file,
-                        source_dir=extract_dir,
+                        entry_file=claimed.entry_file,
+                        archive_path=archive_path,
                         output_dir=output_dir,
-                        min_vram_mb=min_vram_mb,
-                        timeout_seconds=timeout_seconds,
-                        run_safety_scan=False,
+                        min_vram_mb=claimed.min_vram_mb,
+                        timeout_seconds=claimed.timeout_seconds,
+                        run_safety_scan=True,
                         worker_id=worker_id,
-                        requirements_file=requirements_file,
-                        training_mode=training_mode,
-                        worker_rank=worker_rank,
-                        world_size=world_size,
-                        master_addr=master_addr,
-                        master_port=master_port,
-                        ddp_backend=ddp_backend,
+                        requirements_file=claimed.requirements_file,
+                        training_mode=claimed.training_mode,
+                        worker_rank=claimed.worker_rank,
+                        world_size=claimed.world_size,
+                        master_addr=claimed.master_addr,
+                        master_port=claimed.master_port,
+                        ddp_backend=claimed.ddp_backend,
                         ddp_interface=config.ddp_interface,
                         advertise_host=config.advertised_host,
                         resume_file=resume_path,
@@ -437,8 +504,28 @@ def execute_claimed_job(
                     on_log=lambda line: events.enqueue("log", line),
                     on_setup_log=lambda line: events.enqueue("setup", line),
                 )
-            except RequirementsValidationError as exc:
-                events.enqueue("preflight_failed", str(exc))
+            except SafetyViolationError as exc:
+                for violation in exc.scan_result.violations[:25]:
+                    events.enqueue(
+                        "preflight_failed",
+                        f"{violation.file_path}:{violation.line} [{violation.rule}] {violation.message}",
+                    )
+                _finalize(
+                    api,
+                    status="failed",
+                    error_message=f"Pre-flight AST check flagged {len(exc.scan_result.violations)} violation(s).",
+                )
+                return
+            except (
+                UnsafeArchiveError,
+                RequirementsValidationError,
+                zipfile.BadZipFile,
+                tarfile.TarError,
+                EOFError,
+                zlib.error,
+                RecursionError,
+            ) as exc:
+                events.enqueue("preflight_failed", f"Invalid or unsafe archive rejected: {exc}")
                 _finalize(api, status="stopped" if controller.remote_stop_event.is_set() else "failed", error_message=str(exc))
                 return
             except (RunnerError, InsufficientVramError, GpuProbeError, DockerException, OSError) as exc:
@@ -450,7 +537,7 @@ def execute_claimed_job(
 
             state.t_setup = run_result.timings.t_setup
             state.t_train = run_result.timings.t_train
-            is_rank0_uploader = (training_mode != "distributed") or (worker_rank == 0)
+            is_rank0_uploader = (claimed.training_mode != "distributed") or (claimed.worker_rank == 0)
 
             if controller.remote_stop_event.is_set() or run_result.status == "cancelled":
                 final_status, final_error = "stopped", "Job cancelled by kill-switch."
@@ -458,62 +545,40 @@ def execute_claimed_job(
                 if not is_rank0_uploader:
                     final_status, final_error = "completed", None
                 else:
-                    upload_start = time.monotonic()
-                    try:
-                        for artifact in run_result.artifacts:
-                            if controller.remote_stop_event.is_set() or shutdown_event.is_set():
-                                break
-                            storage_key, upload_url = api.presign_output_artifact(job_id, worker_id, artifact.relative_path)
-                            upload_file_to_presigned_url(upload_url, output_dir / artifact.relative_path, s3_client=s3_client)
-                            state.uploaded_artifacts.append(
-                                {
-                                    "artifact_name": artifact.relative_path,
-                                    "artifact_type": (
-                                        "checkpoint"
-                                        if is_checkpoint_artifact_path(artifact.relative_path)
-                                        else "output_artifact"
-                                    ),
-                                    "storage_key": storage_key,
-                                    "file_hash": artifact.sha256,
-                                    "size_bytes": artifact.size_bytes,
-                                }
-                            )
-                    except Exception as exc:
-                        state.t_upload = time.monotonic() - upload_start
-                        events.enqueue("upload_failed", f"Output artifact upload failed: {exc}")
-                        final_status, final_error = "failed", str(exc)
+                    state.uploaded_artifacts, state.t_upload, upload_err = _upload_completed_outputs(
+                        api,
+                        s3_client,
+                        run_result.artifacts,
+                        job_id=job_id,
+                        worker_id=worker_id,
+                        output_dir=output_dir,
+                        controller=controller,
+                        shutdown_event=shutdown_event,
+                        events=events,
+                    )
+                    if upload_err is not None:
+                        final_status, final_error = "failed", upload_err
+                    elif controller.remote_stop_event.is_set() or shutdown_event.is_set():
+                        final_status, final_error = "stopped", "Job cancelled during output upload."
                     else:
-                        state.t_upload = time.monotonic() - upload_start
-                        if controller.remote_stop_event.is_set() or shutdown_event.is_set():
-                            final_status, final_error = "stopped", "Job cancelled during output upload."
-                        else:
-                            final_status, final_error = "completed", None
+                        final_status, final_error = "completed", None
             else:
                 final_status, final_error = "failed", run_result.error_message
                 if is_rank0_uploader and run_result.checkpoint_artifacts:
-                    upload_start = time.monotonic()
-                    for artifact in run_result.checkpoint_artifacts:
-                        try:
-                            storage_key, upload_url = api.presign_output_artifact(job_id, worker_id, artifact.relative_path)
-                            upload_file_to_presigned_url(upload_url, output_dir / artifact.relative_path, s3_client=s3_client)
-                            state.uploaded_artifacts.append(
-                                {
-                                    "artifact_name": artifact.relative_path,
-                                    "artifact_type": "checkpoint",
-                                    "storage_key": storage_key,
-                                    "file_hash": artifact.sha256,
-                                    "size_bytes": artifact.size_bytes,
-                                }
-                            )
-                            events.enqueue("setup", f"Preserved checkpoint '{artifact.relative_path}' after job failure.")
-                        except Exception as exc:  # noqa: BLE001
-                            logger.warning("Failed preserving checkpoint '%s' for job %s: %s", artifact.relative_path, job_id, exc)
-                    state.t_upload = time.monotonic() - upload_start
+                    state.uploaded_artifacts, state.t_upload = _preserve_failure_checkpoints(
+                        api,
+                        s3_client,
+                        run_result.checkpoint_artifacts,
+                        job_id=job_id,
+                        worker_id=worker_id,
+                        output_dir=output_dir,
+                        events=events,
+                    )
 
             uploaded_to_report = (
                 state.uploaded_artifacts
                 if final_status == "completed"
-                else [a for a in state.uploaded_artifacts if a.get("artifact_type") == "checkpoint"]
+                else [a for a in state.uploaded_artifacts if a["artifact_type"] == "checkpoint"]
             )
             _finalize(
                 api,

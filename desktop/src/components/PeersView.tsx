@@ -1,44 +1,37 @@
-import { useRef, useState, type FormEvent } from 'react';
+import { useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
-  Check,
-  Clock,
-  Inbox,
   Loader2,
   Play,
   Radio,
   RefreshCw,
-  Search,
-  UserPlus,
   Users,
-  X,
 } from 'lucide-react';
 import { useClusterSync } from '../context/ClusterSyncContext';
-import { ApiError, api } from '../services/api';
+import { getErrorMessage } from '../services/apiClient';
+import { authAndPeersApi } from '../services/authAndPeersApi';
+import { workersApi } from '../services/workersApi';
 import type {
   PeerLookupResult,
   PeerNetworkClass,
   PeerReachabilityResult,
   User,
 } from '../types/aether';
-import {
-  buildHardwarePills,
-  formatRelativeTime,
-  formatVramMb,
-} from '../utils/format';
+import { formatVramGb } from '../utils/domainPolicy';
+import { buildHardwarePills, formatVramMb } from '../utils/format';
 import { resolvePeerStatus, selectFriendPeerGpu } from '../utils/peerStatus';
 import { trackCardSpotlight } from '../utils/spotlight';
+import {
+  clearLookupFriendship,
+  createPeerLookupController,
+  probePeerReachability,
+} from '../workflows/peersWorkflow';
 import { PeerStatusBadge } from './PeerStatusBadge';
+import { PeersSidePanels } from './PeersSidePanels';
 
 interface PeersViewProps {
   user: User;
   onSubmitJobToWorker?: (workerId: string) => void;
-}
-
-const AETHER_ID_REGEX = /^AETH-[A-Z0-9]{4}-[A-Z0-9]{4}$/;
-
-function getErrorMessage(error: unknown, fallback: string): string {
-  return error instanceof ApiError ? error.message : fallback;
 }
 
 const NETWORK_CLASS_LABEL: Record<PeerNetworkClass, string> = {
@@ -47,24 +40,11 @@ const NETWORK_CLASS_LABEL: Record<PeerNetworkClass, string> = {
   wan: 'Direct WAN',
 };
 
-function clearLookupFriendship(prev: PeerLookupResult): PeerLookupResult {
-  return {
-    ...prev,
-    relationship_status: 'none',
-    friendship_id: null,
-  };
-}
-
 function getPeerInitials(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
   if (parts.length === 0) return '??';
   if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
   return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
-}
-
-function formatVramGb(mb: number): string {
-  const gb = mb / 1024;
-  return Number.isInteger(gb) ? `${gb} GB` : `${gb.toFixed(1)} GB`;
 }
 
 export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
@@ -92,7 +72,10 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
   >({});
   const [probingWorkerIds, setProbingWorkerIds] = useState<Record<string, boolean>>({});
 
-  const lookupSeqRef = useRef(0);
+  const lookupController = useMemo(
+    () => createPeerLookupController(authAndPeersApi),
+    [],
+  );
   const lookupBusyRef = useRef(false);
   const inFlightIdsRef = useRef<Set<string>>(new Set());
 
@@ -125,38 +108,19 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
     event.preventDefault();
     if (isSearching || lookupActionBusy) return;
 
-    const seq = ++lookupSeqRef.current;
     setLookupError(null);
     setLookupActionError(null);
-
-    const candidate = lookupInput.trim().toUpperCase();
-    if (!AETHER_ID_REGEX.test(candidate)) {
-      setLookupResult(null);
-      setLookupError('Enter a valid Aether ID (format: AETH-XXXX-XXXX).');
-      return;
-    }
-
-    if (candidate === user.aether_id.toUpperCase()) {
-      setLookupResult(null);
-      setLookupError('That is your own Aether ID.');
-      return;
-    }
-
     setIsSearching(true);
-    try {
-      const result = await api.lookupPeerByAetherId(candidate);
-      if (seq !== lookupSeqRef.current) return;
-      setLookupResult(result);
-    } catch (error) {
-      if (seq !== lookupSeqRef.current) return;
+    const outcome = await lookupController.lookup(lookupInput, user.aether_id);
+    if (outcome.kind === 'stale') {
+      return;
+    }
+    setIsSearching(false);
+    if (outcome.kind === 'ok') {
+      setLookupResult(outcome.result);
+    } else {
       setLookupResult(null);
-      setLookupError(
-        getErrorMessage(error, 'Lookup failed. Check backend connectivity.'),
-      );
-    } finally {
-      if (seq === lookupSeqRef.current) {
-        setIsSearching(false);
-      }
+      setLookupError(outcome.error);
     }
   }
 
@@ -168,7 +132,7 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
     setLookupActionError(null);
     setLookupActionBusy(true);
     try {
-      const created = await api.sendFriendRequest(targetAetherId);
+      const created = await authAndPeersApi.sendFriendRequest(targetAetherId);
       setLookupResult((prev) =>
         prev && prev.peer.aether_id === targetAetherId
           ? {
@@ -208,7 +172,7 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
     setLookupActionBusy(true);
     setItemBusy(targetFriendshipId, true);
     try {
-      await api.acceptFriendRequest(targetFriendshipId);
+      await authAndPeersApi.acceptFriendRequest(targetFriendshipId);
       setLookupResult((prev) =>
         prev &&
         prev.peer.aether_id === targetAetherId &&
@@ -252,62 +216,12 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
     }
   }
 
-  function handleAcceptIncoming(friendshipId: string) {
-    return runFriendshipRowAction(
-      friendshipId,
-      'Unable to accept request.',
-      () => api.acceptFriendRequest(friendshipId).then(() => undefined),
-      (prev) => ({ ...prev, relationship_status: 'friends' }),
-    );
-  }
-
-  function handleRejectIncoming(friendshipId: string) {
-    return runFriendshipRowAction(
-      friendshipId,
-      'Unable to reject request.',
-      () => api.rejectFriendRequest(friendshipId),
-      clearLookupFriendship,
-    );
-  }
-
-  function handleCancelOutgoing(friendshipId: string) {
-    return runFriendshipRowAction(
-      friendshipId,
-      'Unable to cancel request.',
-      () => api.cancelFriendRequest(friendshipId),
-      clearLookupFriendship,
-    );
-  }
-
-  function handleConfirmUnfriend(friendshipId: string) {
-    return runFriendshipRowAction(
-      friendshipId,
-      'Unable to remove friend.',
-      () => api.unfriend(friendshipId),
-      clearLookupFriendship,
-      () => setConfirmUnfriendId(null),
-    );
-  }
-
   async function handleTestReachability(workerId: string) {
     if (probingWorkerIds[workerId]) return;
     setProbingWorkerIds((prev) => ({ ...prev, [workerId]: true }));
     try {
-      const result = await api.checkPeerReachability(workerId);
+      const result = await probePeerReachability(workersApi, workerId);
       setReachabilityByWorker((prev) => ({ ...prev, [workerId]: result }));
-    } catch {
-      setReachabilityByWorker((prev) => ({
-        ...prev,
-        [workerId]: {
-          worker_id: workerId,
-          advertised_host: null,
-          listen_port: null,
-          network_class: 'lan',
-          reachable: false,
-          latency_ms: null,
-          probe_mode: 'unreachable',
-        },
-      }));
     } finally {
       setProbingWorkerIds((prev) => {
         const next = { ...prev };
@@ -323,85 +237,14 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
   const pendingTotal = incoming.length + outgoing.length;
   const isInitialLoadError = Boolean(!snapshot && loadError && !isLoading);
   const inlineBannerError = actionError ?? (snapshot ? loadError : null);
-  const lookupErrorMessage = lookupError ?? lookupActionError ?? '';
-  const lookupErrorId = 'peer-lookup-error';
 
   let metaDotClass = 'meta-dot is-paused';
-  if (isInitialLoadError) {
-    metaDotClass = 'meta-dot is-error';
-  } else if (friends.length > 0) {
-    metaDotClass = 'meta-dot';
-  }
+  if (isInitialLoadError) metaDotClass = 'meta-dot is-error';
+  else if (friends.length > 0) metaDotClass = 'meta-dot';
 
   let metaLabel = 'Loading peer mesh...';
-  if (snapshot) {
-    metaLabel = `${friends.length} trusted · ${pendingTotal} pending`;
-  } else if (isInitialLoadError) {
-    metaLabel = 'Peer sync failed';
-  }
-
-  function renderLookupAction(result: PeerLookupResult) {
-    if (result.relationship_status === 'none') {
-      return (
-        <button
-          type="button"
-          className="btn-primary lookup-action-btn"
-          disabled={lookupActionBusy}
-          onClick={() => void handleLookupSendRequest()}
-        >
-          {lookupActionBusy ? (
-            <>
-              <Loader2 size={14} className="spin" aria-hidden="true" />
-              <span>Sending...</span>
-            </>
-          ) : (
-            <>
-              <UserPlus size={14} strokeWidth={2} aria-hidden="true" />
-              <span>Send Request</span>
-            </>
-          )}
-        </button>
-      );
-    }
-
-    if (result.relationship_status === 'incoming_pending') {
-      const rowBusy = Boolean(result.friendship_id && busyIds[result.friendship_id]);
-      return (
-        <button
-          type="button"
-          className="btn-sage lookup-action-btn"
-          disabled={lookupActionBusy || rowBusy}
-          onClick={() => void handleLookupAcceptIncoming()}
-        >
-          {lookupActionBusy ? (
-            <>
-              <Loader2 size={14} className="spin" aria-hidden="true" />
-              <span>Accepting...</span>
-            </>
-          ) : (
-            <>
-              <Check size={14} strokeWidth={2} aria-hidden="true" />
-              <span>Accept Incoming</span>
-            </>
-          )}
-        </button>
-      );
-    }
-
-    if (result.relationship_status === 'outgoing_pending') {
-      return (
-        <span className="status-badge is-amber lookup-status-pill">
-          Request Pending
-        </span>
-      );
-    }
-
-    return (
-      <span className="status-badge is-sage lookup-status-pill">
-        Already Friends
-      </span>
-    );
-  }
+  if (snapshot) metaLabel = `${friends.length} trusted · ${pendingTotal} pending`;
+  else if (isInitialLoadError) metaLabel = 'Peer sync failed';
 
   return (
     <main className="main-workspace view-enter">
@@ -628,7 +471,13 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
                                 className="btn-danger-solid"
                                 disabled={isBusy}
                                 onClick={() =>
-                                  void handleConfirmUnfriend(friend.friendship_id)
+                                  void runFriendshipRowAction(
+                                    friend.friendship_id,
+                                    'Unable to remove friend.',
+                                    () => authAndPeersApi.unfriend(friend.friendship_id),
+                                    clearLookupFriendship,
+                                    () => setConfirmUnfriendId(null),
+                                  )
                                 }
                               >
                                 {isBusy ? 'Removing...' : 'Confirm'}
@@ -676,9 +525,7 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
                                 type="button"
                                 className="btn-ghost-sm peer-unfriend-btn"
                                 disabled={isBusy}
-                                onClick={() =>
-                                  setConfirmUnfriendId(friend.friendship_id)
-                                }
+                                onClick={() => setConfirmUnfriendId(friend.friendship_id)}
                               >
                                 Unfriend
                               </button>
@@ -693,214 +540,45 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
             </div>
           </section>
 
-          <div className="peers-side-column">
-            <section
-              className="lookup-card bento-card"
-              onMouseMove={trackCardSpotlight}
-              aria-label="Exact Aether ID lookup"
-            >
-              <div className="lookup-header">
-                <h2 className="panel-title">Add Peer</h2>
-                <p className="lookup-help-text">
-                  Search by exact Aether ID to connect a trusted peer node.
-                </p>
-              </div>
-
-              <form
-                className="lookup-form"
-                onSubmit={(e) => void handleLookupSubmit(e)}
-                noValidate
-              >
-                <div
-                  className={`lookup-command-shell${
-                    lookupError || lookupActionError ? ' has-error' : ''
-                  }`}
-                >
-                  <Search
-                    size={16}
-                    strokeWidth={1.75}
-                    className="lookup-command-icon"
-                    aria-hidden="true"
-                  />
-                  <input
-                    type="text"
-                    value={lookupInput}
-                    onChange={(e) => handleLookupChange(e.target.value)}
-                    placeholder="Enter Aether ID (AETH-XXXX-XXXX)"
-                    aria-label="Lookup peer by Aether ID"
-                    aria-invalid={Boolean(lookupError)}
-                    aria-describedby={lookupErrorMessage ? lookupErrorId : undefined}
-                    disabled={isSearching || lookupActionBusy}
-                    className="lookup-command-input mono-data"
-                  />
-                </div>
-                <button
-                  type="submit"
-                  className="btn-primary lookup-submit-btn"
-                  disabled={isSearching || lookupActionBusy}
-                >
-                  {isSearching ? (
-                    <>
-                      <Loader2 size={14} className="spin" aria-hidden="true" />
-                      <span>Searching...</span>
-                    </>
-                  ) : (
-                    <>
-                      <Search size={14} strokeWidth={2} aria-hidden="true" />
-                      <span>Search</span>
-                    </>
-                  )}
-                </button>
-              </form>
-
-              <div id={lookupErrorId} className="field-error-slot" role="alert">
-                {lookupErrorMessage}
-              </div>
-
-              {lookupResult ? (
-                <div className="lookup-result" aria-live="polite">
-                  <div className="lookup-peer-meta">
-                    <span className="lookup-peer-name">{lookupResult.peer.name}</span>
-                    <span className="lookup-peer-sub">
-                      <span className="mono-data">{lookupResult.peer.aether_id}</span>
-                      <span>·</span>
-                      <span>{lookupResult.peer.node_label}</span>
-                    </span>
-                  </div>
-
-                  <div className="lookup-peer-action">
-                    {renderLookupAction(lookupResult)}
-                  </div>
-                </div>
-              ) : null}
-            </section>
-
-            <section
-              className={`panel-card bento-card peers-requests-card${
-                incoming.length > 0 ? ' is-wash-amber' : ''
-              }`}
-              onMouseMove={trackCardSpotlight}
-              aria-label="Incoming friend requests"
-            >
-              <div className="panel-header">
-                <div className="panel-title-group">
-                  <h2 className="panel-title">Incoming Requests</h2>
-                  <span className="panel-count mono-data">{incoming.length}</span>
-                </div>
-              </div>
-
-              <div className="panel-body">
-                {incoming.length === 0 ? (
-                  <div className="empty-state">
-                    <div className="empty-icon-frame">
-                      <Inbox size={17} strokeWidth={1.75} aria-hidden="true" />
-                    </div>
-                    <p className="empty-title">No incoming requests</p>
-                  </div>
-                ) : (
-                  <div className="peer-list">
-                    {incoming.map((req) => {
-                      const isBusy = Boolean(busyIds[req.friendship_id]);
-                      return (
-                        <div key={req.friendship_id} className="request-row">
-                          <div className="request-row-meta">
-                            <span className="cell-primary">{req.name}</span>
-                            <div className="request-row-sub">
-                              <span className="mono-data">{req.aether_id}</span>
-                              <span>·</span>
-                              <span className="mono-data">
-                                {formatRelativeTime(req.created_at)}
-                              </span>
-                            </div>
-                          </div>
-
-                          <div className="request-row-actions">
-                            <button
-                              type="button"
-                              className="btn-sage-sm"
-                              disabled={isBusy}
-                              onClick={() =>
-                                void handleAcceptIncoming(req.friendship_id)
-                              }
-                            >
-                              <Check size={13} strokeWidth={2} aria-hidden="true" />
-                              <span>Accept</span>
-                            </button>
-                            <button
-                              type="button"
-                              className="btn-danger-ghost"
-                              disabled={isBusy}
-                              onClick={() =>
-                                void handleRejectIncoming(req.friendship_id)
-                              }
-                            >
-                              <X size={13} strokeWidth={2} aria-hidden="true" />
-                              <span>Reject</span>
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            </section>
-
-            <section
-              className="panel-card bento-card outgoing-card"
-              onMouseMove={trackCardSpotlight}
-              aria-label="Outgoing pending requests"
-            >
-              <div className="panel-header">
-                <div className="panel-title-group">
-                  <h2 className="panel-title">Outgoing Requests</h2>
-                  <span className="panel-count mono-data">{outgoing.length}</span>
-                </div>
-              </div>
-
-              <div className="panel-body">
-                {outgoing.length === 0 ? (
-                  <div className="empty-state">
-                    <div className="empty-icon-frame">
-                      <Clock size={17} strokeWidth={1.75} aria-hidden="true" />
-                    </div>
-                    <p className="empty-title">No outgoing requests.</p>
-                  </div>
-                ) : (
-                  <div className="peer-list">
-                    {outgoing.map((req) => {
-                      const isBusy = Boolean(busyIds[req.friendship_id]);
-                      return (
-                        <div key={req.friendship_id} className="request-row">
-                          <div className="request-row-meta">
-                            <span className="cell-primary">{req.name}</span>
-                            <div className="request-row-sub">
-                              <span className="mono-data">{req.aether_id}</span>
-                              <span>·</span>
-                              <span className="mono-data">
-                                {formatRelativeTime(req.created_at)}
-                              </span>
-                            </div>
-                          </div>
-
-                          <button
-                            type="button"
-                            className="btn-ghost-sm outgoing-cancel-btn"
-                            disabled={isBusy}
-                            onClick={() =>
-                              void handleCancelOutgoing(req.friendship_id)
-                            }
-                          >
-                            {isBusy ? 'Cancelling...' : 'Cancel'}
-                          </button>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            </section>
-          </div>
+          <PeersSidePanels
+            lookupInput={lookupInput}
+            lookupError={lookupError}
+            lookupActionError={lookupActionError}
+            isSearching={isSearching}
+            lookupResult={lookupResult}
+            lookupActionBusy={lookupActionBusy}
+            incoming={incoming}
+            outgoing={outgoing}
+            busyIds={busyIds}
+            onLookupChange={handleLookupChange}
+            onLookupSubmit={(e) => void handleLookupSubmit(e)}
+            onLookupSendRequest={() => void handleLookupSendRequest()}
+            onLookupAcceptIncoming={() => void handleLookupAcceptIncoming()}
+            onAcceptIncoming={(id) =>
+              void runFriendshipRowAction(
+                id,
+                'Unable to accept request.',
+                () => authAndPeersApi.acceptFriendRequest(id),
+                (prev) => ({ ...prev, relationship_status: 'friends' }),
+              )
+            }
+            onRejectIncoming={(id) =>
+              void runFriendshipRowAction(
+                id,
+                'Unable to reject request.',
+                () => authAndPeersApi.rejectFriendRequest(id),
+                clearLookupFriendship,
+              )
+            }
+            onCancelOutgoing={(id) =>
+              void runFriendshipRowAction(
+                id,
+                'Unable to cancel request.',
+                () => authAndPeersApi.cancelFriendRequest(id),
+                clearLookupFriendship,
+              )
+            }
+          />
         </div>
       )}
     </main>

@@ -83,6 +83,7 @@ class WorkerRegisterRequest(BaseModel):
     listen_port: int | None = Field(default=None, ge=1, le=65535)
     advertised_host: str | None = Field(default=None, max_length=255)
     ddp_interface: str | None = Field(default=None, max_length=64)
+    mesh_capable: bool = False
 
     @field_validator("advertised_host", mode="before")
     @classmethod

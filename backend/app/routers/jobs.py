@@ -12,9 +12,6 @@ from app.core.config import get_settings
 from app.core.database import get_db, get_session_factory
 from app.core.security import TokenClaims
 from app.models.job import Job
-from app.models.job_approval import JobApproval
-from app.models.job_event import JobEvent
-from app.models.job_worker import JobWorker
 from app.models.user import User
 from app.routers.auth import require_auth
 from app.schemas.jobs import (
@@ -32,24 +29,23 @@ from app.schemas.jobs import (
     JobsListResponse,
 )
 from app.services.auth_service import AuthServiceError, authenticate_token
-from app.services.job_hydration import (
+from app.services.job_lifecycle import (
+    TERMINAL_JOB_STATUSES,
+    JobServiceError,
+    append_worker_events,
+    authorize_job_participant,
+    complete_worker_job,
+    create_job,
     get_job_detail,
     list_job_events_feed,
     list_jobs_for_user,
-)
-from app.services.job_preview import preview_job_archive
-from app.services.job_state_machine import (
-    TERMINAL_JOB_STATUSES,
-    create_job,
+    load_job_events_page,
+    presign_job_output_artifact,
     respond_to_job_approval,
     stop_job,
     verify_job_input_upload,
 )
-from app.services.job_worker_ops import (
-    append_worker_events,
-    complete_worker_job,
-    presign_job_output_artifact,
-)
+from app.services.job_preview import preview_job_archive
 from app.services.storage_service import StorageService, get_storage_service
 
 router = APIRouter(prefix="/api/v1/jobs", tags=["jobs"])
@@ -249,22 +245,13 @@ async def stream_job_ws(
             await websocket.close(code=4401, reason="Invalid or revoked token")
             return
 
-        job = await db.scalar(select(Job).where(Job.job_id == job_id))
-        if job is None:
-            await websocket.close(code=4404, reason="Job not found")
-            return
-
-        approver_match = await db.scalar(
-            select(JobApproval.approval_id)
-            .where(
-                JobApproval.job_id == job_id,
-                JobApproval.approver_user_id == user.user_id,
-            )
-            .limit(1)
-        )
-        is_participant = job.sender_user_id == user.user_id or approver_match is not None
-        if not is_participant:
-            await websocket.close(code=4403, reason="Forbidden")
+        try:
+            await authorize_job_participant(db, job_id, user.user_id)
+        except JobServiceError as exc:
+            # Map HTTP 404/403 participant denials consistently onto WS custom codes 4404/4403.
+            ws_code = 4404 if exc.status_code == 404 else 4403
+            ws_reason = "Job not found" if exc.status_code == 404 else "Forbidden"
+            await websocket.close(code=ws_code, reason=ws_reason)
             return
 
     await websocket.accept()
@@ -307,49 +294,19 @@ async def stream_job_ws(
                     if current_job.completed_at is not None
                     else None
                 )
-                rank_rows = (
-                    await db.execute(
-                        select(JobWorker.worker_id, JobWorker.worker_rank, JobWorker.finished_at)
-                        .where(JobWorker.job_id == job_id)
-                    )
-                ).all()
-                rank_by_worker_id = {wid: int(rank) for wid, rank, _fin in rank_rows}
-
-                rows = list(
-                    (
-                        await db.scalars(
-                            select(JobEvent)
-                            .where(JobEvent.job_id == job_id, JobEvent.seq > last_seq)
-                            .order_by(JobEvent.seq.asc())
-                            .limit(501)
-                        )
-                    ).all()
-                )
-                has_more_events = len(rows) > 500
-                for ev in rows[:500]:
-                    event_payloads.append(
-                        {
-                            "type": "event",
-                            "job_id": str(job_id),
-                            "event_id": str(ev.event_id),
-                            "seq": ev.seq,
-                            "worker_id": str(ev.worker_id) if ev.worker_id is not None else None,
-                            "worker_rank": (
-                                rank_by_worker_id.get(ev.worker_id)
-                                if ev.worker_id is not None
-                                else None
-                            ),
-                            "event_type": ev.event_type,
-                            "message": ev.message,
-                            "created_at": ev.created_at.isoformat(),
-                        }
-                    )
+                page = await load_job_events_page(db, job_id, after_seq=last_seq, limit=500)
+                has_more_events = page.has_more
+                next_last_seq = page.items[-1].seq if page.items else last_seq
+                event_payloads = [
+                    {"type": "event", "job_id": str(job_id), **ev.model_dump(mode="json")}
+                    for ev in page.items
+                ]
                 if job_status in {"stopped", "failed"}:
-                    job_worker_finished = all(fin is not None for _wid, _rank, fin in rank_rows)
+                    job_worker_finished = page.all_workers_finished
 
             for payload in event_payloads:
-                last_seq = int(payload["seq"])  # type: ignore[arg-type]
                 await websocket.send_json(payload)
+            last_seq = next_last_seq
 
             if job_status != last_status:
                 last_status = job_status

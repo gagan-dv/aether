@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from importlib.util import find_spec
 import logging
 import os
@@ -26,6 +27,7 @@ from shared.aether_policy import (  # noqa: E402
 
 from deps_prep import has_wheel_error_marker
 from docker_launcher import (
+    ContainerLimits,
     ContainerOutcome,
     DockerContainerExecutor,
     RunnerError,
@@ -244,28 +246,43 @@ def format_deps_failure_message(
     return f"Dependency installation failed with exit code {exit_code}."
 
 
-def build_deps_container_spec(
-    *,
-    image: str,
-    container_name: str,
-    req_rel: str,
-    input_dir: Path,
-    deps_dir: Path,
-    pip_cache_dir: Path,
-    user: str,
-    tmpfs_size: str,
-    mem_limit: str,
-    nano_cpus: int,
-    pids_limit: int,
-    labels: dict[str, str],
-) -> dict[str, Any]:
+@dataclass(frozen=True, slots=True)
+class DepsContainerSpec:
+    """Typed specification for building a CPU-only Stage-1 pip wheel installation container."""
+
+    container_name: str
+    req_rel: str
+    input_dir: Path
+    deps_dir: Path
+    pip_cache_dir: Path
+    limits: ContainerLimits
+    labels: dict[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class DepsStageRequest:
+    """Typed request for validating requirements and staging wheels into temp_root/deps."""
+
+    job_id: str
+    requirements_file: str | None
+    input_dir: Path
+    temp_root: Path
+    limits: ContainerLimits
+    timeout_seconds: float
+    base_labels: dict[str, str]
+    on_setup_log: Callable[[str], None] | None = None
+    pip_cache_dir: Path | None = None
+
+
+def build_deps_container_spec(spec: DepsContainerSpec) -> dict[str, Any]:
     """Build hardened CPU-only Stage-1 pip wheel installation container kwargs."""
+    limits = spec.limits
     return {
-        "image": image,
-        "name": container_name,
-        "command": ["python", DEPS_PREP_CONTAINER_PATH, f"/workspace/project/{req_rel}"],
+        "image": limits.image,
+        "name": spec.container_name,
+        "command": ["python", DEPS_PREP_CONTAINER_PATH, f"/workspace/project/{spec.req_rel}"],
         "working_dir": "/workspace/project",
-        "user": user,
+        "user": limits.user,
         "environment": {
             "PYTHONUNBUFFERED": "1",
             "HOME": "/tmp",
@@ -276,79 +293,63 @@ def build_deps_container_spec(
         "cap_drop": ["ALL"],
         "security_opt": ["no-new-privileges:true"],
         "read_only": True,
-        "tmpfs": {"/tmp": f"rw,nosuid,nodev,size={tmpfs_size}"},
+        "tmpfs": {"/tmp": f"rw,nosuid,nodev,size={limits.tmpfs_size}"},
         "volumes": {
-            str(input_dir): {"bind": "/workspace/project", "mode": "ro"},
-            str(deps_dir): {"bind": "/workspace/deps", "mode": "rw"},
-            str(pip_cache_dir): {"bind": "/pip-cache", "mode": "rw"},
+            str(spec.input_dir): {"bind": "/workspace/project", "mode": "ro"},
+            str(spec.deps_dir): {"bind": "/workspace/deps", "mode": "rw"},
+            str(spec.pip_cache_dir): {"bind": "/pip-cache", "mode": "rw"},
             str(DEPS_PREP_SCRIPT_PATH): {"bind": DEPS_PREP_CONTAINER_PATH, "mode": "ro"},
         },
         "device_requests": None,
-        "mem_limit": mem_limit,
-        "nano_cpus": nano_cpus,
-        "pids_limit": pids_limit,
-        "labels": labels,
+        "mem_limit": limits.mem_limit,
+        "nano_cpus": limits.nano_cpus,
+        "pids_limit": limits.pids_limit,
+        "labels": spec.labels,
     }
 
 
 def stage_job_dependencies(
+    request: DepsStageRequest,
     *,
     executor: DockerContainerExecutor,
-    job_id: str,
-    requirements_file: str | None,
-    input_dir: Path,
-    temp_root: Path,
-    image: str,
-    user: str,
-    tmpfs_size: str,
-    mem_limit: str,
-    nano_cpus: int,
-    pids_limit: int,
-    timeout_seconds: float,
-    base_labels: dict[str, str],
-    on_setup_log: Callable[[str], None] | None,
-    pip_cache_dir: Path | None = None,
 ) -> tuple[Path | None, list[str], ContainerOutcome | None, str]:
     """Validate requirements_file and run ephemeral CPU-only Stage-1 wheel installation."""
-    if not requirements_file or not requirements_file.strip():
+    if not request.requirements_file or not request.requirements_file.strip():
         return None, [], None, ""
 
     req_rel, req_abs = resolve_safe_project_file(
-        input_dir,
-        requirements_file.strip(),
+        request.input_dir,
+        request.requirements_file.strip(),
         label="requirements_file",
     )
-    req_entries = validate_requirements_file(req_abs, project_root=input_dir)
+    req_entries = validate_requirements_file(req_abs, project_root=request.input_dir)
 
-    deps_dir = temp_root / "deps"
+    deps_dir = request.temp_root / "deps"
     deps_dir.mkdir(mode=0o777, exist_ok=True)
     os.chmod(deps_dir, 0o777)
 
     if not req_entries:
         return deps_dir, [], None, ""
 
-    resolved_cache_dir = ensure_pip_wheel_cache_dir(pip_cache_dir, user=user)
-    deps_container_name = build_container_name(job_id, stage="deps")
+    resolved_cache_dir = ensure_pip_wheel_cache_dir(request.pip_cache_dir, user=request.limits.user)
+    deps_container_name = build_container_name(request.job_id, stage="deps")
     create_kwargs = build_deps_container_spec(
-        image=image,
-        container_name=deps_container_name,
-        req_rel=req_rel,
-        input_dir=input_dir,
-        deps_dir=deps_dir,
-        pip_cache_dir=resolved_cache_dir,
-        user=user,
-        tmpfs_size=tmpfs_size,
-        mem_limit=mem_limit,
-        nano_cpus=nano_cpus,
-        pids_limit=pids_limit,
-        labels={**base_labels, "aether.stage": "deps"},
+        DepsContainerSpec(
+            container_name=deps_container_name,
+            req_rel=req_rel,
+            input_dir=request.input_dir,
+            deps_dir=deps_dir,
+            pip_cache_dir=resolved_cache_dir,
+            limits=request.limits,
+            labels={**request.base_labels, "aether.stage": "deps"},
+        )
     )
     outcome = executor.run_container_lifecycle(
         create_kwargs=create_kwargs,
         container_name=deps_container_name,
-        timeout_seconds=timeout_seconds,
+        timeout_seconds=request.timeout_seconds,
         stage_label="deps",
-        on_log=on_setup_log,
+        on_log=request.on_setup_log,
         failure_formatter=format_deps_failure_message,
     )
     if outcome.status != "completed":

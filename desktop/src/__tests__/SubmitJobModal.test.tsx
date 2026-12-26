@@ -8,11 +8,17 @@ import {
 } from '@testing-library/react';
 import { SubmitJobModal } from '../components/SubmitJobModal';
 import type { CreateJobResponse, JobDetail, PeerGpu } from '../types/aether';
-import { api } from '../services/api';
+import { jobsApi } from '../services/jobsApi';
+import { workersApi } from '../services/workersApi';
 
-vi.mock('../services/api', () => ({
-  api: {
+vi.mock('../services/workersApi', () => ({
+  workersApi: {
     getAvailablePeerGpus: vi.fn(),
+  },
+}));
+
+vi.mock('../services/jobsApi', () => ({
+  jobsApi: {
     createJob: vi.fn(),
     uploadJobArchive: vi.fn(),
     completeJobUpload: vi.fn(),
@@ -116,9 +122,9 @@ describe('SubmitJobModal', () => {
       },
     });
 
-    vi.mocked(api.getAvailablePeerGpus).mockResolvedValue(MOCK_GPUS);
-    vi.mocked(api.uploadJobArchive).mockResolvedValue(undefined);
-    vi.mocked(api.completeJobUpload).mockResolvedValue(makeJobDetail());
+    vi.mocked(workersApi.getAvailablePeerGpus).mockResolvedValue(MOCK_GPUS);
+    vi.mocked(jobsApi.uploadJobArchive).mockResolvedValue(undefined);
+    vi.mocked(jobsApi.completeJobUpload).mockResolvedValue(makeJobDetail());
   });
 
   afterEach(() => {
@@ -133,7 +139,7 @@ describe('SubmitJobModal', () => {
       upload_url: 'http://127.0.0.1:9000/aether-artifacts/upload',
       storage_key: 'jobs/job-123/input/job.zip',
     };
-    vi.mocked(api.createJob).mockResolvedValue(createResult);
+    vi.mocked(jobsApi.createJob).mockResolvedValue(createResult);
 
     const onJobCreated = vi.fn();
     render(
@@ -146,7 +152,7 @@ describe('SubmitJobModal', () => {
     );
 
     await waitFor(() => {
-      expect(api.getAvailablePeerGpus).toHaveBeenCalledTimes(1);
+      expect(workersApi.getAvailablePeerGpus).toHaveBeenCalledTimes(1);
     });
 
     fireEvent.change(screen.getByLabelText(/Job Name/i), {
@@ -175,10 +181,10 @@ describe('SubmitJobModal', () => {
     fireEvent.click(submitButton);
 
     await waitFor(() => {
-      expect(api.createJob).toHaveBeenCalledTimes(1);
+      expect(jobsApi.createJob).toHaveBeenCalledTimes(1);
     });
 
-    const payload = vi.mocked(api.createJob).mock.calls[0][0];
+    const payload = vi.mocked(jobsApi.createJob).mock.calls[0][0];
     expect(payload.training_mode).toBe('single');
     expect(payload.target_worker_id).toBe('worker-alpha');
     expect(payload.dataset_reference).toBe('s3://datasets/cifar10-v2');
@@ -187,11 +193,11 @@ describe('SubmitJobModal', () => {
     );
     expect(payload.archive_sha256).toBe('ab'.repeat(32));
 
-    expect(api.uploadJobArchive).toHaveBeenCalledWith(
+    expect(jobsApi.uploadJobArchive).toHaveBeenCalledWith(
       createResult.upload_url,
       archive
     );
-    expect(api.completeJobUpload).toHaveBeenCalledWith('job-123');
+    expect(jobsApi.completeJobUpload).toHaveBeenCalledWith('job-123');
     expect(onJobCreated).toHaveBeenCalledWith(
       expect.objectContaining({ job_id: 'job-123' })
     );
@@ -206,7 +212,7 @@ describe('SubmitJobModal', () => {
       upload_url: 'http://127.0.0.1:9000/aether-artifacts/ddp',
       storage_key: 'jobs/job-123/input/ddp.zip',
     };
-    vi.mocked(api.createJob).mockResolvedValue(ddpResult);
+    vi.mocked(jobsApi.createJob).mockResolvedValue(ddpResult);
 
     render(
       <SubmitJobModal
@@ -218,7 +224,7 @@ describe('SubmitJobModal', () => {
     );
 
     await waitFor(() => {
-      expect(api.getAvailablePeerGpus).toHaveBeenCalledTimes(1);
+      expect(workersApi.getAvailablePeerGpus).toHaveBeenCalledTimes(1);
     });
 
     fireEvent.change(screen.getByLabelText(/Job Name/i), {
@@ -270,10 +276,10 @@ describe('SubmitJobModal', () => {
     fireEvent.click(submitButtonLocked);
 
     await waitFor(() => {
-      expect(api.createJob).toHaveBeenCalledTimes(1);
+      expect(jobsApi.createJob).toHaveBeenCalledTimes(1);
     });
 
-    const payload = vi.mocked(api.createJob).mock.calls[0][0];
+    const payload = vi.mocked(jobsApi.createJob).mock.calls[0][0];
     expect(payload.training_mode).toBe('distributed');
     expect(payload.target_worker_ids).toEqual(['worker-alpha', 'worker-beta']);
     expect(payload.ddp_backend).toBe('auto');

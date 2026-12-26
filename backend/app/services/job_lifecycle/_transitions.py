@@ -1,13 +1,11 @@
-"""Canonical job state machine: locking, transitions, DDP quorum, and deferred S3 reclamation."""
+"""Requester, approver, and cross-service job lifecycle transitions."""
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
-import logging
-from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy import and_, or_, select
@@ -15,7 +13,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.models.artifact import Artifact
-from app.models.friendship import Friendship
 from app.models.job import Job
 from app.models.job_approval import JobApproval
 from app.models.job_event import JobEvent
@@ -28,38 +25,44 @@ from app.schemas.jobs import (
     JobDetailResponse,
     RespondDecision,
 )
-from app.services.job_ddp_quorum import (
-    allocate_ddp_rendezvous,
-    apply_approval_quorum_or_reject,
-    cancel_sibling_workers,
+from app.services.job_lifecycle._hydration import authorize_job_participant, load_job_detail
+from app.services.job_lifecycle._locks import (
     lock_and_validate_job_targets,
     lock_friendships_sorted,
     lock_job_children,
+    lock_job_for_participant,
     lock_workers_sorted,
-    reclaim_prefixes_for_finished_job,
+)
+from app.services.job_lifecycle._metadata import (
+    JobRuntimeMetadata,
+    ResumeCheckpoint,
+    read_metadata,
+    write_metadata,
+)
+from app.services.job_lifecycle._quorum import (
+    SiblingCancelSpec,
+    UnclaimedTermination,
+    apply_approval_quorum_or_reject,
+    cancel_sibling_workers,
     reconcile_job_for_lost_worker,
     scope_pending_approvals,
     terminate_unclaimed_job,
 )
-from app.services.job_hydration import (
-    get_job_for_participant,
-    load_job_detail,
-    resolve_resume_checkpoint as _resolve_resume_meta,
+from app.services.job_lifecycle._storage_keys import (
+    ARTIFACT_TYPE_CHECKPOINT,
+    ARTIFACT_TYPE_INPUT,
+    ARTIFACT_TYPE_OUTPUT,
+    CHECKPOINT_LATEST_NAME,
+    job_input_key,
+    reclaim_job_object,
+    reclaim_job_prefixes,
 )
-from app.services.job_validation import (
-    ACTIVE_JOB_STATUSES,
-    DDP_MASTER_PORT_MAX,
-    DDP_MASTER_PORT_MIN,
-    MAX_DDP_WORKERS,
+from app.services.job_lifecycle._validation import (
     PRE_APPROVAL_JOB_STATUSES,
     STOPPABLE_JOB_STATUSES,
-    TERMINAL_JOB_STATUSES,
-    TERMINAL_WORKER_STATUSES,
     JobServiceError,
+    draining_job_predicate,
     extract_min_vram_mb,
-    finalized_workers_map,
-    mutate_runtime_metadata,
-    read_runtime_metadata,
     resolve_target_worker_ids,
     validate_archive_filename,
     validate_relative_path,
@@ -67,70 +70,83 @@ from app.services.job_validation import (
 )
 from app.services.storage_service import StorageService, StorageServiceError
 
-logger = logging.getLogger("aether.job_state_machine")
 
-__all__ = [
-    "ACTIVE_JOB_STATUSES",
-    "DDP_MASTER_PORT_MAX",
-    "DDP_MASTER_PORT_MIN",
-    "MAX_DDP_WORKERS",
-    "PRE_APPROVAL_JOB_STATUSES",
-    "STOPPABLE_JOB_STATUSES",
-    "TERMINAL_JOB_STATUSES",
-    "TERMINAL_WORKER_STATUSES",
-    "JobServiceError",
-    "JobTransitionContext",
-    "allocate_ddp_rendezvous",
-    "apply_approval_quorum_or_reject",
-    "cancel_sibling_workers",
-    "create_job",
-    "find_accepted_friendship",
-    "job_transaction",
-    "lock_job_children",
-    "reclaim_job_prefixes",
-    "reclaim_prefixes_for_finished_job",
-    "reconcile_job_for_lost_worker",
-    "respond_to_job_approval",
-    "stop_job",
-    "terminate_unclaimed_job",
-    "verify_job_input_upload",
-]
+async def resolve_resume_checkpoint(
+    db: AsyncSession,
+    caller_user_id: UUID,
+    *,
+    resume_from_artifact_id: UUID | None = None,
+    resume_from_job_id: UUID | None = None,
+) -> ResumeCheckpoint | None:
+    """Validate and resolve optional checkpoint metadata from explicit artifact/job UUIDs."""
+    if resume_from_artifact_id is None and resume_from_job_id is None:
+        return None
 
-
-# ---------------------------------------------------------------------------
-# Storage reclamation seam
-# ---------------------------------------------------------------------------
-
-
-async def reclaim_job_prefixes(storage: StorageService | None, prefixes: Iterable[str]) -> None:
-    """Best-effort post-commit cleanup of orphaned S3 prefixes inside RustFS."""
-    if storage is None:
-        return
-    unique_prefixes = list(
-        dict.fromkeys(cleaned for raw in prefixes if (cleaned := raw.strip().lstrip("/")))
-    )
-    for prefix in unique_prefixes:
-        try:
-            await asyncio.to_thread(storage.delete_prefix, prefix)
-        except (StorageServiceError, OSError) as exc:
-            logger.warning("Orphan RustFS cleanup failed for prefix '%s': %s", prefix, exc)
-
-
-# ---------------------------------------------------------------------------
-# Canonical locking helpers:
-#   Friendship (sorted) -> Worker (sorted) -> Job -> JobApproval -> JobWorker
-# ---------------------------------------------------------------------------
-
-
-async def find_accepted_friendship(db: AsyncSession, user_a: UUID, user_b: UUID) -> Friendship | None:
-    return await db.scalar(
-        select(Friendship).where(
-            Friendship.status == "accepted",
-            or_(
-                and_(Friendship.requester_id == user_a, Friendship.receiver_id == user_b),
-                and_(Friendship.requester_id == user_b, Friendship.receiver_id == user_a),
-            ),
+    artifact: Artifact | None = None
+    if resume_from_artifact_id is not None:
+        artifact = await db.scalar(
+            select(Artifact).where(
+                Artifact.artifact_id == resume_from_artifact_id,
+                Artifact.artifact_type.in_((ARTIFACT_TYPE_CHECKPOINT, ARTIFACT_TYPE_OUTPUT)),
+            )
         )
+        if artifact is None:
+            raise JobServiceError(
+                status_code=404,
+                message="Resume checkpoint artifact not found.",
+                code="CHECKPOINT_NOT_FOUND",
+                field="resume_from_artifact_id",
+            )
+        src_job = await authorize_job_participant(db, artifact.job_id, caller_user_id)
+        if resume_from_job_id is not None and src_job.job_id != resume_from_job_id:
+            raise JobServiceError(
+                status_code=422,
+                message="resume_from_artifact_id does not belong to resume_from_job_id.",
+                code="VALIDATION_ERROR",
+                field="resume_from_artifact_id",
+            )
+    else:
+        assert resume_from_job_id is not None
+        src_job = await authorize_job_participant(db, resume_from_job_id, caller_user_id)
+        candidates = list(
+            (
+                await db.scalars(
+                    select(Artifact)
+                    .where(
+                        Artifact.job_id == src_job.job_id,
+                        Artifact.artifact_type.in_((ARTIFACT_TYPE_CHECKPOINT, ARTIFACT_TYPE_OUTPUT)),
+                    )
+                    .order_by(Artifact.uploaded_at.desc())
+                )
+            ).all()
+        )
+        artifact = (
+            next((i for i in candidates if i.artifact_type == ARTIFACT_TYPE_CHECKPOINT and i.artifact_name.endswith(CHECKPOINT_LATEST_NAME)), None)
+            or next((i for i in candidates if i.artifact_type == ARTIFACT_TYPE_CHECKPOINT), None)
+            or next((i for i in candidates if i.artifact_name.lower().endswith(".pt")), None)
+        )
+        if artifact is None:
+            raise JobServiceError(
+                status_code=404,
+                message="No checkpoint (.pt) artifact found for the specified source job.",
+                code="CHECKPOINT_NOT_FOUND",
+                field="resume_from_job_id",
+            )
+
+    if read_metadata(src_job).artifacts_expired_at:
+        raise JobServiceError(
+            status_code=409,
+            message="The referenced checkpoint artifact has expired past retention policy.",
+            code="CHECKPOINT_EXPIRED",
+        )
+
+    return ResumeCheckpoint(
+        artifact_id=str(artifact.artifact_id),
+        source_job_id=str(src_job.job_id),
+        artifact_name=artifact.artifact_name,
+        storage_key=artifact.storage_key,
+        file_hash=artifact.file_hash,
+        size_bytes=artifact.size_bytes,
     )
 
 
@@ -142,8 +158,14 @@ async def _find_job_ids_between_users(db: AsyncSession, user_a: UUID, user_b: UU
             .join(Worker, Worker.worker_id == JobApproval.worker_id)
             .where(
                 or_(
-                    and_(Job.sender_user_id == user_a, or_(JobApproval.approver_user_id == user_b, Worker.owner_user_id == user_b)),
-                    and_(Job.sender_user_id == user_b, or_(JobApproval.approver_user_id == user_a, Worker.owner_user_id == user_a)),
+                    and_(
+                        Job.sender_user_id == user_a,
+                        or_(JobApproval.approver_user_id == user_b, Worker.owner_user_id == user_b),
+                    ),
+                    and_(
+                        Job.sender_user_id == user_b,
+                        or_(JobApproval.approver_user_id == user_a, Worker.owner_user_id == user_a),
+                    ),
                 )
             )
         )
@@ -164,11 +186,6 @@ async def _find_job_ids_between_users(db: AsyncSession, user_a: UUID, user_b: UU
     return set(approval_jobs) | set(worker_jobs)
 
 
-# ---------------------------------------------------------------------------
-# Transaction context for external services (worker_service, friend_service)
-# ---------------------------------------------------------------------------
-
-
 class JobTransitionContext:
     """Collects deferred RustFS reclamation prefixes until the enclosing DB commit succeeds."""
 
@@ -184,61 +201,60 @@ class JobTransitionContext:
         await reclaim_job_prefixes(self._storage, prefixes)
 
     async def stop_active_jobs_for_worker(self, worker: Worker, *, now: datetime) -> None:
+        # UniqueConstraint(job_id, worker_id) guarantees distinct Job rows; lock in job_id order.
         jobs = list(
             (
                 await self._db.scalars(
                     select(Job)
                     .join(JobWorker, JobWorker.job_id == Job.job_id)
-                    .where(JobWorker.worker_id == worker.worker_id, Job.status.in_(("approved", "running")))
-                    .order_by(Job.created_at.asc())
+                    .where(
+                        JobWorker.worker_id == worker.worker_id,
+                        Job.status.in_(("approved", "running")),
+                    )
+                    .order_by(Job.job_id.asc())
                     .with_for_update(of=(Job,))
                 )
             ).all()
         )
-        seen_job_ids: set[UUID] = set()
         for job in jobs:
-            if job.job_id in seen_job_ids:
-                continue
-            seen_job_ids.add(job.job_id)
             self._prefixes.extend(
                 await cancel_sibling_workers(
                     self._db,
                     job,
-                    trigger_worker_id=worker.worker_id,
-                    terminal_job_status="stopped",
-                    reason=f"Provider disabled sharing on worker '{worker.worker_name}'; job stopped.",
+                    SiblingCancelSpec.sharing_disabled(worker),
                     now=now,
-                    event_type="kill_switch_stopped",
-                    mark_trigger_status="cancelling" if job.status == "running" else "stopped",
                 )
             )
 
     async def reconcile_worker_jobs(self, worker: Worker, *, now: datetime, reason: str) -> None:
-        rows = (
-            await self._db.execute(
-                select(Job, JobWorker)
-                .join(JobWorker, JobWorker.job_id == Job.job_id)
-                .where(
-                    JobWorker.worker_id == worker.worker_id,
-                    or_(
-                        Job.status == "running",
-                        and_(Job.status.in_(("stopped", "failed")), JobWorker.finished_at.is_(None)),
-                    ),
+        # Lock Job rows only in canonical job_id order so lock_job_children always acquires JobApproval -> JobWorker.
+        jobs = list(
+            (
+                await self._db.scalars(
+                    select(Job)
+                    .join(JobWorker, JobWorker.job_id == Job.job_id)
+                    .where(
+                        JobWorker.worker_id == worker.worker_id,
+                        JobWorker.finished_at.is_(None),
+                        draining_job_predicate(),
+                    )
+                    .order_by(Job.job_id.asc())
+                    .with_for_update(of=(Job,))
                 )
-                .order_by(Job.created_at.asc())
-                .with_for_update(of=(Job, JobWorker))
-            )
-        ).all()
-        seen_job_ids: set[UUID] = set()
-        for job, job_worker in rows:
-            if job.job_id in seen_job_ids:
-                continue
-            seen_job_ids.add(job.job_id)
-            meta = read_runtime_metadata(job)
-            if bool(meta.get("execution_finalized", False)) or str(worker.worker_id) in finalized_workers_map(meta):
-                if job_worker.finished_at is None:
-                    job_worker.status = job.status if job.status in {"completed", "failed", "stopped"} else "failed"
-                    job_worker.finished_at = now
+            ).all()
+        )
+        for job in jobs:
+            meta = read_metadata(job)
+            if meta.execution_finalized or meta.finalized_workers.get(str(worker.worker_id)):
+                _approvals, job_workers = await lock_job_children(self._db, job.job_id)
+                for jw in job_workers:
+                    if jw.worker_id == worker.worker_id and jw.finished_at is None:
+                        jw.status = (
+                            job.status
+                            if job.status in {"completed", "failed", "stopped"}
+                            else "failed"
+                        )
+                        jw.finished_at = now
                 continue
             self._prefixes.extend(
                 await reconcile_job_for_lost_worker(
@@ -246,9 +262,7 @@ class JobTransitionContext:
                     job,
                     worker_id=worker.worker_id,
                     now=now,
-                    running_reason=reason,
-                    non_running_failed_reason=reason,
-                    non_running_stopped_reason=reason,
+                    failed_reason=reason,
                 )
             )
 
@@ -278,15 +292,16 @@ class JobTransitionContext:
                     job,
                     approvals,
                     job_workers,
-                    terminal_status="rejected",
-                    reason="Friendship removed; queued job cancelled.",
-                    error_message="Friendship removed before execution.",
-                    event_type="job_rejected",
+                    UnclaimedTermination(
+                        terminal_status="rejected",
+                        reason="Friendship removed; queued job cancelled.",
+                        error_message="Friendship removed before execution.",
+                        event_type="job_rejected",
+                        preserve_existing_error=True,
+                        reject_all_approvals=True,
+                        event_worker_id=job_workers[0].worker_id if job_workers else None,
+                    ),
                     now=now,
-                    preserve_existing_error=True,
-                    reject_all_approvals=True,
-                    preserve_approval_decided_at=True,
-                    event_worker_id=job_workers[0].worker_id if job_workers else None,
                 )
             )
 
@@ -300,11 +315,6 @@ async def job_transaction(
     ctx = JobTransitionContext(db, storage)
     yield ctx
     await ctx.commit_and_reclaim()
-
-
-# ---------------------------------------------------------------------------
-# Requester & approver lifecycle operations
-# ---------------------------------------------------------------------------
 
 
 async def create_job(
@@ -340,32 +350,34 @@ async def create_job(
     archive_sha256 = validate_sha256(payload.archive_sha256, "archive_sha256")
     target_worker_ids, target_field = resolve_target_worker_ids(payload)
     min_vram_mb = extract_min_vram_mb(payload.configuration)
-    resume_meta = await _resolve_resume_meta(db, sender_user_id, payload)
+    resume_meta = await resolve_resume_checkpoint(
+        db,
+        sender_user_id,
+        resume_from_artifact_id=payload.resume_from_artifact_id,
+        resume_from_job_id=payload.resume_from_job_id,
+    )
+    # Release any implicit DB transaction before performing S3 network I/O.
+    await db.rollback()
 
     job_id = uuid4()
-    storage_key = f"jobs/{job_id}/input/{archive_filename}"
+    storage_key = job_input_key(job_id, archive_filename)
     await asyncio.to_thread(storage.ensure_bucket_exists)
     upload_url = await asyncio.to_thread(storage.generate_presigned_put_url, storage_key, expires_in=900)
 
     worker_by_id = await lock_and_validate_job_targets(
-        db,
-        sender_user_id,
-        target_worker_ids,
-        field_name=target_field,
-        min_vram_mb=min_vram_mb,
-        now=datetime.now(UTC),
-        timeout_seconds=timeout_seconds,
+        db, sender_user_id, target_worker_ids,
+        field_name=target_field, min_vram_mb=min_vram_mb,
+        now=datetime.now(UTC), timeout_seconds=timeout_seconds,
     )
     config = dict(payload.configuration or {})
     config["ddp_backend"] = payload.ddp_backend
-    runtime_metadata: dict[str, Any] = {
-        "archive_filename": archive_filename,
-        "archive_sha256": archive_sha256,
-        "archive_size_bytes": payload.archive_size_bytes,
-        "upload_verified": False,
-    }
-    if resume_meta is not None:
-        runtime_metadata["resume"] = resume_meta
+    meta = JobRuntimeMetadata(
+        upload_verified=False,
+        archive_filename=archive_filename,
+        archive_sha256=archive_sha256,
+        archive_size_bytes=payload.archive_size_bytes,
+        resume=resume_meta,
+    )
     job = Job(
         job_id=job_id,
         sender_user_id=sender_user_id,
@@ -373,7 +385,7 @@ async def create_job(
         entry_file=entry_file,
         requirements_file=requirements_file,
         configuration=config,
-        runtime_metadata=runtime_metadata,
+        runtime_metadata=meta.to_dict(),
         training_mode=payload.training_mode,
         world_size=len(target_worker_ids),
         status="pending" if payload.training_mode == "single" else "pending_approval",
@@ -382,29 +394,10 @@ async def create_job(
     await db.flush()
     db.add_all(
         [
-            *[
-                JobApproval(job_id=job_id, worker_id=wid, approver_user_id=worker_by_id[wid].owner_user_id, decision="pending")
-                for wid in target_worker_ids
-            ],
+            *[JobApproval(job_id=job_id, worker_id=wid, approver_user_id=worker_by_id[wid].owner_user_id, decision="pending") for wid in target_worker_ids],
             *[JobWorker(job_id=job_id, worker_id=wid, worker_rank=idx, status="pending") for idx, wid in enumerate(target_worker_ids)],
-            Artifact(
-                job_id=job_id,
-                worker_id=None,
-                artifact_name=archive_filename,
-                artifact_type="input_archive",
-                storage_key=storage_key,
-                file_hash=archive_sha256,
-                size_bytes=payload.archive_size_bytes,
-            ),
-            JobEvent(
-                job_id=job_id,
-                worker_id=target_worker_ids[0],
-                event_type="job_created",
-                message=(
-                    f"Job '{job_name}' ({payload.training_mode}, world_size={len(target_worker_ids)}) "
-                    f"created by {sender_name}; awaiting archive upload."
-                ),
-            ),
+            Artifact(job_id=job_id, worker_id=None, artifact_name=archive_filename, artifact_type=ARTIFACT_TYPE_INPUT, storage_key=storage_key, file_hash=archive_sha256, size_bytes=payload.archive_size_bytes),
+            JobEvent(job_id=job_id, worker_id=target_worker_ids[0], event_type="job_created", message=f"Job '{job_name}' ({payload.training_mode}, world_size={len(target_worker_ids)}) created by {sender_name}; awaiting archive upload."),
         ]
     )
     await db.commit()
@@ -430,9 +423,14 @@ async def verify_job_input_upload(
         raise JobServiceError(status_code=403, message="Only the job sender can confirm upload completion.", code="FORBIDDEN")
     if peek_job.status not in PRE_APPROVAL_JOB_STATUSES:
         raise JobServiceError(status_code=409, message="Upload confirmation is only allowed while the job is pending.", code="JOB_NOT_PENDING")
+    if read_metadata(peek_job).upload_verified:
+        return await load_job_detail(db, peek_job, viewer_user_id=caller_user_id)
 
     input_artifact = await db.scalar(
-        select(Artifact).where(Artifact.job_id == peek_job.job_id, Artifact.artifact_type == "input_archive")
+        select(Artifact).where(
+            Artifact.job_id == peek_job.job_id,
+            Artifact.artifact_type == ARTIFACT_TYPE_INPUT,
+        )
     )
     if input_artifact is None:
         raise JobServiceError(status_code=404, message="Input archive metadata missing for this job.", code="INPUT_ARCHIVE_MISSING")
@@ -456,18 +454,18 @@ async def verify_job_input_upload(
         if exc.status_code == 404:
             raise JobServiceError(status_code=400, message="Input archive has not been uploaded to storage yet.", code="INPUT_ARCHIVE_NOT_UPLOADED") from exc
         if exc.status_code == 413:
-            await reclaim_job_prefixes(storage, [artifact_storage_key])
+            await reclaim_job_object(storage, artifact_storage_key)
         raise
 
     if not verification.matches:
-        await reclaim_job_prefixes(storage, [artifact_storage_key])
+        await reclaim_job_object(storage, artifact_storage_key)
         raise JobServiceError(
             status_code=409,
             message=f"Uploaded archive SHA-256 mismatch: expected {verification.expected_sha256}, got {verification.actual_sha256}.",
             code="HASH_MISMATCH",
         )
     if verification.size_bytes != artifact_size_bytes:
-        await reclaim_job_prefixes(storage, [artifact_storage_key])
+        await reclaim_job_object(storage, artifact_storage_key)
         raise JobServiceError(
             status_code=409,
             message=f"Uploaded archive size mismatch: expected {artifact_size_bytes} bytes, got {verification.size_bytes}.",
@@ -480,13 +478,13 @@ async def verify_job_input_upload(
     if job.status not in PRE_APPROVAL_JOB_STATUSES:
         raise JobServiceError(status_code=409, message="Upload confirmation is only allowed while the job is pending.", code="JOB_NOT_PENDING")
 
-    now = datetime.now(UTC)
-
-    def _mark_verified(meta: dict[str, Any]) -> None:
-        meta["upload_verified"] = True
-        meta["upload_verified_at"] = now.isoformat()
-
-    mutate_runtime_metadata(job, _mark_verified)
+    meta = read_metadata(job)
+    if meta.upload_verified:
+        await db.commit()
+        return await load_job_detail(db, job, viewer_user_id=caller_user_id)
+    meta.upload_verified = True
+    meta.upload_verified_at = datetime.now(UTC).isoformat()
+    write_metadata(job, meta)
     db.add(
         JobEvent(
             job_id=job.job_id,
@@ -517,14 +515,31 @@ async def respond_to_job_approval(
     peek_job = await db.scalar(select(Job).where(Job.job_id == job_id))
     if peek_job is None:
         raise JobServiceError(status_code=404, message="Training job not found.", code="JOB_NOT_FOUND")
-    peek_approvals = list(
-        (await db.scalars(select(JobApproval).where(JobApproval.job_id == peek_job.job_id).order_by(JobApproval.approval_id.asc()))).all()
-    )
+    peek_approvals = list((await db.scalars(select(JobApproval).where(JobApproval.job_id == peek_job.job_id).order_by(JobApproval.approval_id.asc()))).all())
     if not peek_approvals:
         raise JobServiceError(status_code=404, message="Approval record not found for this job.", code="APPROVAL_NOT_FOUND")
 
+    # Pre-check caller authorization and job state BEFORE locking friendships so non-participants
+    # cannot probe third-party friendships and retries on decided jobs return 409 JOB_NOT_PENDING.
+    peek_scoped = scope_pending_approvals(
+        peek_approvals,
+        caller_user_id,
+        approval_id=approval_id,
+        worker_id=worker_id,
+    )
+    if peek_job.status not in PRE_APPROVAL_JOB_STATUSES or not any(
+        a.decision == "pending" for a in peek_scoped
+    ):
+        raise JobServiceError(
+            status_code=409,
+            message="This job has already been decided or cancelled.",
+            code="JOB_NOT_PENDING",
+        )
+
     if decision == "approved":
-        await lock_friendships_sorted(db, peek_job.sender_user_id, [item.approver_user_id for item in peek_approvals])
+        await lock_friendships_sorted(
+            db, peek_job.sender_user_id, [item.approver_user_id for item in peek_approvals]
+        )
     worker_by_id = await lock_workers_sorted(db, [item.worker_id for item in peek_approvals])
     job = await db.scalar(select(Job).where(Job.job_id == job_id).with_for_update())
     approvals, job_workers = await lock_job_children(db, job_id)
@@ -537,12 +552,10 @@ async def respond_to_job_approval(
         approval_id=approval_id,
         worker_id=worker_id,
     )
-
     pending_targets = [a for a in scoped_approvals if a.decision == "pending"]
     if job.status not in PRE_APPROVAL_JOB_STATUSES or not pending_targets:
         raise JobServiceError(status_code=409, message="This job has already been decided or cancelled.", code="JOB_NOT_PENDING")
 
-    now = datetime.now(UTC)
     effective_timeout = (
         timeout_seconds if timeout_seconds is not None else get_settings().worker_heartbeat_timeout_seconds
     )
@@ -556,7 +569,7 @@ async def respond_to_job_approval(
         decision=decision,
         caller_name=caller_name,
         effective_timeout=effective_timeout,
-        now=now,
+        now=datetime.now(UTC),
     )
 
     await db.commit()
@@ -574,22 +587,18 @@ async def stop_job(
 ) -> JobDetailResponse:
     """Stop a pending, approved, or running job cleanly by requester or any approver."""
     caller_user_id, caller_name = current_user.user_id, current_user.name
+    # Invariant: JobWorker membership is immutable after job creation, so pre-locking assigned workers stays complete.
     assigned_worker_ids = list((await db.scalars(select(JobWorker.worker_id).where(JobWorker.job_id == job_id))).all())
     await lock_workers_sorted(db, assigned_worker_ids)
-    job, _approval = await get_job_for_participant(db, job_id, caller_user_id, for_update=True)
+    job, _approvals, _job_workers = await lock_job_for_participant(db, job_id, caller_user_id)
     if job.status not in STOPPABLE_JOB_STATUSES:
         raise JobServiceError(status_code=409, message=f"Job in status '{job.status}' cannot be stopped.", code="JOB_ALREADY_TERMINAL")
 
-    was_running = job.status == "running"
     prefixes_to_clean = await cancel_sibling_workers(
         db,
         job,
-        trigger_worker_id=None,
-        terminal_job_status="stopped",
-        reason=f"Stop requested by {caller_name}.",
+        SiblingCancelSpec.stop_requested(caller_name),
         now=datetime.now(UTC),
-        event_type="stop_requested",
-        set_error_message=not was_running,
     )
     await db.commit()
     await reclaim_job_prefixes(storage, prefixes_to_clean)

@@ -27,14 +27,10 @@ disable_check_updates: true
 ephemeral_node_inactivity_timeout: 30m
 
 database:
-  type: postgres
-  postgres:
-    host: postgres
-    port: 5432
-    name: headscale
-    user: aether
-    password: CHANGE_ME_POSTGRES_PASSWORD
-    sslmode: disable
+  type: sqlite
+  sqlite:
+    path: /var/lib/headscale/db.sqlite
+    write_ahead_log: true
 
 dns:
   magic_dns: true

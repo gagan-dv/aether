@@ -13,9 +13,15 @@ import docker
 from docker.errors import APIError, NotFound
 import pytest
 
-from deps_staging import build_deps_container_spec, ensure_pip_wheel_cache_dir
+from deps_staging import DepsContainerSpec, build_deps_container_spec, ensure_pip_wheel_cache_dir
 import docker_launcher
-from docker_launcher import build_distributed_env, build_train_container_spec, resolve_interface_for_host
+from docker_launcher import (
+    ContainerLimits,
+    TrainContainerSpec,
+    build_distributed_env,
+    build_train_container_spec,
+    resolve_interface_for_host,
+)
 from runner import (
     ContainerJobRunner,
     InsufficientVramError,
@@ -490,7 +496,7 @@ def test_daemon_wait_error_and_prestart_cancel_not_found(tmp_path: Path) -> None
     runner2._check_vram_headroom = lambda *_args: None  # type: ignore[method-assign]
 
     def _simulate_cancel_during_start() -> None:
-        runner2._cancel_requested = True
+        runner2.cancel()
         raise NotFound("removed concurrently")
 
     cancel_container.start.side_effect = _simulate_cancel_during_start
@@ -866,42 +872,30 @@ def test_persistent_pip_wheel_cache_spec_and_offline_reuse(tmp_path: Path) -> No
     out_dir.mkdir()
 
     stage1 = build_deps_container_spec(
-        image="aether-trainer:latest",
-        container_name="deps-spec-check",
-        req_rel="requirements.txt",
-        input_dir=input_dir,
-        deps_dir=deps_dir,
-        pip_cache_dir=ensured,
-        user="10001:10001",
-        tmpfs_size="256m",
-        mem_limit="2g",
-        nano_cpus=2_000_000_000,
-        pids_limit=128,
-        labels={"aether.managed": "true"},
+        DepsContainerSpec(
+            container_name="deps-spec-check",
+            req_rel="requirements.txt",
+            input_dir=input_dir,
+            deps_dir=deps_dir,
+            pip_cache_dir=ensured,
+            limits=ContainerLimits(mem_limit="2g", nano_cpus=2_000_000_000, pids_limit=128),
+            labels={"aether.managed": "true"},
+        )
     )
     assert stage1["environment"]["PIP_CACHE_DIR"] == "/pip-cache"
     assert "PIP_NO_CACHE_DIR" not in stage1["environment"]
     assert stage1["volumes"][str(ensured)] == {"bind": "/pip-cache", "mode": "rw"}
 
     stage2 = build_train_container_spec(
-        image="aether-trainer:latest",
-        container_name="train-spec-check",
-        entry_rel="train.py",
-        command_args=(),
-        input_dir=input_dir,
-        output_dir=out_dir,
-        deps_dir=deps_dir,
-        gpu_index=0,
-        training_mode="single",
-        ddp_env={},
-        extra_env={},
-        user="10001:10001",
-        tmpfs_size="256m",
-        mem_limit="4g",
-        nano_cpus=4_000_000_000,
-        pids_limit=64,
-        shm_size="512m",
-        labels={"aether.managed": "true"},
+        TrainContainerSpec(
+            container_name="train-spec-check",
+            entry_rel="train.py",
+            input_dir=input_dir,
+            output_dir=out_dir,
+            deps_dir=deps_dir,
+            limits=ContainerLimits(),
+            labels={"aether.managed": "true"},
+        )
     )
     assert stage2["network_mode"] == "none"
     assert stage2["volumes"][str(deps_dir)] == {"bind": "/workspace/deps", "mode": "ro"}

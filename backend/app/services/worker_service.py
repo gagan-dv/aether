@@ -6,18 +6,22 @@ from uuid import UUID
 
 from shared.aether_policy import TAILSCALE_IPV4_NET, TAILSCALE_IPV6_NET
 
-from sqlalchemy import and_, delete, or_, select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import AppServiceError
-from app.models.friendship import Friendship
 from app.models.gpu_device import GpuDevice
 from app.models.job_worker import JobWorker
 from app.models.user import User
 from app.models.worker import Worker
-from app.services.job_state_machine import job_transaction
-from app.services.job_validation import is_worker_online
+from app.services.job_lifecycle import (
+    accepted_friend_ids,
+    find_friendship_between,
+    get_owned_worker,
+    is_worker_online,
+    job_transaction,
+)
 from app.services.storage_service import StorageService
 from app.schemas.workers import (
     AvailablePeerGpuResponse,
@@ -123,33 +127,6 @@ async def _load_worker_gpus(db: AsyncSession, worker_id: UUID) -> list[GpuDevice
             )
         ).all()
     )
-
-
-async def get_owned_worker(
-    db: AsyncSession,
-    worker_id: UUID,
-    owner_user_id: UUID,
-    *,
-    for_update: bool = True,
-) -> Worker:
-    """Load an owned worker row, optionally locking it FOR UPDATE."""
-    stmt = select(Worker).where(Worker.worker_id == worker_id)
-    if for_update:
-        stmt = stmt.with_for_update()
-    worker = await db.scalar(stmt)
-    if worker is None:
-        raise WorkerServiceError(
-            status_code=404,
-            message="Worker not found.",
-            code="WORKER_NOT_FOUND",
-        )
-    if worker.owner_user_id != owner_user_id:
-        raise WorkerServiceError(
-            status_code=403,
-            message="You do not own this worker.",
-            code="FORBIDDEN",
-        )
-    return worker
 
 
 async def _sync_registered_gpus(
@@ -454,33 +431,13 @@ async def list_my_workers(
     )
 
 
-async def _accepted_friend_ids(db: AsyncSession, user_id: UUID) -> set[UUID]:
-    edges = (
-        await db.scalars(
-            select(Friendship).where(
-                and_(
-                    Friendship.status == "accepted",
-                    or_(
-                        Friendship.requester_id == user_id,
-                        Friendship.receiver_id == user_id,
-                    ),
-                )
-            )
-        )
-    ).all()
-    return {
-        edge.receiver_id if edge.requester_id == user_id else edge.requester_id
-        for edge in edges
-    }
-
-
 async def list_available_peer_gpus(
     db: AsyncSession,
     current_user: User,
     timeout_seconds: int,
 ) -> AvailablePeerGpusResponse:
     """Return GPUs belonging exclusively to accepted online sharing friends."""
-    friend_ids = await _accepted_friend_ids(db, current_user.user_id)
+    friend_ids = await accepted_friend_ids(db, current_user.user_id)
     if not friend_ids:
         return AvailablePeerGpusResponse(gpus=[])
 
@@ -546,8 +503,13 @@ async def probe_peer_reachability(
             code="WORKER_NOT_FOUND",
         )
     if worker.owner_user_id != current_user.user_id:
-        friend_ids = await _accepted_friend_ids(db, current_user.user_id)
-        if worker.owner_user_id not in friend_ids:
+        friendship = await find_friendship_between(
+            db,
+            current_user.user_id,
+            worker.owner_user_id,
+            accepted_only=True,
+        )
+        if friendship is None:
             raise WorkerServiceError(
                 status_code=404,
                 message="Worker not found.",

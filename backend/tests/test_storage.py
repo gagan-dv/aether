@@ -223,3 +223,38 @@ async def test_lan_discovery_udp_broadcast_responder() -> None:
         assert payload["hostname"]
     finally:
         await stop()
+
+
+def test_delete_prefix_raises_on_partial_s3_errors() -> None:
+    class _PartialFailClient:
+        def list_objects_v2(self, **_kwargs):
+            return {"Contents": [{"Key": "jobs/x/a.bin"}], "IsTruncated": False}
+
+        def delete_objects(self, **_kwargs):
+            return {"Errors": [{"Key": "jobs/x/a.bin", "Code": "InternalError"}]}
+
+    storage = StorageService(
+        endpoint_url="http://127.0.0.1:9000",
+        access_key="k",
+        secret_key="s",
+        bucket_name="b",
+        client=_PartialFailClient(),  # type: ignore[arg-type]
+    )
+    with pytest.raises(StorageServiceError) as exc_info:
+        storage.delete_prefix("jobs/x/")
+    assert exc_info.value.code == "STORAGE_DELETE_FAILED"
+
+
+def test_presign_clients_lru_bounded_and_rejects_bad_hosts() -> None:
+    cfg = Settings(
+        s3_endpoint_url="http://127.0.0.1:9000",
+        s3_public_endpoint_url="auto",
+    )
+    storage = StorageService.from_settings(cfg)
+    assert storage.resolve_public_endpoint_url("bad..host:8000") == "http://127.0.0.1:9000"
+    assert storage.resolve_public_endpoint_url("evil.com/@spoof:8000") == "http://127.0.0.1:9000"
+
+    for idx in range(45):
+        storage._get_presign_client(f"http://10.0.0.{idx + 1}:9000")
+    assert len(storage._presign_clients) <= 32
+    assert storage.public_endpoint_url in storage._presign_clients

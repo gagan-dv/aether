@@ -1,7 +1,6 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, type SpawnOptions } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { app } from 'electron';
 
 export interface WorkerStartOptions {
   apiUrl: string;
@@ -20,54 +19,112 @@ export interface ManagedWorkerStatus {
   recentLogs: string[];
 }
 
-const MAX_LOG_LINES = 30;
-const STARTUP_SETTLE_MS = 350;
-const STOP_GRACE_MS = 4000;
-
-function resolveWorkerPaths(): {
+export interface WorkerRuntimePaths {
   workerDir: string;
   agentScript: string;
   pythonBin: string;
-} | null {
-  const candidates = [
-    path.resolve(app.getAppPath(), '..', 'worker'),
-    path.resolve(app.getAppPath(), 'worker'),
-    path.resolve(__dirname_fallback(), '../../worker'),
-    path.resolve(process.cwd(), '..', 'worker'),
-    path.resolve(process.cwd(), 'worker'),
-  ];
-  if (typeof process.resourcesPath === 'string' && process.resourcesPath) {
-    candidates.push(path.join(process.resourcesPath, 'worker'));
-  }
-
-  for (const dir of candidates) {
-    const agentScript = path.join(dir, 'agent.py');
-    if (!fs.existsSync(agentScript)) {
-      continue;
-    }
-    const venvPython =
-      process.platform === 'win32'
-        ? path.join(dir, '.venv', 'Scripts', 'python.exe')
-        : path.join(dir, '.venv', 'bin', 'python');
-    const venvPython3 = path.join(dir, '.venv', 'bin', 'python3');
-
-    let pythonBin =
-      process.env.AETHER_PYTHON?.trim() ||
-      (fs.existsSync(venvPython)
-        ? venvPython
-        : fs.existsSync(venvPython3)
-          ? venvPython3
-          : process.platform === 'win32'
-            ? 'python'
-            : 'python3');
-
-    return { workerDir: dir, agentScript, pythonBin };
-  }
-  return null;
 }
 
-function __dirname_fallback(): string {
-  return typeof __dirname === 'string' ? __dirname : process.cwd();
+export interface ReadableStreamLike {
+  on(event: 'data', listener: (chunk: Buffer | string) => void): unknown;
+}
+
+export interface ChildProcessLike {
+  pid?: number;
+  exitCode: number | null;
+  killed: boolean;
+  stdout: ReadableStreamLike | null;
+  stderr: ReadableStreamLike | null;
+  once(event: 'error', listener: (err: Error) => void): unknown;
+  once(event: 'exit', listener: (code: number | null) => void): unknown;
+  on(event: 'exit', listener: (code: number | null) => void): unknown;
+  kill(signal?: NodeJS.Signals | number): boolean;
+}
+
+export interface WorkerHostAdapter {
+  resolveWorkerPaths: () => WorkerRuntimePaths | null;
+  spawnProcess: (
+    command: string,
+    args: string[],
+    options: SpawnOptions,
+  ) => ChildProcessLike;
+  env: NodeJS.ProcessEnv;
+  platform: NodeJS.Platform;
+  now: () => string;
+  startupSettleMs?: number;
+  stopGraceMs?: number;
+}
+
+const MAX_LOG_LINES = 30;
+const DEFAULT_STARTUP_SETTLE_MS = 350;
+const DEFAULT_STOP_GRACE_MS = 4000;
+
+export interface NodeWorkerHostOptions {
+  getAppPath: () => string;
+  resourcesPath?: string;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  cwd?: () => string;
+  fallbackDir?: string;
+}
+
+/**
+ * Creates the default filesystem/child_process adapter without importing Electron directly.
+ */
+export function createNodeWorkerHostAdapter(
+  options: NodeWorkerHostOptions,
+): WorkerHostAdapter {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const getCwd = options.cwd ?? (() => process.cwd());
+  const fallbackDir = options.fallbackDir ?? getCwd();
+
+  return {
+    env,
+    platform,
+    now: () => new Date().toISOString(),
+    spawnProcess: (command, args, spawnOptions) =>
+      spawn(command, args, spawnOptions),
+    resolveWorkerPaths: () => {
+      const appPath = options.getAppPath();
+      const cwd = getCwd();
+      const candidates = [
+        path.resolve(appPath, '..', 'worker'),
+        path.resolve(appPath, 'worker'),
+        path.resolve(fallbackDir, '../../worker'),
+        path.resolve(cwd, '..', 'worker'),
+        path.resolve(cwd, 'worker'),
+      ];
+      if (typeof options.resourcesPath === 'string' && options.resourcesPath) {
+        candidates.push(path.join(options.resourcesPath, 'worker'));
+      }
+
+      for (const dir of candidates) {
+        const agentScript = path.join(dir, 'agent.py');
+        if (!fs.existsSync(agentScript)) {
+          continue;
+        }
+        const venvPython =
+          platform === 'win32'
+            ? path.join(dir, '.venv', 'Scripts', 'python.exe')
+            : path.join(dir, '.venv', 'bin', 'python');
+        const venvPython3 = path.join(dir, '.venv', 'bin', 'python3');
+
+        const pythonBin =
+          env.AETHER_PYTHON?.trim() ||
+          (fs.existsSync(venvPython)
+            ? venvPython
+            : fs.existsSync(venvPython3)
+              ? venvPython3
+              : platform === 'win32'
+                ? 'python'
+                : 'python3');
+
+        return { workerDir: dir, agentScript, pythonBin };
+      }
+      return null;
+    },
+  };
 }
 
 function validateStartOptions(options: WorkerStartOptions): {
@@ -90,7 +147,10 @@ function validateStartOptions(options: WorkerStartOptions): {
 }
 
 export class ManagedWorkerController {
-  private child: ChildProcess | null = null;
+  private readonly host: WorkerHostAdapter;
+  private readonly startupSettleMs: number;
+  private readonly stopGraceMs: number;
+  private child: ChildProcessLike | null = null;
   private state: ManagedWorkerStatus['state'] = 'stopped';
   private apiUrl: string | null = null;
   private startedAt: string | null = null;
@@ -101,12 +161,18 @@ export class ManagedWorkerController {
   private stoppingIntentional = false;
   private stopPromise: Promise<ManagedWorkerStatus> | null = null;
 
+  constructor(host: WorkerHostAdapter) {
+    this.host = host;
+    this.startupSettleMs = host.startupSettleMs ?? DEFAULT_STARTUP_SETTLE_MS;
+    this.stopGraceMs = host.stopGraceMs ?? DEFAULT_STOP_GRACE_MS;
+  }
+
   isRunning(): boolean {
     return this.child !== null && this.child.exitCode === null && !this.child.killed;
   }
 
   getStatus(): ManagedWorkerStatus {
-    const paths = resolveWorkerPaths();
+    const paths = this.host.resolveWorkerPaths();
     return {
       supported: paths !== null,
       running: this.isRunning(),
@@ -137,7 +203,7 @@ export class ManagedWorkerController {
 
   async start(rawOptions: WorkerStartOptions): Promise<ManagedWorkerStatus> {
     const { apiUrl, accessToken } = validateStartOptions(rawOptions);
-    const runtime = resolveWorkerPaths();
+    const runtime = this.host.resolveWorkerPaths();
     if (!runtime) {
       this.state = 'error';
       this.error = 'Local worker script (worker/agent.py) not found.';
@@ -155,19 +221,19 @@ export class ManagedWorkerController {
     this.stoppingIntentional = false;
     this.state = 'starting';
     this.apiUrl = apiUrl;
-    this.startedAt = new Date().toISOString();
+    this.startedAt = this.host.now();
     this.exitCode = null;
     this.error = null;
     this.recentLogs = [];
     this.activeToken = accessToken;
 
-    const child = spawn(
+    const child = this.host.spawnProcess(
       runtime.pythonBin,
       ['-u', runtime.agentScript, '--api-url', apiUrl],
       {
         cwd: runtime.workerDir,
         env: {
-          ...process.env,
+          ...this.host.env,
           PYTHONUNBUFFERED: '1',
           AETHER_API_URL: apiUrl,
           AETHER_ACCESS_TOKEN: accessToken,
@@ -178,10 +244,10 @@ export class ManagedWorkerController {
     );
     this.child = child;
 
-    child.stdout?.on('data', (buf: Buffer) => {
+    child.stdout?.on('data', (buf) => {
       this.pushLogLines(buf.toString('utf-8'));
     });
-    child.stderr?.on('data', (buf: Buffer) => {
+    child.stderr?.on('data', (buf) => {
       this.pushLogLines(buf.toString('utf-8'));
     });
 
@@ -200,7 +266,7 @@ export class ManagedWorkerController {
           this.state = 'running';
         }
         done();
-      }, STARTUP_SETTLE_MS);
+      }, this.startupSettleMs);
 
       child.once('error', (err) => {
         if (this.child === child) {
@@ -263,7 +329,7 @@ export class ManagedWorkerController {
 
       child.once('exit', () => finalize());
       try {
-        if (process.platform === 'win32') {
+        if (this.host.platform === 'win32') {
           child.kill();
         } else {
           child.kill('SIGTERM');
@@ -282,7 +348,7 @@ export class ManagedWorkerController {
           }
         }
         finalize();
-      }, STOP_GRACE_MS);
+      }, this.stopGraceMs);
     });
 
     return this.stopPromise;

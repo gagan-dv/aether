@@ -1,22 +1,27 @@
-"""Pure DB-free job validation, status constants, liveness check, and runtime metadata helpers."""
+"""Pure DB-free job validation, status constants, shared predicates, and liveness checks."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from datetime import datetime, timedelta
 import re
 from typing import Any
 from uuid import UUID
 
-from shared.aether_policy import validate_relative_posix_path
+from shared.aether_policy import SUPPORTED_ARCHIVE_SUFFIXES, validate_relative_posix_path
+from sqlalchemy import and_, or_, select
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.core.exceptions import AppServiceError
 from app.models.job import Job
 from app.models.job_worker import JobWorker
 from app.models.worker import Worker
 from app.schemas.jobs import CompletedArtifactInput, JobCreateRequest
+from app.services.job_lifecycle._metadata import JobRuntimeMetadata, read_metadata
+from app.services.job_lifecycle._storage_keys import (
+    ALLOWED_OUTPUT_ARTIFACT_TYPES,
+    job_output_key,
+)
 
-# Single source of truth for job/worker lifecycle status sets and DDP limits.
 PRE_APPROVAL_JOB_STATUSES: frozenset[str] = frozenset({"pending", "pending_approval"})
 ACTIVE_JOB_STATUSES: frozenset[str] = frozenset(
     {"pending", "pending_approval", "approved", "running"}
@@ -25,6 +30,7 @@ STOPPABLE_JOB_STATUSES: frozenset[str] = ACTIVE_JOB_STATUSES
 TERMINAL_JOB_STATUSES: frozenset[str] = frozenset(
     {"completed", "failed", "rejected", "stopped"}
 )
+DRAINING_JOB_STATUSES: frozenset[str] = frozenset({"stopped", "failed"})
 TERMINAL_WORKER_STATUSES: frozenset[str] = frozenset(
     {"completed", "failed", "rejected", "stopped"}
 )
@@ -35,11 +41,22 @@ DDP_MASTER_PORT_MIN = 29500
 DDP_MASTER_PORT_MAX = 29699
 
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-_ARCHIVE_SUFFIXES = (".zip", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".tar")
 
 
 class JobServiceError(AppServiceError):
     """Domain error raised across job submission, approval, claiming, and execution."""
+
+
+def draining_job_predicate(*, include_approved: bool = False) -> ColumnElement[bool]:
+    """Match running jobs plus stopped/failed jobs that still have unfinished JobWorker rows."""
+    active_statuses = ("approved", "running") if include_approved else ("running",)
+    return or_(
+        Job.status.in_(active_statuses),
+        and_(
+            Job.status.in_(DRAINING_JOB_STATUSES),
+            Job.job_id.in_(select(JobWorker.job_id).where(JobWorker.finished_at.is_(None))),
+        ),
+    )
 
 
 def is_worker_online(worker: Worker, now: datetime, timeout_seconds: int) -> bool:
@@ -72,7 +89,7 @@ def validate_relative_path(raw: str, field: str, *, require_py: bool = False) ->
 
 
 def validate_archive_filename(raw: str) -> str:
-    """Validate an uploaded project archive basename and extension."""
+    """Validate an uploaded project archive basename and supported extension."""
     cleaned = raw.strip()
     if (
         not cleaned
@@ -86,7 +103,7 @@ def validate_archive_filename(raw: str) -> str:
             "archive_filename must be a plain filename without directories.",
             "archive_filename",
         )
-    if not cleaned.lower().endswith(_ARCHIVE_SUFFIXES):
+    if not cleaned.lower().endswith(SUPPORTED_ARCHIVE_SUFFIXES):
         raise _validation_error(
             "archive_filename must end with .zip, .tar, .tar.gz, .tgz, .tar.bz2, or .tar.xz.",
             "archive_filename",
@@ -178,15 +195,22 @@ def validate_declared_artifacts(
     job_id: UUID,
     artifacts: list[CompletedArtifactInput],
 ) -> list[tuple[str, str, str, str, int]]:
-    """Validate worker-declared output artifacts stay scoped under jobs/{job_id}/output/."""
-    expected_prefix = f"jobs/{job_id}/output/"
+    """Validate worker-declared output artifacts match allowed types and exact storage keys."""
     validated: list[tuple[str, str, str, str, int]] = []
     seen_keys: set[str] = set()
     for item in artifacts:
-        if not item.storage_key.startswith(expected_prefix):
+        artifact_type = item.artifact_type.strip()
+        if artifact_type not in ALLOWED_OUTPUT_ARTIFACT_TYPES:
+            raise _validation_error(
+                f"artifact_type must be one of {sorted(ALLOWED_OUTPUT_ARTIFACT_TYPES)}.",
+                "artifact_type",
+            )
+        rel_name = validate_relative_path(item.artifact_name, "artifact_name")
+        expected_key = job_output_key(job_id, rel_name)
+        if item.storage_key != expected_key:
             raise JobServiceError(
                 status_code=422,
-                message=f"Output artifact storage_key must start with '{expected_prefix}'.",
+                message=f"Output artifact storage_key must equal '{expected_key}'.",
                 code="INVALID_STORAGE_KEY",
             )
         if item.storage_key in seen_keys:
@@ -194,9 +218,9 @@ def validate_declared_artifacts(
         seen_keys.add(item.storage_key)
         validated.append(
             (
-                validate_relative_path(item.artifact_name, "artifact_name"),
-                item.artifact_type.strip(),
-                item.storage_key,
+                rel_name,
+                artifact_type,
+                expected_key,
                 validate_sha256(item.file_hash, "file_hash"),
                 item.size_bytes,
             )
@@ -204,48 +228,16 @@ def validate_declared_artifacts(
     return validated
 
 
-# ---------------------------------------------------------------------------
-# Typed runtime_metadata invariants (single owner of JSONB copy/reassign)
-# ---------------------------------------------------------------------------
-
-
-def read_runtime_metadata(job: Job) -> dict[str, Any]:
-    return dict(job.runtime_metadata or {})
-
-
-def mutate_runtime_metadata(job: Job, mutator: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
-    """Copy, mutate, and reassign job.runtime_metadata so SQLAlchemy always marks it dirty."""
-    meta = read_runtime_metadata(job)
-    mutator(meta)
-    job.runtime_metadata = meta
-    return meta
-
-
-def finalized_workers_map(meta: dict[str, Any]) -> dict[str, bool]:
-    raw = meta.get("finalized_workers")
-    return dict(raw) if isinstance(raw, dict) else {}
-
-
-def mark_worker_finalized(meta: dict[str, Any], worker_id: UUID) -> None:
-    finalized = finalized_workers_map(meta)
-    finalized[str(worker_id)] = True
-    meta["finalized_workers"] = finalized
-
-
-def is_worker_finalized(job: Job, job_worker: JobWorker) -> bool:
-    meta = read_runtime_metadata(job)
-    finalized = finalized_workers_map(meta)
-    return (
-        job_worker.finished_at is not None
-        or str(job_worker.worker_id) in finalized
-        or (job.training_mode == "single" and bool(meta.get("execution_finalized", False)))
-    )
-
-
-def assert_worker_completable(job: Job, job_worker: JobWorker) -> None:
+def assert_worker_completable(
+    job: Job,
+    job_worker: JobWorker,
+    *,
+    meta: JobRuntimeMetadata | None = None,
+) -> None:
+    resolved_meta = meta if meta is not None else read_metadata(job)
     if (
         job_worker.started_at is None
-        or is_worker_finalized(job, job_worker)
+        or resolved_meta.is_worker_finalized(job, job_worker)
         or job.status not in {"running", "stopped", "failed"}
         or job_worker.status not in ACTIVE_WORKER_STATUSES
     ):

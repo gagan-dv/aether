@@ -18,10 +18,11 @@ from starlette.websockets import WebSocketDisconnect
 from app.core.database import get_db
 from app.main import create_app
 from app.models.job import Job
+from app.models.job_worker import JobWorker
 from app.models.worker import Worker
-from app.services import job_preview, job_validation
-from app.services.job_sweeper import sweep_stale_jobs_and_workers
-from app.services.job_validation import JobServiceError
+from app.services import job_preview
+from app.services.job_lifecycle import JobServiceError, sweep_stale_jobs_and_workers
+from app.services.job_lifecycle import _validation as job_validation
 from app.services.storage_service import StorageService, StorageServiceError
 from shared import aether_policy
 from tests.conftest import TEST_DATABASE_URL, auth_headers, register_user
@@ -847,7 +848,7 @@ async def test_concurrency_guards_s3_cleanup_and_output_verification(
         assert dup_comp.json()["code"] == "JOB_ALREADY_TERMINAL"
         detail_after = (await client.get(f"/api/v1/jobs/{run_jid}", headers=bob_h)).json()
         assert detail_after["phase_timings"]["t_train"] == pytest.approx(0.5)
-        assert detail_after["error_message"] == "First cleanup report"
+        assert detail_after["error_message"] == "Stop requested by Bob Concur."
 
         # 4. Worker offline approval check + re-register reconciles running orphan job
         c_live = (
@@ -1692,9 +1693,9 @@ async def test_pre_approval_code_preview_safety_and_binary_guards(
             await client.post(f"/api/v1/jobs/{job_id}/upload-complete", headers=bob_h)
         ).status_code == 200
 
-        # Non-participant receives 404 (not 403/200)
+        # Non-participant receives 403 FORBIDDEN (consistent with REST and WS 4403)
         outsider_resp = await client.get(f"/api/v1/jobs/{job_id}/preview", headers=stranger_h)
-        assert outsider_resp.status_code == 404
+        assert outsider_resp.status_code == 403
 
         # Approver inspects file tree, entry/requirements ordering, code, binary summary, and AST warnings
         preview_resp = await client.get(f"/api/v1/jobs/{job_id}/preview", headers=alice_h)
@@ -1852,3 +1853,333 @@ def test_job_preview_ast_policy_matches_worker_safety() -> None:
         )
     assert tar_err.value.status_code == 422
     assert tar_err.value.code == "INVALID_ARCHIVE_PATH"
+
+    # Shared format detection treats valid zip bytes consistently even if misnamed .tar.gz.
+    misnamed_zip, _ = _build_zip_bytes({"train.py": "print('ok')\n"})
+    assert aether_policy.detect_archive_format("bundle.tar.gz", source=misnamed_zip) == "zip"
+    total_files, listed_files, _previews, _truncated, _warnings = job_preview._inspect_archive_bytes(
+        misnamed_zip,
+        archive_filename="bundle.tar.gz",
+        entry_file="train.py",
+        requirements_file=None,
+    )
+    assert total_files == 1
+    assert listed_files[0].path == "train.py"
+
+
+def test_participant_authorization_consistent_across_rest_ws_and_preview(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sender, approver, and worker-owner-without-approval share one rule across REST, WS, and preview."""
+    import asyncio
+
+    test_app = create_app()
+    engine = create_async_engine(TEST_DATABASE_URL, poolclass=NullPool)
+    session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    monkeypatch.setattr("app.main.get_session_factory", lambda: session_factory)
+
+    async def _reset() -> None:
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "TRUNCATE TABLE "
+                    "artifacts, job_events, job_workers, job_approvals, "
+                    "jobs, gpu_devices, workers, friendships, revoked_tokens, users "
+                    "CASCADE"
+                )
+            )
+
+    asyncio.run(_reset())
+
+    async def _override_db():
+        async with session_factory() as session:
+            yield session
+
+    test_app.dependency_overrides[get_db] = _override_db
+    try:
+        with TestClient(test_app) as tc:
+            sender = tc.post(
+                "/api/v1/auth/register",
+                json={"name": "Auth Sender", "email": "authp-s@aether.dev", "password": "password123"},
+            ).json()
+            approver = tc.post(
+                "/api/v1/auth/register",
+                json={"name": "Auth Approver", "email": "authp-a@aether.dev", "password": "password123"},
+            ).json()
+            worker_owner = tc.post(
+                "/api/v1/auth/register",
+                json={"name": "Auth Worker Owner", "email": "authp-w@aether.dev", "password": "password123"},
+            ).json()
+            outsider = tc.post(
+                "/api/v1/auth/register",
+                json={"name": "Auth Outsider", "email": "authp-o@aether.dev", "password": "password123"},
+            ).json()
+
+            sender_h = auth_headers(sender["access_token"])
+            approver_h = auth_headers(approver["access_token"])
+            owner_h = auth_headers(worker_owner["access_token"])
+            outsider_h = auth_headers(outsider["access_token"])
+
+            freq = tc.post(
+                "/api/v1/friends/requests",
+                json={"aether_id": approver["user"]["aether_id"]},
+                headers=sender_h,
+            ).json()
+            assert (
+                tc.post(
+                    f"/api/v1/friends/requests/{freq['friendship_id']}/respond",
+                    json={"decision": "accepted"},
+                    headers=approver_h,
+                ).status_code
+                == 200
+            )
+
+            approver_wid = tc.post(
+                "/api/v1/workers/register",
+                json={"worker_name": "authp-w0", "hostname": "h0", "gpu_devices": []},
+                headers=approver_h,
+            ).json()["worker_id"]
+            assert (
+                tc.patch(
+                    f"/api/v1/workers/{approver_wid}/sharing",
+                    json={"sharing_enabled": True},
+                    headers=approver_h,
+                ).status_code
+                == 200
+            )
+            owner_wid = tc.post(
+                "/api/v1/workers/register",
+                json={"worker_name": "authp-w1", "hostname": "h1", "gpu_devices": []},
+                headers=owner_h,
+            ).json()["worker_id"]
+
+            zip_bytes, zip_sha = _build_zip_bytes({"train.py": "print('ok')\n"})
+            created = tc.post(
+                "/api/v1/jobs",
+                json={
+                    "job_name": "auth-parity-job",
+                    "target_worker_id": approver_wid,
+                    "entry_file": "train.py",
+                    "configuration": {},
+                    "archive_filename": "parity.zip",
+                    "archive_sha256": zip_sha,
+                    "archive_size_bytes": len(zip_bytes),
+                },
+                headers=sender_h,
+            ).json()
+            job_id = created["job"]["job_id"]
+
+            # Attach worker_owner solely via JobWorker (no JobApproval row) to verify the reconciled rule.
+            async def _attach_worker() -> None:
+                async with session_factory() as session:
+                    session.add(
+                        JobWorker(
+                            job_id=UUID(job_id),
+                            worker_id=UUID(owner_wid),
+                            worker_rank=1,
+                            status="pending",
+                        )
+                    )
+                    await session.commit()
+
+            asyncio.run(_attach_worker())
+
+            # Sender, approver, and worker_owner are all allowed on REST events and preview (409 = auth passed).
+            for hdrs in (sender_h, approver_h, owner_h):
+                ev_resp = tc.get(f"/api/v1/jobs/{job_id}/events", headers=hdrs)
+                assert ev_resp.status_code == 200, ev_resp.text
+                prev_resp = tc.get(f"/api/v1/jobs/{job_id}/preview", headers=hdrs)
+                assert prev_resp.status_code == 409
+                assert prev_resp.json()["code"] == "INPUT_ARCHIVE_NOT_READY"
+
+            # Outsider is consistently denied across REST (403), preview (403), and WebSocket (4403).
+            assert tc.get(f"/api/v1/jobs/{job_id}/events", headers=outsider_h).status_code == 403
+            assert tc.get(f"/api/v1/jobs/{job_id}/preview", headers=outsider_h).status_code == 403
+
+            for allowed_tok in (sender["access_token"], approver["access_token"], worker_owner["access_token"]):
+                with tc.websocket_connect(f"/api/v1/jobs/{job_id}/ws?token={allowed_tok}") as ws:
+                    frame = ws.receive_json()
+                    assert frame["type"] in {"event", "status"}
+
+            with pytest.raises(WebSocketDisconnect) as ws_err:
+                with tc.websocket_connect(f"/api/v1/jobs/{job_id}/ws?token={outsider['access_token']}") as ws:
+                    ws.receive_json()
+            assert ws_err.value.code == 4403
+    finally:
+        asyncio.run(engine.dispose())
+
+
+@pytest.mark.asyncio
+async def test_late_rank_unfriend_fails_without_wiping_running_ddp_s3_prefix(
+    client: httpx.AsyncClient,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """When Rank 0 is running and Rank 1's owner is unfriended before claim, S3 is preserved."""
+    from sqlalchemy import delete as sa_delete
+    from app.models.friendship import Friendship
+    from app.services.storage_service import StorageService
+
+    sender = await register_user(client, "LR Sender", "lr-s@aether.dev")
+    peer0 = await register_user(client, "LR Peer0", "lr-p0@aether.dev")
+    peer1 = await register_user(client, "LR Peer1", "lr-p1@aether.dev")
+    sender_h = auth_headers(sender["token"])
+    p0_h = auth_headers(peer0["token"])
+    p1_h = auth_headers(peer1["token"])
+
+    w0_id = await _register_worker(client, p0_h, worker_name="lr-w0")
+    w1_id = await _register_worker(client, p1_h, worker_name="lr-w1")
+    await _become_friends(client, sender_h, peer0["aether_id"], p0_h)
+    await _become_friends(client, sender_h, peer1["aether_id"], p1_h)
+
+    storage = StorageService.from_settings()
+    storage.ensure_bucket_exists()
+    zip_bytes, zip_sha = _build_zip_bytes({"train.py": "print('ddp')\n"})
+    created = (
+        await client.post(
+            "/api/v1/jobs",
+            json={
+                "job_name": "lr-unfriend-ddp",
+                "training_mode": "distributed",
+                "target_worker_ids": [w0_id, w1_id],
+                "entry_file": "train.py",
+                "configuration": {},
+                "archive_filename": "lr.zip",
+                "archive_sha256": zip_sha,
+                "archive_size_bytes": len(zip_bytes),
+            },
+            headers=sender_h,
+        )
+    ).json()
+    job_id = created["job"]["job_id"]
+    storage_key = created["storage_key"]
+    try:
+        assert httpx.put(created["upload_url"], content=zip_bytes, timeout=10.0).status_code in {200, 204}
+        assert (await client.post(f"/api/v1/jobs/{job_id}/upload-complete", headers=sender_h)).status_code == 200
+        assert (await client.post(f"/api/v1/jobs/{job_id}/respond", json={"decision": "approved"}, headers=p0_h)).status_code == 200
+        assert (await client.post(f"/api/v1/jobs/{job_id}/respond", json={"decision": "approved"}, headers=p1_h)).status_code == 200
+
+        # Rank 0 claims first -> job is now running.
+        c0 = (await client.post(f"/api/v1/workers/{w0_id}/jobs/claim", headers=p0_h)).json()
+        assert c0["job"]["status"] == "running"
+
+        # Remove friendship with Rank 1 owner directly (simulating race before Rank 1 claims).
+        async with db_session_factory() as db:
+            await db.execute(
+                sa_delete(Friendship).where(
+                    (Friendship.requester_id == UUID(peer1["user_id"]))
+                    | (Friendship.receiver_id == UUID(peer1["user_id"]))
+                )
+            )
+            await db.commit()
+
+        # Rank 1 poll sees missing friendship, fails the job (NOT rejected), cancels Rank 0,
+        # and MUST keep the input archive in RustFS while Rank 0 is still executing.
+        c1 = (await client.post(f"/api/v1/workers/{w1_id}/jobs/claim", headers=p1_h)).json()
+        assert c1["job"] is None
+        detail = (await client.get(f"/api/v1/jobs/{job_id}", headers=sender_h)).json()
+        assert detail["status"] == "failed"
+        statuses_by_rank = {w["worker_rank"]: w["status"] for w in detail["workers"]}
+        assert statuses_by_rank == {0: "cancelling", 1: "failed"}
+        assert storage.get_object_metadata(storage_key).size_bytes == len(zip_bytes)
+    finally:
+        storage.delete_prefix(f"jobs/{job_id}/")
+
+
+@pytest.mark.asyncio
+async def test_sweeper_rechecks_staleness_and_kill_switch_finalizes_unstarted_sibling(
+    client: httpx.AsyncClient,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from app.services.job_lifecycle._sweeper import _reclaim_stale_worker_jobs
+
+    sender = await register_user(client, "SW Sender", "sw-s@aether.dev")
+    peer0 = await register_user(client, "SW Peer0", "sw-p0@aether.dev")
+    peer1 = await register_user(client, "SW Peer1", "sw-p1@aether.dev")
+    sender_h = auth_headers(sender["token"])
+    p0_h = auth_headers(peer0["token"])
+    p1_h = auth_headers(peer1["token"])
+
+    w0_id = await _register_worker(client, p0_h, worker_name="sw-w0")
+    w1_id = await _register_worker(client, p1_h, worker_name="sw-w1")
+    await _become_friends(client, sender_h, peer0["aether_id"], p0_h)
+    await _become_friends(client, sender_h, peer1["aether_id"], p1_h)
+
+    zip_bytes, zip_sha = _build_zip_bytes({"train.py": "print('sw')\n"})
+    created = (
+        await client.post(
+            "/api/v1/jobs",
+            json={
+                "job_name": "sw-ddp-job",
+                "training_mode": "distributed",
+                "target_worker_ids": [w0_id, w1_id],
+                "entry_file": "train.py",
+                "configuration": {},
+                "archive_filename": "sw.zip",
+                "archive_sha256": zip_sha,
+                "archive_size_bytes": len(zip_bytes),
+            },
+            headers=sender_h,
+        )
+    ).json()
+    job_id = created["job"]["job_id"]
+    try:
+        assert httpx.put(created["upload_url"], content=zip_bytes, timeout=10.0).status_code in {200, 204}
+        assert (await client.post(f"/api/v1/jobs/{job_id}/upload-complete", headers=sender_h)).status_code == 200
+
+        # Non-participant gets 403 FORBIDDEN (not TARGET_NOT_FRIEND oracle).
+        outsider = await register_user(client, "SW Out", "sw-o@aether.dev")
+        out_resp = await client.post(
+            f"/api/v1/jobs/{job_id}/respond",
+            json={"decision": "approved"},
+            headers=auth_headers(outsider["token"]),
+        )
+        assert out_resp.status_code == 403
+        assert out_resp.json()["code"] == "FORBIDDEN"
+
+        assert (await client.post(f"/api/v1/jobs/{job_id}/respond", json={"decision": "approved"}, headers=p0_h)).status_code == 200
+        assert (await client.post(f"/api/v1/jobs/{job_id}/respond", json={"decision": "approved"}, headers=p1_h)).status_code == 200
+
+        # Retry on already-approved job returns 409 JOB_NOT_PENDING even before friendship lock.
+        retry_resp = await client.post(
+            f"/api/v1/jobs/{job_id}/respond",
+            json={"decision": "approved"},
+            headers=p0_h,
+        )
+        assert retry_resp.status_code == 409
+        assert retry_resp.json()["code"] == "JOB_NOT_PENDING"
+
+        # Rank 0 claims; Rank 1 remains assigned (unstarted).
+        assert (await client.post(f"/api/v1/workers/{w0_id}/jobs/claim", headers=p0_h)).json()["job"]["status"] == "running"
+
+        # Freshly heartbeated worker passed as a stale candidate MUST be skipped post-lock.
+        reconciled: list[UUID] = []
+        async with db_session_factory() as db:
+            async def _fake_reconcile(_w, j):
+                reconciled.append(j.job_id)
+                return []
+
+            _prefixes, touched = await _reclaim_stale_worker_jobs(
+                db,
+                [(UUID(w0_id), UUID(job_id))],
+                offline_cutoff=datetime.now(UTC) - timedelta(seconds=60),
+                should_reconcile=lambda _j: True,
+                reconcile_fn=_fake_reconcile,
+                record_job=lambda _jid: None,
+            )
+            await db.rollback()
+        assert touched == 0
+        assert reconciled == []
+
+        # Kill switch on Rank 0 marks Rank 0 cancelling while Rank 1 (unstarted) finishes as stopped immediately.
+        ks = await client.patch(f"/api/v1/workers/{w0_id}/sharing", json={"sharing_enabled": False}, headers=p0_h)
+        assert ks.status_code == 200
+        detail = (await client.get(f"/api/v1/jobs/{job_id}", headers=sender_h)).json()
+        assert detail["status"] == "stopped"
+        by_rank = {w["worker_rank"]: w for w in detail["workers"]}
+        assert by_rank[0]["status"] == "cancelling"
+        assert by_rank[1]["status"] == "stopped"
+        assert by_rank[1]["finished_at"] is not None
+    finally:
+        from app.services.storage_service import StorageService
+
+        StorageService.from_settings().delete_prefix(f"jobs/{job_id}/")

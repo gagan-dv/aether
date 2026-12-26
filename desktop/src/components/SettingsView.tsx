@@ -14,16 +14,17 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import {
-  ApiError,
-  api,
-  getApiBaseUrl,
-  type ServerHealthResult,
-} from '../services/api';
-import { isLoopbackHost } from '../services/config';
+import { getErrorMessage } from '../services/apiClient';
+import { authAndPeersApi } from '../services/authAndPeersApi';
+import { useServerConnection } from '../sync/serverConnectionStore';
 import type { LocalWorkerSummary, User } from '../types/aether';
-import type { LanDiscoveredServer, ManagedWorkerStatus } from '../vite-env';
+import type { ManagedWorkerStatus } from '../vite-env';
 import { buildHardwarePills } from '../utils/format';
+import {
+  formatHostDisplay,
+  isLoopbackHost,
+  isNonLoopbackUrlHost,
+} from '../utils/serverUrl';
 import { CopyIdControl } from './CopyIdControl';
 import { ModalDialog } from './ModalDialog';
 import { ServerUrlControl } from './ServerUrlControl';
@@ -41,23 +42,6 @@ interface SettingsViewProps {
   onClose: () => void;
 }
 
-function formatHostDisplay(url: string): string {
-  try {
-    return new URL(url).host;
-  } catch {
-    return url;
-  }
-}
-
-function isNonLoopbackUrlHost(url: string): boolean {
-  try {
-    const { hostname } = new URL(url);
-    return Boolean(hostname) && !isLoopbackHost(hostname);
-  } catch {
-    return false;
-  }
-}
-
 export function SettingsView({
   user,
   localWorker,
@@ -70,13 +54,8 @@ export function SettingsView({
   onUserUpdated,
   onClose,
 }: SettingsViewProps) {
-  const [savedUrl, setSavedUrl] = useState(() => getApiBaseUrl());
-  const [healthResult, setHealthResult] = useState<ServerHealthResult | null>(
-    null,
-  );
-  const [discoveredLanServers, setDiscoveredLanServers] = useState<
-    LanDiscoveredServer[]
-  >([]);
+  const { savedUrl, healthResult, discoveredServers: discoveredLanServers } =
+    useServerConnection();
 
   const [isEditingName, setIsEditingName] = useState(false);
   const [nameInput, setNameInput] = useState(user.name);
@@ -126,7 +105,7 @@ export function SettingsView({
     setNameError(null);
     setIsSavingName(true);
     try {
-      const updated = await api.updateProfileName(trimmed);
+      const updated = await authAndPeersApi.updateProfileName(trimmed);
       onUserUpdated?.(updated);
       setIsEditingName(false);
       setNameSavedBadge(true);
@@ -138,11 +117,7 @@ export function SettingsView({
         setNameSavedBadge(false);
       }, 2200);
     } catch (error) {
-      setNameError(
-        error instanceof ApiError
-          ? error.message
-          : 'Unable to update display name.',
-      );
+      setNameError(getErrorMessage(error, 'Unable to update display name.'));
     } finally {
       setIsSavingName(false);
     }
@@ -224,9 +199,6 @@ export function SettingsView({
             <ServerUrlControl
               inputId="settings-server-url"
               variant="settings"
-              onActiveUrlChange={setSavedUrl}
-              onHealthResultChange={setHealthResult}
-              onDiscoveredServersChange={setDiscoveredLanServers}
               onSwitchServerUrl={onSwitchServerUrl}
             />
           </section>

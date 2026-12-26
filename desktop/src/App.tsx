@@ -7,13 +7,10 @@ import { RegisterView } from './components/RegisterView';
 import { SettingsView } from './components/SettingsView';
 import { TopNavBar } from './components/TopNavBar';
 import { ClusterSyncProvider, useClusterSync } from './context/ClusterSyncContext';
-import {
-  api,
-  getApiBaseUrl,
-  resetApiBaseUrl,
-  setApiBaseUrl,
-  setUnauthorizedHandler,
-} from './services/api';
+import { setUnauthorizedHandler } from './services/apiClient';
+import { authAndPeersApi } from './services/authAndPeersApi';
+import { getApiBaseUrl } from './services/config';
+import { resetServerUrl, saveServerUrl } from './sync/serverConnectionStore';
 import type { ActiveNavId, AppScreen, AuthResponse, User } from './types/aether';
 import type { ManagedWorkerStatus } from './vite-env';
 
@@ -191,7 +188,7 @@ export function App() {
   const handleStartManagedWorker = useCallback(
     async (onStarted: () => void) => {
       const startFn = window.aetherWorker?.start;
-      const accessToken = api.getAccessToken();
+      const accessToken = authAndPeersApi.getAccessToken();
       if (!startFn || !accessToken || workerActionBusy) {
         return;
       }
@@ -249,7 +246,7 @@ export function App() {
     let active = true;
     async function restoreSession() {
       try {
-        const existing = await api.getSession();
+        const existing = await authAndPeersApi.getSession();
         if (active && existing) {
           setUser(existing.user);
           setScreen('home');
@@ -292,7 +289,7 @@ export function App() {
         const stopped = await window.aetherWorker.stop().catch(() => null);
         if (stopped) setManagedWorkerStatus(stopped);
       }
-      await api.logout();
+      await authAndPeersApi.logout();
       resetSessionState();
     } finally {
       setIsLoggingOut(false);
@@ -306,12 +303,12 @@ export function App() {
           const stopped = await window.aetherWorker.stop().catch(() => null);
           if (stopped) setManagedWorkerStatus(stopped);
         }
-        await api.logout();
+        await authAndPeersApi.logout();
       } finally {
         if (nextUrl === null) {
-          resetApiBaseUrl();
+          resetServerUrl();
         } else {
-          setApiBaseUrl(nextUrl);
+          saveServerUrl(nextUrl);
         }
         resetSessionState();
       }

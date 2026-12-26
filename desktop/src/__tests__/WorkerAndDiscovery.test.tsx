@@ -1,5 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { HomeView } from '../components/HomeView';
 import { ServerUrlControl } from '../components/ServerUrlControl';
 import { SettingsView } from '../components/SettingsView';
@@ -7,6 +7,11 @@ import {
   ClusterSyncProvider,
   type ClusterSyncAdapter,
 } from '../context/ClusterSyncContext';
+import { getApiBaseUrl } from '../services/config';
+import {
+  getServerConnectionSnapshot,
+  resetServerConnectionStore,
+} from '../sync/serverConnectionStore';
 import type { JobDetail, User } from '../types/aether';
 import type { ManagedWorkerStatus } from '../vite-env';
 
@@ -31,9 +36,16 @@ const STOPPED_WORKER: ManagedWorkerStatus = {
   recentLogs: [],
 };
 
+beforeEach(() => {
+  window.localStorage.clear();
+  resetServerConnectionStore();
+});
+
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  window.localStorage.clear();
+  resetServerConnectionStore();
   delete window.aetherDiscovery;
   delete window.aetherWorker;
 });
@@ -58,13 +70,10 @@ describe('LAN Auto-Discovery and Electron Managed Worker Controls', () => {
       }),
     );
 
-    const onActiveUrlChange = vi.fn();
-
     render(
       <ServerUrlControl
         inputId="lan-test-url"
         variant="drawer"
-        onActiveUrlChange={onActiveUrlChange}
       />,
     );
 
@@ -77,7 +86,8 @@ describe('LAN Auto-Discovery and Electron Managed Worker Controls', () => {
     fireEvent.click(pill);
 
     await waitFor(() => {
-      expect(onActiveUrlChange).toHaveBeenCalledWith('http://192.168.1.42:8000');
+      expect(getApiBaseUrl()).toBe('http://192.168.1.42:8000');
+      expect(getServerConnectionSnapshot().savedUrl).toBe('http://192.168.1.42:8000');
     });
     const input = screen.getByLabelText('Server URL') as HTMLInputElement;
     expect(input.value).toBe('http://192.168.1.42:8000');
@@ -212,7 +222,7 @@ describe('LAN Auto-Discovery and Electron Managed Worker Controls', () => {
     ).toBeNull();
   });
 
-  it('does not re-trigger LAN scan when ServerUrlControl receives inline onDiscoveredServersChange callbacks', async () => {
+  it('does not re-trigger LAN scan across ServerUrlControl rerenders', async () => {
     const scanMock = vi.fn().mockResolvedValue([]);
     window.aetherDiscovery = { scan: scanMock };
 
@@ -220,7 +230,6 @@ describe('LAN Auto-Discovery and Electron Managed Worker Controls', () => {
       <ServerUrlControl
         inputId="inline-cb-url"
         variant="settings"
-        onDiscoveredServersChange={() => {}}
       />,
     );
     await waitFor(() => expect(scanMock).toHaveBeenCalledTimes(1));
@@ -229,14 +238,12 @@ describe('LAN Auto-Discovery and Electron Managed Worker Controls', () => {
       <ServerUrlControl
         inputId="inline-cb-url"
         variant="settings"
-        onDiscoveredServersChange={() => {}}
       />,
     );
     rerender(
       <ServerUrlControl
         inputId="inline-cb-url"
         variant="settings"
-        onDiscoveredServersChange={() => {}}
       />,
     );
     expect(scanMock).toHaveBeenCalledTimes(1);
@@ -289,9 +296,24 @@ describe('LAN Auto-Discovery and Electron Managed Worker Controls', () => {
         incoming_requests: [],
         outgoing_requests: [],
       }),
-      getMyWorkersRaw: vi.fn().mockResolvedValue({
-        workers: [],
-        heartbeat_timeout_seconds: 30,
+      getLocalWorkerState: vi.fn().mockResolvedValue({
+        localGpu: {
+          worker_id: null,
+          gpu_name: 'No Local GPU Worker Registered',
+          architecture: 'offline',
+          worker_name: 'unregistered',
+          hostname: null,
+          advertised_host: null,
+          cuda_version: 'NVML offline',
+          available_vram_mb: 0,
+          total_vram_mb: 0,
+          utilization_percent: 0,
+          temperature_c: null,
+          sharing_enabled: false,
+          worker_status: 'offline',
+          listen_port: null,
+        },
+        localWorker: null,
       }),
       toggleGpuSharing: vi.fn(),
     };

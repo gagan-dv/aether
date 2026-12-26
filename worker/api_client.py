@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from dataclasses import dataclass
 import hashlib
 import logging
 from pathlib import Path
 import threading
 import time
+from typing import Literal
 
 import httpx
 
@@ -50,6 +52,105 @@ class HeartbeatResult:
     sharing_enabled: bool
     cancelling_job_ids: frozenset[str] = frozenset()
     cancelling_job_worker_ids: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True, slots=True)
+class ClaimedJob:
+    """Typed claim payload decoded once at the control-plane adapter seam."""
+
+    job_id: str
+    job_worker_id: str | None
+    entry_file: str
+    requirements_file: str | None
+    archive_filename: str
+    input_download_url: str
+    input_sha256: str
+    resume_download_url: str | None
+    resume_sha256: str | None
+    resume_filename: str
+    training_mode: Literal["single", "distributed"]
+    worker_rank: int
+    world_size: int
+    master_addr: str | None
+    master_port: int | None
+    ddp_backend: Literal["auto", "nccl", "gloo"]
+    min_vram_mb: int
+    timeout_seconds: float | None
+
+
+def parse_claimed_job(payload: dict[str, object]) -> ClaimedJob | None:
+    """Decode /jobs/claim JSON into a typed ClaimedJob, or None when no job is queued."""
+    raw_job = payload.get("job")
+    if not isinstance(raw_job, dict) or not raw_job.get("job_id"):
+        return None
+
+    assignment = (
+        raw_job.get("worker_assignment")
+        if isinstance(raw_job.get("worker_assignment"), dict)
+        else {}
+    )
+    raw_jwid = assignment.get("job_worker_id")
+    raw_req = raw_job.get("requirements_file")
+    requirements_file = raw_req.strip() if isinstance(raw_req, str) and raw_req.strip() else None
+
+    raw_mode = str(payload.get("training_mode") or raw_job.get("training_mode") or "single")
+    training_mode: Literal["single", "distributed"] = (
+        "distributed" if raw_mode == "distributed" else "single"
+    )
+    raw_rank = payload.get("worker_rank")
+    if raw_rank is None:
+        raw_rank = raw_job.get("worker_rank")
+    if raw_rank is None:
+        raw_rank = assignment.get("worker_rank", 0)
+
+    raw_world_size = payload.get("world_size")
+    if raw_world_size is None:
+        raw_world_size = raw_job.get("world_size", 1)
+
+    raw_addr = payload.get("master_addr") or raw_job.get("master_addr")
+    raw_port = payload.get("master_port") or raw_job.get("master_port")
+    raw_backend = str(payload.get("ddp_backend") or raw_job.get("ddp_backend") or "auto")
+    ddp_backend: Literal["auto", "nccl", "gloo"] = (
+        raw_backend if raw_backend in {"auto", "nccl", "gloo"} else "auto"  # type: ignore[assignment]
+    )
+
+    job_config = raw_job.get("configuration")
+    min_vram_mb = (
+        int(job_config["min_vram_mb"])
+        if isinstance(job_config, dict) and isinstance(job_config.get("min_vram_mb"), (int, float))
+        else 0
+    )
+    timeout_seconds = (
+        float(job_config["timeout_seconds"])
+        if isinstance(job_config, dict) and isinstance(job_config.get("timeout_seconds"), (int, float))
+        else None
+    )
+
+    return ClaimedJob(
+        job_id=str(raw_job["job_id"]),
+        job_worker_id=str(raw_jwid) if raw_jwid else None,
+        entry_file=str(raw_job["entry_file"]),
+        requirements_file=requirements_file,
+        archive_filename=Path(str(payload.get("archive_filename") or "input.zip")).name or "input.zip",
+        input_download_url=str(payload["input_download_url"]),
+        input_sha256=str(payload["input_sha256"]),
+        resume_download_url=(
+            str(payload["resume_download_url"]) if payload.get("resume_download_url") else None
+        ),
+        resume_sha256=str(payload["resume_sha256"]) if payload.get("resume_sha256") else None,
+        resume_filename=(
+            Path(str(payload.get("resume_filename") or "checkpoint_latest.pt")).name
+            or "checkpoint_latest.pt"
+        ),
+        training_mode=training_mode,
+        worker_rank=int(raw_rank),
+        world_size=int(raw_world_size),
+        master_addr=str(raw_addr).strip() if raw_addr else None,
+        master_port=int(raw_port) if isinstance(raw_port, (int, float)) else None,
+        ddp_backend=ddp_backend,
+        min_vram_mb=min_vram_mb,
+        timeout_seconds=timeout_seconds,
+    )
 
 
 class TokenManager:
@@ -108,8 +209,9 @@ def http_with_retry(
     max_attempts: int = 4,
     base_delay: float = 0.4,
     on_unauthorized: Callable[[], None] | None = None,
+    raise_for_status: bool = True,
 ) -> httpx.Response:
-    """Retry transient transport or 5xx responses with exponential backoff."""
+    """Retry transient transport or 5xx responses with exponential backoff and 401 refresh."""
     refreshed = False
     last_exc: Exception | None = None
 
@@ -123,7 +225,8 @@ def http_with_retry(
             if response.status_code in RETRYABLE_STATUS_CODES and attempt < max_attempts - 1:
                 time.sleep(base_delay * (2**attempt))
                 continue
-            response.raise_for_status()
+            if raise_for_status:
+                response.raise_for_status()
             return response
         except (httpx.TransportError, httpx.TimeoutException) as exc:
             last_exc = exc
@@ -147,16 +250,22 @@ def download_and_verify_archive(
     archive_path: Path,
     *,
     stop_check: Callable[[], bool] | None = None,
+    s3_client: httpx.Client | None = None,
 ) -> None:
     """Stream an input bundle from presigned S3 GET URL and verify SHA-256 digest."""
     last_exc: Exception | None = None
-    for attempt in range(3):
-        if stop_check is not None and stop_check():
-            raise RuntimeError("Job cancelled before archive download finished.")
-        hasher = hashlib.sha256()
-        try:
-            with httpx.Client(timeout=120.0, follow_redirects=True) as s3_client:
-                with s3_client.stream("GET", download_url) as response:
+    client_ctx = (
+        nullcontext(s3_client)
+        if s3_client is not None
+        else httpx.Client(timeout=120.0, follow_redirects=True)
+    )
+    with client_ctx as active_client:
+        for attempt in range(3):
+            if stop_check is not None and stop_check():
+                raise RuntimeError("Job cancelled before archive download finished.")
+            hasher = hashlib.sha256()
+            try:
+                with active_client.stream("GET", download_url) as response:
                     if response.status_code in RETRYABLE_STATUS_CODES and attempt < 2:
                         time.sleep(0.5 * (2**attempt))
                         continue
@@ -169,15 +278,15 @@ def download_and_verify_archive(
                                 continue
                             hasher.update(chunk)
                             handle.write(chunk)
-            break
-        except (httpx.TransportError, httpx.TimeoutException) as exc:
-            last_exc = exc
-            if attempt >= 2:
-                raise
-            time.sleep(0.5 * (2**attempt))
-    else:
-        assert last_exc is not None
-        raise last_exc
+                break
+            except (httpx.TransportError, httpx.TimeoutException) as exc:
+                last_exc = exc
+                if attempt >= 2:
+                    raise
+                time.sleep(0.5 * (2**attempt))
+        else:
+            assert last_exc is not None
+            raise last_exc
 
     actual_sha256 = hasher.hexdigest()
     if actual_sha256 != expected_sha256.strip().lower():
@@ -194,36 +303,28 @@ def upload_file_to_presigned_url(
 ) -> None:
     """Stream an output artifact to a presigned RustFS PUT URL with Content-Length."""
     file_size = local_file.stat().st_size
-    if s3_client is not None:
+    headers = {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": str(file_size),
+    }
+    client_ctx = (
+        nullcontext(s3_client)
+        if s3_client is not None
+        else httpx.Client(timeout=120.0, follow_redirects=True)
+    )
+    with client_ctx as active_client:
         http_with_retry(
-            lambda: s3_client.put(
+            lambda: active_client.put(
                 upload_url,
                 content=_iter_file_chunks(local_file),
-                headers={
-                    "Content-Type": "application/octet-stream",
-                    "Content-Length": str(file_size),
-                },
-            ),
-            max_attempts=3,
-        )
-        return
-
-    with httpx.Client(timeout=120.0, follow_redirects=True) as owned_client:
-        http_with_retry(
-            lambda: owned_client.put(
-                upload_url,
-                content=_iter_file_chunks(local_file),
-                headers={
-                    "Content-Type": "application/octet-stream",
-                    "Content-Length": str(file_size),
-                },
+                headers=headers,
             ),
             max_attempts=3,
         )
 
 
 class WorkerControlPlaneClient:
-    """Typed HTTP client for Aether control-plane worker and job lifecycle routes."""
+    """Typed HTTP client routing every call through one retry and 401-refresh seam."""
 
     def __init__(
         self,
@@ -260,6 +361,24 @@ class WorkerControlPlaneClient:
             return lambda: self.token_mgr.refresh(self._client)
         return None
 
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        max_attempts: int = 4,
+        base_delay: float = 0.4,
+        raise_for_status: bool = True,
+        **kwargs: object,
+    ) -> httpx.Response:
+        return http_with_retry(
+            lambda: self._client.request(method, path, **kwargs),  # type: ignore[arg-type]
+            max_attempts=max_attempts,
+            base_delay=base_delay,
+            on_unauthorized=self._on_unauthorized(),
+            raise_for_status=raise_for_status,
+        )
+
     def initialize_auth(self) -> str:
         token = self.token_mgr.resolve_initial(self._client)
         self._client.headers["Authorization"] = f"Bearer {token}"
@@ -274,23 +393,24 @@ class WorkerControlPlaneClient:
         advertised_host: str,
         ddp_interface: str | None,
         probe: GpuProbeResult,
+        mesh_capable: bool = False,
     ) -> WorkerRegistrationResult:
-        response = http_with_retry(
-            lambda: self._client.post(
-                "/api/v1/workers/register",
-                json={
-                    "worker_name": worker_name,
-                    "hostname": hostname,
-                    "cuda_version": probe.cuda_version,
-                    "driver_version": probe.driver_version,
-                    "pytorch_version": probe.pytorch_version,
-                    "cuda_runtime_version": probe.cuda_runtime_version,
-                    "listen_port": listen_port,
-                    "advertised_host": advertised_host,
-                    "ddp_interface": ddp_interface,
-                    "gpu_devices": [gpu.to_register_payload() for gpu in probe.gpus],
-                },
-            )
+        response = self._request(
+            "POST",
+            "/api/v1/workers/register",
+            json={
+                "worker_name": worker_name,
+                "hostname": hostname,
+                "cuda_version": probe.cuda_version,
+                "driver_version": probe.driver_version,
+                "pytorch_version": probe.pytorch_version,
+                "cuda_runtime_version": probe.cuda_runtime_version,
+                "listen_port": listen_port,
+                "advertised_host": advertised_host,
+                "ddp_interface": ddp_interface,
+                "mesh_capable": mesh_capable,
+                "gpu_devices": [gpu.to_register_payload() for gpu in probe.gpus],
+            },
         )
         data = response.json()
         gpu_ids = [str(item["gpu_id"]) for item in data.get("gpus", [])]
@@ -300,7 +420,9 @@ class WorkerControlPlaneClient:
             worker_id=str(data["worker_id"]),
             sharing_enabled=bool(data["sharing_enabled"]),
             gpu_ids=gpu_ids,
-            mesh_login_server=str(raw_server).strip() if isinstance(raw_server, str) and raw_server.strip() else None,
+            mesh_login_server=(
+                str(raw_server).strip() if isinstance(raw_server, str) and raw_server.strip() else None
+            ),
             mesh_auth_key=str(raw_key).strip() if isinstance(raw_key, str) and raw_key.strip() else None,
         )
 
@@ -339,13 +461,11 @@ class WorkerControlPlaneClient:
         if advertised_host is not None:
             hb_payload["advertised_host"] = advertised_host
 
-        response = http_with_retry(
-            lambda: self._client.post(
-                f"/api/v1/workers/{worker_id}/heartbeat",
-                json=hb_payload,
-            ),
+        response = self._request(
+            "POST",
+            f"/api/v1/workers/{worker_id}/heartbeat",
             max_attempts=2,
-            on_unauthorized=self._on_unauthorized(),
+            json=hb_payload,
         )
         data = response.json()
         return HeartbeatResult(
@@ -356,14 +476,14 @@ class WorkerControlPlaneClient:
             ),
         )
 
-    def claim_next_job(self, worker_id: str) -> dict[str, object]:
-        claim_resp = self._client.post(f"/api/v1/workers/{worker_id}/jobs/claim")
-        if claim_resp.status_code == 401 and self.token_mgr.can_refresh():
-            self.token_mgr.refresh(self._client)
-            claim_resp = self._client.post(f"/api/v1/workers/{worker_id}/jobs/claim")
-        claim_resp.raise_for_status()
+    def claim_next_job(self, worker_id: str) -> ClaimedJob | None:
+        claim_resp = self._request(
+            "POST",
+            f"/api/v1/workers/{worker_id}/jobs/claim",
+            max_attempts=2,
+        )
         payload = claim_resp.json()
-        return payload if isinstance(payload, dict) else {}
+        return parse_claimed_job(payload) if isinstance(payload, dict) else None
 
     def post_job_events(
         self,
@@ -371,20 +491,22 @@ class WorkerControlPlaneClient:
         worker_id: str,
         batch: list[dict[str, str]],
     ) -> httpx.Response:
-        resp = self._client.post(
+        return self._request(
+            "POST",
             f"/api/v1/jobs/{job_id}/events",
+            max_attempts=2,
+            raise_for_status=False,
             json={"worker_id": worker_id, "events": batch},
         )
-        if resp.status_code == 401 and self.token_mgr.can_refresh():
-            self.token_mgr.refresh(self._client)
-            resp = self._client.post(
-                f"/api/v1/jobs/{job_id}/events",
-                json={"worker_id": worker_id, "events": batch},
-            )
-        return resp
 
     def get_job_status(self, job_id: str) -> str | None:
-        feed = self._client.get(f"/api/v1/jobs/{job_id}/events", params={"limit": 1})
+        feed = self._request(
+            "GET",
+            f"/api/v1/jobs/{job_id}/events",
+            max_attempts=2,
+            raise_for_status=False,
+            params={"limit": 1},
+        )
         if feed.status_code == 200:
             raw = feed.json().get("job_status")
             return str(raw) if raw is not None else None
@@ -396,16 +518,14 @@ class WorkerControlPlaneClient:
         worker_id: str,
         artifact_name: str,
     ) -> tuple[str, str]:
-        resp = http_with_retry(
-            lambda: self._client.post(
-                f"/api/v1/jobs/{job_id}/artifacts/presign",
-                json={
-                    "worker_id": worker_id,
-                    "artifact_name": artifact_name,
-                    "content_type": "application/octet-stream",
-                },
-            ),
-            on_unauthorized=self._on_unauthorized(),
+        resp = self._request(
+            "POST",
+            f"/api/v1/jobs/{job_id}/artifacts/presign",
+            json={
+                "worker_id": worker_id,
+                "artifact_name": artifact_name,
+                "content_type": "application/octet-stream",
+            },
         )
         data = resp.json()
         return str(data["storage_key"]), str(data["upload_url"])
@@ -439,11 +559,7 @@ class WorkerControlPlaneClient:
         if worker_id is not None:
             payload["worker_id"] = worker_id
         try:
-            http_with_retry(
-                lambda: self._client.post(f"/api/v1/jobs/{job_id}/complete", json=payload),
-                max_attempts=4,
-                on_unauthorized=self._on_unauthorized(),
-            )
+            self._request("POST", f"/api/v1/jobs/{job_id}/complete", max_attempts=4, json=payload)
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 409:
                 logger.info("Job %s already finalized on control plane (409).", job_id)

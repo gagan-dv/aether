@@ -61,6 +61,19 @@ def _request_preauth_key(
     try:
         with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            if exc.code in {401, 403}:
+                logger.error(
+                    "Headscale authentication failed (HTTP %s) for %s: check HEADSCALE_API_KEY configuration.",
+                    exc.code,
+                    endpoint,
+                )
+            else:
+                logger.warning("Headscale HTTP %s error for %s: %s", exc.code, endpoint, exc.reason)
+        finally:
+            exc.close()
+        return None
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         logger.warning("Headscale pre-auth key minting failed for %s: %s", endpoint, exc)
         return None

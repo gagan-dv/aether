@@ -6,6 +6,7 @@ import type {
   PeerReachabilityResult,
   WorkerStatus,
 } from '../types/aether';
+import { formatVramGb } from '../utils/domainPolicy';
 import { authorizedRequestJson } from './apiClient';
 
 interface BackendGpuDevice {
@@ -68,9 +69,9 @@ interface BackendAvailablePeerGpusResponse {
   gpus: BackendAvailablePeerGpu[];
 }
 
-function formatTotalVramGb(totalVramMb: number): string {
-  const gb = totalVramMb / 1024;
-  return Number.isInteger(gb) ? `${gb} GB VRAM` : `${gb.toFixed(1)} GB VRAM`;
+export interface LocalWorkerState {
+  localGpu: LocalGpuTelemetry;
+  localWorker: LocalWorkerSummary | null;
 }
 
 function mapWorkerStatus(
@@ -112,7 +113,7 @@ export function toLocalGpuTelemetry(worker: BackendWorker | null): LocalGpuTelem
     worker_id: worker.worker_id,
     gpu_name: primaryGpu?.gpu_name ?? 'No NVIDIA GPU Reported',
     architecture: primaryGpu
-      ? `${formatTotalVramGb(primaryGpu.total_vram_mb)} · ${worker.hostname}`
+      ? `${formatVramGb(primaryGpu.total_vram_mb)} VRAM · ${worker.hostname}`
       : worker.hostname,
     worker_name: worker.worker_name,
     hostname: worker.hostname,
@@ -192,7 +193,15 @@ function toPeerGpu(item: BackendAvailablePeerGpu): PeerGpu {
   };
 }
 
-export function fetchMyWorkersRaw(): Promise<BackendMyWorkersResponse> {
+function pickActiveWorker(response: BackendMyWorkersResponse): BackendWorker | null {
+  return (
+    response.workers.find((worker) => worker.status === 'online') ??
+    response.workers[0] ??
+    null
+  );
+}
+
+function fetchMyWorkersRaw(): Promise<BackendMyWorkersResponse> {
   return authorizedRequestJson<BackendMyWorkersResponse>('/api/v1/workers/me', {
     method: 'GET',
   });
@@ -200,15 +209,23 @@ export function fetchMyWorkersRaw(): Promise<BackendMyWorkersResponse> {
 
 export const workersApi = {
   /**
+   * Fetches the authenticated operator's active worker mapped to domain telemetry + summary.
+   */
+  async getLocalWorkerState(): Promise<LocalWorkerState> {
+    const myWorkers = await fetchMyWorkersRaw();
+    const activeWorker = pickActiveWorker(myWorkers);
+    return {
+      localGpu: toLocalGpuTelemetry(activeWorker),
+      localWorker: toLocalWorkerSummary(activeWorker),
+    };
+  },
+
+  /**
    * Fetches the authenticated operator's active or most recent local worker via GET /api/v1/workers/me.
    */
   async getMyLocalWorker(): Promise<LocalWorkerSummary | null> {
-    const myWorkers = await fetchMyWorkersRaw();
-    const activeWorker =
-      myWorkers.workers.find((worker) => worker.status === 'online') ??
-      myWorkers.workers[0] ??
-      null;
-    return toLocalWorkerSummary(activeWorker);
+    const state = await workersApi.getLocalWorkerState();
+    return state.localWorker;
   },
 
   /**

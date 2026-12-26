@@ -3,7 +3,6 @@ import type {
   JobStatus,
   JobStreamHandlers,
 } from '../types/aether';
-import { getApiBaseUrl } from './config';
 
 interface JobEventsPageResult {
   events: JobEvent[];
@@ -12,8 +11,7 @@ interface JobEventsPageResult {
 }
 
 export interface JobLogStreamDeps {
-  getApiBaseUrl?: () => string;
-  apiBaseUrl?: string;
+  getApiBaseUrl: () => string;
   readToken: () => string | null;
   notifyUnauthorized: () => void;
   isTerminalStatus: (status: JobStatus) => boolean;
@@ -178,7 +176,7 @@ export function createJobLogStream(
     }
 
     handlers.onConnectionChange?.('reconnecting');
-    const baseUrl = deps.getApiBaseUrl?.() ?? deps.apiBaseUrl ?? getApiBaseUrl();
+    const baseUrl = deps.getApiBaseUrl();
     const socket = new WebSocket(buildJobWsUrl(baseUrl, jobId, token));
     activeSocket = socket;
 

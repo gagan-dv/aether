@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { AlertCircle, ArrowRight, CheckCircle2, Loader2 } from 'lucide-react';
-import { ApiError, api } from '../services/api';
+import { ApiError } from '../services/apiClient';
+import { authAndPeersApi } from '../services/authAndPeersApi';
 import type { AuthResponse } from '../types/aether';
 import { trackCardSpotlight } from '../utils/spotlight';
 import { BrandMark } from './BrandMark';
@@ -110,7 +111,7 @@ export function RegisterView({
 
     setIsSubmitting(true);
     try {
-      const response = await api.register({
+      const response = await authAndPeersApi.register({
         name: name.trim(),
         email: email.trim(),
         password,

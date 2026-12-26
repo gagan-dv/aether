@@ -1,10 +1,13 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { JobDetailPanel, formatJobLogsExport } from '../components/JobDetailPanel';
+import { JobDetailPanel } from '../components/JobDetailPanel';
+import { jobsApi } from '../services/jobsApi';
 import type { JobArchivePreview, JobDetail } from '../types/aether';
+import { formatJobLogsExport } from '../workflows/jobPreview';
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
 });
 
 function buildJob(overrides: Partial<JobDetail> = {}): JobDetail {
@@ -86,7 +89,7 @@ describe('JobDetailPanel pre-approval Code & Files inspector', () => {
       safety_warnings: [],
     };
 
-    const loadPreview = vi.fn().mockResolvedValue(cleanPreview);
+    const previewSpy = vi.spyOn(jobsApi, 'getJobPreview').mockResolvedValue(cleanPreview);
     const onApprove = vi.fn();
 
     render(
@@ -102,11 +105,10 @@ describe('JobDetailPanel pre-approval Code & Files inspector', () => {
         onReject={vi.fn()}
         onStop={vi.fn()}
         onDownloadArtifact={vi.fn().mockResolvedValue(undefined)}
-        loadPreview={loadPreview}
       />,
     );
 
-    expect(loadPreview).toHaveBeenCalledWith('job-123', expect.any(AbortSignal));
+    expect(previewSpy).toHaveBeenCalledWith('job-123', expect.any(AbortSignal));
 
     await waitFor(() => {
       expect(screen.getByText('AST Clean')).toBeTruthy();
@@ -147,6 +149,8 @@ describe('JobDetailPanel pre-approval Code & Files inspector', () => {
       ],
     };
 
+    vi.spyOn(jobsApi, 'getJobPreview').mockResolvedValue(warnedPreview);
+
     render(
       <JobDetailPanel
         currentUserId="user-provider"
@@ -160,7 +164,6 @@ describe('JobDetailPanel pre-approval Code & Files inspector', () => {
         onReject={vi.fn()}
         onStop={vi.fn()}
         onDownloadArtifact={vi.fn().mockResolvedValue(undefined)}
-        loadPreview={vi.fn().mockResolvedValue(warnedPreview)}
       />,
     );
 
@@ -174,7 +177,7 @@ describe('JobDetailPanel pre-approval Code & Files inspector', () => {
   });
 
   it('allows sender to open Code & Files inspector on demand via Inspect Code button', async () => {
-    const loadPreview = vi.fn().mockResolvedValue({
+    const previewSpy = vi.spyOn(jobsApi, 'getJobPreview').mockResolvedValue({
       job_id: 'job-456',
       archive_filename: 'src.zip',
       total_files: 1,
@@ -197,17 +200,16 @@ describe('JobDetailPanel pre-approval Code & Files inspector', () => {
         onReject={vi.fn()}
         onStop={vi.fn()}
         onDownloadArtifact={vi.fn().mockResolvedValue(undefined)}
-        loadPreview={loadPreview}
       />,
     );
 
-    expect(loadPreview).not.toHaveBeenCalled();
+    expect(previewSpy).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Inspect Code' }));
 
     await waitFor(() => {
       expect(screen.getByText("print('sender inspect')")).toBeTruthy();
     });
-    expect(loadPreview).toHaveBeenCalledWith('job-456', expect.any(AbortSignal));
+    expect(previewSpy).toHaveBeenCalledWith('job-456', expect.any(AbortSignal));
   });
 
   it('exports timestamped rank logs via Download Logs (.txt) button', () => {
@@ -287,7 +289,7 @@ describe('JobDetailPanel pre-approval Code & Files inspector', () => {
   });
 
   it('hides Stop Job from approvers on pending_approval, shows it to senders, and keeps Code & Files collapsed when no archive is uploaded', () => {
-    const loadPreview = vi.fn();
+    const previewSpy = vi.spyOn(jobsApi, 'getJobPreview');
     render(
       <JobDetailPanel
         currentUserId="user-provider"
@@ -306,7 +308,6 @@ describe('JobDetailPanel pre-approval Code & Files inspector', () => {
         onReject={vi.fn()}
         onStop={vi.fn()}
         onDownloadArtifact={vi.fn().mockResolvedValue(undefined)}
-        loadPreview={loadPreview}
       />,
     );
 
@@ -314,7 +315,7 @@ describe('JobDetailPanel pre-approval Code & Files inspector', () => {
     expect(screen.getAllByRole('button', { name: 'Approve' })).toHaveLength(1);
     expect(screen.getAllByRole('button', { name: 'Reject' })).toHaveLength(1);
     expect(screen.queryByLabelText('Pre-approval Code and Files Inspector')).toBeNull();
-    expect(loadPreview).not.toHaveBeenCalled();
+    expect(previewSpy).not.toHaveBeenCalled();
 
     // Sender viewing pending_approval can stop the queued job (matching backend STOPPABLE_JOB_STATUSES).
     cleanup();
@@ -336,7 +337,6 @@ describe('JobDetailPanel pre-approval Code & Files inspector', () => {
         onReject={vi.fn()}
         onStop={vi.fn()}
         onDownloadArtifact={vi.fn().mockResolvedValue(undefined)}
-        loadPreview={loadPreview}
       />,
     );
     expect(screen.getByRole('button', { name: 'Stop Job' })).toBeTruthy();

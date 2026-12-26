@@ -546,7 +546,10 @@ async def test_gpu_hardware_runtime_telemetry_and_peer_reachability(
 async def test_headscale_preauth_key_minting_and_fallback(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    import logging
+
     from app.core import config as app_config
     from app.services import headscale_service
 
@@ -579,9 +582,11 @@ async def test_headscale_preauth_key_minting_and_fallback(
     monkeypatch.setenv("HEADSCALE_API_KEY", "hs-admin-secret")
     app_config.get_settings.cache_clear()
     try:
+        bad_scheme_payload = _sample_register_payload("bad-scheme-node", "bad.local")
+        bad_scheme_payload["mesh_capable"] = True
         reg_bad_scheme = await client.post(
             "/api/v1/workers/register",
-            json=_sample_register_payload("bad-scheme-node", "bad.local"),
+            json=bad_scheme_payload,
             headers=alice_h,
         )
         assert reg_bad_scheme.status_code == 200
@@ -618,9 +623,31 @@ async def test_headscale_preauth_key_minting_and_fallback(
     monkeypatch.setenv("HEADSCALE_USER", "aether-peers")
     app_config.get_settings.cache_clear()
     try:
+        # Non-mesh-capable workers skip Headscale pre-auth key minting entirely.
+        non_mesh_calls = 0
+
+        def fail_if_non_mesh_called(_req: object, timeout: float = 5.0) -> FakeResp:
+            nonlocal non_mesh_calls
+            non_mesh_calls += 1
+            raise AssertionError("Headscale key must not be minted when mesh_capable=False")
+
+        monkeypatch.setattr(headscale_service.urllib.request, "urlopen", fail_if_non_mesh_called)
+        reg_no_mesh = await client.post(
+            "/api/v1/workers/register",
+            json=_sample_register_payload("no-mesh-node", "nomesh.local"),
+            headers=alice_h,
+        )
+        assert reg_no_mesh.status_code == 200
+        assert reg_no_mesh.json()["mesh_login_server"] is None
+        assert reg_no_mesh.json()["mesh_auth_key"] is None
+        assert non_mesh_calls == 0
+
+        monkeypatch.setattr(headscale_service.urllib.request, "urlopen", fake_urlopen)
+        mesh_payload = _sample_register_payload("mesh-node", "mesh.local")
+        mesh_payload["mesh_capable"] = True
         reg_mesh = await client.post(
             "/api/v1/workers/register",
-            json=_sample_register_payload("mesh-node", "mesh.local"),
+            json=mesh_payload,
             headers=alice_h,
         )
         assert reg_mesh.status_code == 200, reg_mesh.text
@@ -636,14 +663,40 @@ async def test_headscale_preauth_key_minting_and_fallback(
         assert sent_body["ephemeral"] is True
         assert "expiration" in sent_body
 
-        # Headscale errors fail gracefully so worker registration still succeeds.
+        # Headscale 401/403 auth errors log at ERROR and return None gracefully.
+        def fake_auth_fail(_req: object, timeout: float = 5.0) -> FakeResp:
+            raise urllib.error.HTTPError(
+                "https://mesh.aether.example.com/api/v1/preauthkey",
+                401,
+                "Unauthorized",
+                hdrs=None,  # type: ignore[arg-type]
+                fp=None,
+            )
+
+        monkeypatch.setattr(headscale_service.urllib.request, "urlopen", fake_auth_fail)
+        with caplog.at_level(logging.ERROR, logger="aether.headscale"):
+            auth_fail_payload = _sample_register_payload("mesh-auth-fail", "mesh-auth.local")
+            auth_fail_payload["mesh_capable"] = True
+            reg_auth_fail = await client.post(
+                "/api/v1/workers/register",
+                json=auth_fail_payload,
+                headers=alice_h,
+            )
+        assert reg_auth_fail.status_code == 200
+        assert reg_auth_fail.json()["mesh_login_server"] is None
+        assert reg_auth_fail.json()["mesh_auth_key"] is None
+        assert any(rec.levelno == logging.ERROR and "401" in rec.getMessage() for rec in caplog.records)
+
+        # Headscale transient network errors fail gracefully so worker registration still succeeds.
         def fake_fail(_req: object, timeout: float = 5.0) -> FakeResp:
             raise urllib.error.URLError("connection refused")
 
         monkeypatch.setattr(headscale_service.urllib.request, "urlopen", fake_fail)
+        fail_payload = _sample_register_payload("mesh-fallback", "mesh2.local")
+        fail_payload["mesh_capable"] = True
         reg_fail = await client.post(
             "/api/v1/workers/register",
-            json=_sample_register_payload("mesh-fallback", "mesh2.local"),
+            json=fail_payload,
             headers=alice_h,
         )
         assert reg_fail.status_code == 200

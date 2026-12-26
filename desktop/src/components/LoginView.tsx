@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { AlertCircle, Loader2 } from 'lucide-react';
-import { ApiError, api } from '../services/api';
+import { ApiError } from '../services/apiClient';
+import { authAndPeersApi } from '../services/authAndPeersApi';
 import { autoDiscoverLanServerUrl } from '../services/config';
 import type { AuthResponse } from '../types/aether';
 import { trackCardSpotlight } from '../utils/spotlight';
@@ -91,7 +92,7 @@ export function LoginView({
     discoveryAbortRef.current?.abort();
     setIsSubmitting(true);
     try {
-      const response = await api.login({
+      const response = await authAndPeersApi.login({
         email: email.trim(),
         password,
       });

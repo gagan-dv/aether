@@ -53,6 +53,14 @@ def resolve_tun_mode(configured_tun: str | None = None) -> str:
     return KERNEL_TUN_NAME if has_tun_device() else USERSPACE_TUN_MODE
 
 
+def is_mesh_capable(
+    bin_dir: str | Path | None = None,
+    tun: str | None = None,
+) -> bool:
+    """Return True only when Tailscale binaries exist and a kernel TUN device is usable."""
+    return resolve_mesh_binaries(bin_dir) is not None and resolve_tun_mode(tun) != USERSPACE_TUN_MODE
+
+
 def resolve_mesh_binaries(bin_dir: str | Path | None = None) -> tuple[str, str] | None:
     """Locate `tailscaled` and `tailscale` executables in `bin_dir` / `AETHER_MESH_BIN_DIR` or `PATH`."""
     search_dir = bin_dir if bin_dir is not None else os.environ.get("AETHER_MESH_BIN_DIR")
@@ -144,8 +152,8 @@ def _write_secret_key_file(runtime_dir: Path, auth_key: str) -> Path:
     return key_path
 
 
-class UserspaceMeshManager:
-    """Manages an optional `tailscaled` subprocess (kernel TUN preferred, userspace fallback)."""
+class MeshManager:
+    """Manages an optional kernel-TUN `tailscaled` subprocess."""
 
     def __init__(
         self,
@@ -166,19 +174,10 @@ class UserspaceMeshManager:
         self._proc: subprocess.Popen[bytes] | None = None
         self._socket_path: Path | None = None
         self._mesh_ip: str | None = None
-        self._tun_mode: str = USERSPACE_TUN_MODE
 
     @property
     def mesh_ip(self) -> str | None:
         return self._mesh_ip
-
-    @property
-    def tun_mode(self) -> str:
-        return self._tun_mode
-
-    @property
-    def is_userspace(self) -> bool:
-        return self._tun_mode == USERSPACE_TUN_MODE
 
     @property
     def is_running(self) -> bool:
@@ -286,11 +285,16 @@ class UserspaceMeshManager:
         tailscaled_bin, tailscale_bin = binaries
         safe_id = sanitize_mesh_hostname(worker_id)
         tun_mode = resolve_tun_mode(self.configured_tun)
+        if tun_mode == USERSPACE_TUN_MODE:
+            logger.info(
+                "Skipping Headscale mesh startup: /dev/net/tun is unavailable (userspace-networking "
+                "cannot route raw PyTorch DDP containers)."
+            )
+            return None
 
         self.stop()
         try:
             runtime_dir, state_dir, socket_path = self._prepare_runtime_dir(safe_id)
-            self._tun_mode = tun_mode
             self._socket_path = socket_path
 
             daemon_cmd = build_tailscaled_cmd(
@@ -349,7 +353,7 @@ class UserspaceMeshManager:
             except OSError:
                 pass
 
-    def __enter__(self) -> "UserspaceMeshManager":
+    def __enter__(self) -> "MeshManager":
         return self
 
     def __exit__(self, *_args: object) -> None:

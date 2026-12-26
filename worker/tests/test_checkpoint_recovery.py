@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from docker_launcher import build_train_container_spec
+from docker_launcher import ContainerLimits, TrainContainerSpec, build_train_container_spec
 from runner import collect_checkpoint_artifacts, is_checkpoint_artifact_path
 
 
@@ -19,25 +19,15 @@ def test_build_train_container_spec_sets_checkpoint_env_and_resume_mount(tmp_pat
     resume_file.write_bytes(b"ckpt")
 
     spec = build_train_container_spec(
-        image="aether-trainer:latest",
-        container_name="aether-test",
-        entry_rel="train.py",
-        command_args=(),
-        input_dir=input_dir,
-        output_dir=output_dir,
-        deps_dir=None,
-        resume_file=resume_file,
-        gpu_index=0,
-        training_mode="single",
-        ddp_env={},
-        extra_env={},
-        user="10001:10001",
-        tmpfs_size="256m",
-        mem_limit="4g",
-        nano_cpus=1_000_000_000,
-        pids_limit=64,
-        shm_size="512m",
-        labels={"aether.managed": "true"},
+        TrainContainerSpec(
+            container_name="aether-test",
+            entry_rel="train.py",
+            input_dir=input_dir,
+            output_dir=output_dir,
+            resume_file=resume_file,
+            limits=ContainerLimits(nano_cpus=1_000_000_000),
+            labels={"aether.managed": "true"},
+        )
     )
     assert spec["environment"]["AETHER_CHECKPOINT_DIR"] == "/workspace/output/checkpoints"
     assert spec["environment"]["AETHER_RESUME_FROM"] == "/workspace/resume/checkpoint_latest.pt"

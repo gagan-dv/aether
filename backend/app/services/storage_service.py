@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from contextvars import ContextVar, Token
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
 import hashlib
+import ipaddress
+import re
 import threading
 from typing import Any
 from urllib.parse import urlsplit
@@ -20,6 +24,19 @@ from app.core.config import Settings, get_settings
 from app.core.exceptions import AppServiceError
 
 _STREAM_CHUNK_BYTES = 64 * 1024
+_MAX_PRESIGN_CLIENTS = 32
+_RFC_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+
+
+def _is_valid_public_host(hostname: str) -> bool:
+    if not hostname or hostname.lower() == "testserver":
+        return False
+    unbracketed = hostname.strip("[]")
+    try:
+        ipaddress.ip_address(unbracketed)
+        return True
+    except ValueError:
+        return bool(_RFC_HOSTNAME_RE.match(unbracketed)) and ".." not in unbracketed
 _request_s3_origin: ContextVar[tuple[str | None, str | None] | None] = ContextVar(
     "aether_s3_request_origin",
     default=None,
@@ -96,6 +113,10 @@ def _build_s3_client(
     )
 
 
+def _raise_storage_error(status_code: int, message: str, code: str, cause: Exception) -> None:
+    raise StorageServiceError(status_code=status_code, message=message, code=code) from cause
+
+
 class StorageService:
     """Typed wrapper over split internal/public path-style S3v4 boto3 clients for RustFS."""
 
@@ -151,9 +172,9 @@ class StorageService:
                 secret_key=secret_key,
                 region_name=region_name,
             )
-        self._presign_clients: dict[str, BaseClient] = {
-            cleaned_public: self._presign_client,
-        }
+        self._presign_clients: OrderedDict[str, BaseClient] = OrderedDict(
+            [(cleaned_public, self._presign_client)]
+        )
 
     @property
     def client(self) -> BaseClient:
@@ -198,7 +219,7 @@ class StorageService:
         except ValueError:
             return self.public_endpoint_url
 
-        if not hostname or hostname.lower() == "testserver":
+        if not hostname or not _is_valid_public_host(hostname):
             return self.public_endpoint_url
 
         internal_parts = urlsplit(self.endpoint_url)
@@ -219,15 +240,23 @@ class StorageService:
             return self._presign_client
         with self._presign_lock:
             existing = self._presign_clients.get(target_endpoint)
-            if existing is None:
-                existing = _build_s3_client(
-                    endpoint_url=target_endpoint,
-                    access_key=self._access_key,
-                    secret_key=self._secret_key,
-                    region_name=self.region_name,
-                )
-                self._presign_clients[target_endpoint] = existing
-            return existing
+            if existing is not None:
+                self._presign_clients.move_to_end(target_endpoint)
+                return existing
+            created = _build_s3_client(
+                endpoint_url=target_endpoint,
+                access_key=self._access_key,
+                secret_key=self._secret_key,
+                region_name=self.region_name,
+            )
+            self._presign_clients[target_endpoint] = created
+            while len(self._presign_clients) > _MAX_PRESIGN_CLIENTS:
+                oldest_key = next(iter(self._presign_clients))
+                if oldest_key == self.public_endpoint_url:
+                    self._presign_clients.move_to_end(oldest_key)
+                    continue
+                self._presign_clients.pop(oldest_key, None)
+            return created
 
     def _target_bucket(self, bucket: str | None) -> str:
         return bucket or self.bucket_name
@@ -242,34 +271,15 @@ class StorageService:
             )
         return cleaned
 
-    def ensure_bucket_cors(
-        self,
-        bucket: str | None = None,
-        *,
-        allowed_origins: list[str] | None = None,
-    ) -> None:
+    def ensure_bucket_cors(self, bucket: str | None = None, *, allowed_origins: list[str] | None = None) -> None:
         """Configure bucket CORS so remote/local Electron clients can PUT/GET/HEAD presigned URLs."""
         target = self._target_bucket(bucket)
         origins = [item.strip() for item in (allowed_origins or ["*"]) if item.strip()] or ["*"]
-        cors_configuration = {
-            "CORSRules": [
-                {
-                    "AllowedHeaders": ["*"],
-                    "AllowedMethods": ["GET", "PUT", "HEAD"],
-                    "AllowedOrigins": origins,
-                    "ExposeHeaders": ["ETag", "Content-Length"],
-                    "MaxAgeSeconds": 3600,
-                }
-            ]
-        }
+        cors = {"CORSRules": [{"AllowedHeaders": ["*"], "AllowedMethods": ["GET", "PUT", "HEAD"], "AllowedOrigins": origins, "ExposeHeaders": ["ETag", "Content-Length"], "MaxAgeSeconds": 3600}]}
         try:
-            self._internal_client.put_bucket_cors(Bucket=target, CORSConfiguration=cors_configuration)
+            self._internal_client.put_bucket_cors(Bucket=target, CORSConfiguration=cors)
         except (ClientError, BotoCoreError) as exc:
-            raise StorageServiceError(
-                status_code=502,
-                message=f"Unable to configure CORS on S3 bucket '{target}': {exc}",
-                code="STORAGE_BUCKET_CORS_FAILED",
-            ) from exc
+            _raise_storage_error(502, f"Unable to configure CORS on S3 bucket '{target}': {exc}", "STORAGE_BUCKET_CORS_FAILED", exc)
 
     def ensure_bucket_exists(
         self,
@@ -405,22 +415,10 @@ class StorageService:
             code = _error_code(exc)
             http_status = int(exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0))
             if code in {"404", "NoSuchKey", "NotFound"} or http_status == 404:
-                raise StorageServiceError(
-                    status_code=404,
-                    message=f"Artifact '{cleaned_key}' not found in bucket '{target}'.",
-                    code="ARTIFACT_NOT_FOUND",
-                ) from exc
-            raise StorageServiceError(
-                status_code=502,
-                message=f"Failed to read metadata for '{cleaned_key}': {exc}",
-                code="STORAGE_HEAD_FAILED",
-            ) from exc
+                _raise_storage_error(404, f"Artifact '{cleaned_key}' not found in bucket '{target}'.", "ARTIFACT_NOT_FOUND", exc)
+            _raise_storage_error(502, f"Failed to read metadata for '{cleaned_key}': {exc}", "STORAGE_HEAD_FAILED", exc)
         except BotoCoreError as exc:
-            raise StorageServiceError(
-                status_code=502,
-                message=f"S3 connection failure inspecting '{cleaned_key}': {exc}",
-                code="STORAGE_CONNECTION_ERROR",
-            ) from exc
+            _raise_storage_error(502, f"S3 connection failure inspecting '{cleaned_key}': {exc}", "STORAGE_CONNECTION_ERROR", exc)
 
         return ObjectMetadata(
             bucket=target,
@@ -483,7 +481,7 @@ class StorageService:
                 keys = [{"Key": str(item["Key"])} for item in contents if item.get("Key")]
                 if keys:
                     try:
-                        self._internal_client.delete_objects(
+                        delete_resp = self._internal_client.delete_objects(
                             Bucket=target,
                             Delete={"Objects": keys, "Quiet": True},
                         )
@@ -493,6 +491,17 @@ class StorageService:
                             message=f"Failed to delete objects under '{cleaned_prefix}' in '{target}': {exc}",
                             code="STORAGE_DELETE_FAILED",
                         ) from exc
+                    delete_errors = (delete_resp or {}).get("Errors") or []
+                    if delete_errors:
+                        first_err = delete_errors[0]
+                        raise StorageServiceError(
+                            status_code=502,
+                            message=(
+                                f"Partial delete failure under '{cleaned_prefix}' in '{target}': "
+                                f"{len(delete_errors)} error(s) (first: {first_err.get('Key')} {first_err.get('Code')})."
+                            ),
+                            code="STORAGE_DELETE_FAILED",
+                        )
                     deleted_count += len(keys)
 
             if not page.get("IsTruncated"):
@@ -504,26 +513,26 @@ class StorageService:
 
         return deleted_count
 
-    def verify_object_sha256(
+    def _stream_bounded_object(
         self,
         key: str,
-        expected_sha256: str,
         *,
-        max_size_bytes: int | None = None,
-        bucket: str | None = None,
-    ) -> Sha256VerificationResult:
-        """Verify metadata bounds via HEAD and stream the object to compute SHA-256."""
+        max_size_bytes: int | None,
+        bucket: str | None,
+        limit_label: str,
+        error_context: str,
+        on_chunk: Callable[[bytes], None],
+    ) -> int:
+        """Check HEAD bounds, fetch the object stream, map S3 errors, and stream bounded chunks."""
         target = self._target_bucket(bucket)
         cleaned_key = self._clean_key(key)
-        normalized_expected = expected_sha256.strip().lower()
-
         meta = self.get_object_metadata(cleaned_key, bucket=target)
         if max_size_bytes is not None and meta.size_bytes > max_size_bytes:
             raise StorageServiceError(
                 status_code=413,
                 message=(
-                    f"Artifact '{cleaned_key}' ({meta.size_bytes} bytes) exceeds maximum allowed "
-                    f"size ({max_size_bytes} bytes)."
+                    f"Artifact '{cleaned_key}' ({meta.size_bytes} bytes) exceeds maximum "
+                    f"{limit_label} ({max_size_bytes} bytes)."
                 ),
                 code="ARTIFACT_TOO_LARGE",
             )
@@ -541,26 +550,54 @@ class StorageService:
                 ) from exc
             raise StorageServiceError(
                 status_code=502,
-                message=f"Failed to download '{cleaned_key}' for SHA-256 verification: {exc}",
+                message=f"Failed to download '{cleaned_key}'{f' {error_context}' if error_context else ''}: {exc}",
                 code="STORAGE_GET_FAILED",
             ) from exc
         except BotoCoreError as exc:
             raise StorageServiceError(
                 status_code=502,
-                message=f"S3 connection failure verifying '{cleaned_key}': {exc}",
+                message=f"S3 connection failure {error_context or 'downloading'} '{cleaned_key}': {exc}",
                 code="STORAGE_CONNECTION_ERROR",
             ) from exc
 
         body = response["Body"]
-        hasher = hashlib.sha256()
         size_bytes = 0
         try:
             for chunk in body.iter_chunks(chunk_size=_STREAM_CHUNK_BYTES):
-                hasher.update(chunk)
                 size_bytes += len(chunk)
+                if max_size_bytes is not None and size_bytes > max_size_bytes:
+                    raise StorageServiceError(
+                        status_code=413,
+                        message=(
+                            f"Artifact '{cleaned_key}' exceeds maximum {limit_label} "
+                            f"({max_size_bytes} bytes)."
+                        ),
+                        code="ARTIFACT_TOO_LARGE",
+                    )
+                on_chunk(chunk)
         finally:
             body.close()
+        return size_bytes
 
+    def verify_object_sha256(
+        self,
+        key: str,
+        expected_sha256: str,
+        *,
+        max_size_bytes: int | None = None,
+        bucket: str | None = None,
+    ) -> Sha256VerificationResult:
+        """Verify metadata bounds via HEAD and stream the object to compute SHA-256."""
+        normalized_expected = expected_sha256.strip().lower()
+        hasher = hashlib.sha256()
+        size_bytes = self._stream_bounded_object(
+            key,
+            max_size_bytes=max_size_bytes,
+            bucket=bucket,
+            limit_label="allowed size",
+            error_context="for SHA-256 verification",
+            on_chunk=hasher.update,
+        )
         actual_sha256 = hasher.hexdigest()
         return Sha256VerificationResult(
             matches=(actual_sha256 == normalized_expected),
@@ -577,58 +614,15 @@ class StorageService:
         bucket: str | None = None,
     ) -> bytes:
         """Download an object into memory up to max_size_bytes."""
-        target = self._target_bucket(bucket)
-        cleaned_key = self._clean_key(key)
-        meta = self.get_object_metadata(cleaned_key, bucket=target)
-        if max_size_bytes is not None and meta.size_bytes > max_size_bytes:
-            raise StorageServiceError(
-                status_code=413,
-                message=(
-                    f"Artifact '{cleaned_key}' ({meta.size_bytes} bytes) exceeds maximum preview "
-                    f"limit ({max_size_bytes} bytes)."
-                ),
-                code="ARTIFACT_TOO_LARGE",
-            )
-
-        try:
-            response = self._internal_client.get_object(Bucket=target, Key=cleaned_key)
-        except ClientError as exc:
-            code = _error_code(exc)
-            http_status = int(exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0))
-            if code in {"404", "NoSuchKey", "NotFound"} or http_status == 404:
-                raise StorageServiceError(
-                    status_code=404,
-                    message=f"Artifact '{cleaned_key}' not found in bucket '{target}'.",
-                    code="ARTIFACT_NOT_FOUND",
-                ) from exc
-            raise StorageServiceError(
-                status_code=502,
-                message=f"Failed to download '{cleaned_key}': {exc}",
-                code="STORAGE_GET_FAILED",
-            ) from exc
-        except BotoCoreError as exc:
-            raise StorageServiceError(
-                status_code=502,
-                message=f"S3 connection failure downloading '{cleaned_key}': {exc}",
-                code="STORAGE_CONNECTION_ERROR",
-            ) from exc
-
-        body = response["Body"]
         buf = bytearray()
-        try:
-            for chunk in body.iter_chunks(chunk_size=_STREAM_CHUNK_BYTES):
-                if max_size_bytes is not None and len(buf) + len(chunk) > max_size_bytes:
-                    raise StorageServiceError(
-                        status_code=413,
-                        message=(
-                            f"Artifact '{cleaned_key}' exceeds maximum preview limit "
-                            f"({max_size_bytes} bytes)."
-                        ),
-                        code="ARTIFACT_TOO_LARGE",
-                    )
-                buf.extend(chunk)
-        finally:
-            body.close()
+        self._stream_bounded_object(
+            key,
+            max_size_bytes=max_size_bytes,
+            bucket=bucket,
+            limit_label="preview limit",
+            error_context="",
+            on_chunk=buf.extend,
+        )
         return bytes(buf)
 
 

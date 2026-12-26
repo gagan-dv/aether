@@ -17,11 +17,18 @@ from __future__ import annotations
 import ast
 from collections.abc import Callable
 from dataclasses import dataclass
+import io
 import ipaddress
 from pathlib import PurePosixPath
 import re
+from typing import BinaryIO, Literal
+import zipfile
 
-# Shared overlay network CIDRs (Tailscale / Headscale RFC 6598 + ULA).
+# Shared archive extension policy and overlay network CIDRs (Tailscale / Headscale RFC 6598 + ULA).
+ZIP_ARCHIVE_SUFFIXES: tuple[str, ...] = (".zip",)
+TAR_ARCHIVE_SUFFIXES: tuple[str, ...] = (".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".tar")
+SUPPORTED_ARCHIVE_SUFFIXES: tuple[str, ...] = (*ZIP_ARCHIVE_SUFFIXES, *TAR_ARCHIVE_SUFFIXES)
+
 TAILSCALE_IPV4_NET = ipaddress.ip_network("100.64.0.0/10")
 TAILSCALE_IPV6_NET = ipaddress.ip_network("fd7a:115c:a1e0::/48")
 
@@ -437,6 +444,31 @@ def validate_zip_entry_mode(
         raise error_factory(f"Symlink entry is forbidden in archive: {filename!r}")
     if mode not in {0, 0o100000, 0o040000}:
         raise error_factory(f"Unsupported special entry in archive: {filename!r}")
+
+
+def detect_archive_format(
+    filename: str,
+    *,
+    source: bytes | BinaryIO | None = None,
+) -> Literal["zip", "tar"] | None:
+    """Detect archive format consistently across backend preview and worker extraction."""
+    lower_name = filename.strip().lower()
+    if lower_name.endswith(ZIP_ARCHIVE_SUFFIXES):
+        return "zip"
+    if source is not None:
+        if isinstance(source, (bytes, bytearray)):
+            if zipfile.is_zipfile(io.BytesIO(source)):
+                return "zip"
+        else:
+            pos = source.tell()
+            try:
+                if zipfile.is_zipfile(source):
+                    return "zip"
+            finally:
+                source.seek(pos)
+    if lower_name.endswith(TAR_ARCHIVE_SUFFIXES):
+        return "tar"
+    return None
 
 
 def validate_tar_member(

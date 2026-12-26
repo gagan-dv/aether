@@ -3,10 +3,20 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { app, BrowserWindow, ipcMain } from 'electron';
 import { scanLanControlPlanes } from './lanDiscovery.js';
-import { ManagedWorkerController, type WorkerStartOptions } from './workerManager.js';
+import {
+  ManagedWorkerController,
+  createNodeWorkerHostAdapter,
+  type WorkerStartOptions,
+} from './workerManager.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const workerController = new ManagedWorkerController();
+const workerController = new ManagedWorkerController(
+  createNodeWorkerHostAdapter({
+    getAppPath: () => app.getAppPath(),
+    resourcesPath: process.resourcesPath,
+    fallbackDir: __dirname,
+  }),
+);
 let isQuittingAfterCleanup = false;
 
 function registerIpcHandlers(): void {

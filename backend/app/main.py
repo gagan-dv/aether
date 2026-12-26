@@ -17,7 +17,7 @@ from app.routers.jobs import router as jobs_router
 from app.routers.workers import gpus_router, workers_router
 from app.schemas.auth import HealthResponse
 from app.services.friend_service import expire_stale_friend_requests
-from app.services.job_sweeper import sweep_stale_jobs_and_workers
+from app.services.job_lifecycle import sweep_stale_jobs_and_workers
 from app.services.lan_discovery import start_lan_discovery
 from app.services.storage_service import (
     StorageServiceError,

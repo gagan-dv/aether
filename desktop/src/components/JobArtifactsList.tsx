@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Download, Loader2, Package } from 'lucide-react';
+import { getErrorMessage } from '../services/apiClient';
 import type { JobArtifact, JobStatus } from '../types/aether';
 import { formatBytes, truncateSha256 } from '../utils/format';
 import { CopyIdControl } from './CopyIdControl';
@@ -19,28 +20,37 @@ export function JobArtifactsList({
   artifactsExpired,
   onDownloadArtifact,
 }: JobArtifactsListProps) {
-  const downloadAbortRef = useRef<AbortController | null>(null);
-  const isDownloadingRef = useRef(false);
-  const [downloadingId, setDownloadingId] = useState<string | null>(null);
-  const [downloadError, setDownloadError] = useState<string | null>(null);
+  const downloadControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const [downloadingIds, setDownloadingIds] = useState<Set<string>>(() => new Set());
+  const [downloadErrors, setDownloadErrors] = useState<Map<string, string>>(() => new Map());
 
   useEffect(() => {
-    setDownloadError(null);
-    setDownloadingId(null);
+    setDownloadErrors(new Map());
+    setDownloadingIds(new Set());
     return () => {
-      downloadAbortRef.current?.abort();
-      downloadAbortRef.current = null;
-      isDownloadingRef.current = false;
+      for (const controller of downloadControllersRef.current.values()) {
+        controller.abort();
+      }
+      downloadControllersRef.current.clear();
     };
   }, [resetKey]);
 
   async function handleDownload(artifact: JobArtifact) {
-    if (!artifact.download_url || isDownloadingRef.current) return;
-    isDownloadingRef.current = true;
+    const artifactId = artifact.artifact_id;
+    if (!artifact.download_url || downloadControllersRef.current.has(artifactId)) return;
     const controller = new AbortController();
-    downloadAbortRef.current = controller;
-    setDownloadError(null);
-    setDownloadingId(artifact.artifact_id);
+    downloadControllersRef.current.set(artifactId, controller);
+    setDownloadErrors((prev) => {
+      if (!prev.has(artifactId)) return prev;
+      const next = new Map(prev);
+      next.delete(artifactId);
+      return next;
+    });
+    setDownloadingIds((prev) => {
+      const next = new Set(prev);
+      next.add(artifactId);
+      return next;
+    });
     try {
       await onDownloadArtifact(artifact, controller.signal);
     } catch (error) {
@@ -48,19 +58,24 @@ export function JobArtifactsList({
         return;
       }
       if (!controller.signal.aborted) {
-        setDownloadError(
-          error instanceof Error
-            ? error.message
-            : 'Unable to download artifact right now.',
-        );
+        const message = getErrorMessage(error, 'Unable to download artifact right now.');
+        setDownloadErrors((prev) => {
+          const next = new Map(prev);
+          next.set(artifactId, message);
+          return next;
+        });
       }
     } finally {
-      if (downloadAbortRef.current === controller) {
-        downloadAbortRef.current = null;
+      if (downloadControllersRef.current.get(artifactId) === controller) {
+        downloadControllersRef.current.delete(artifactId);
       }
-      isDownloadingRef.current = false;
       if (!controller.signal.aborted) {
-        setDownloadingId(null);
+        setDownloadingIds((prev) => {
+          if (!prev.has(artifactId)) return prev;
+          const next = new Set(prev);
+          next.delete(artifactId);
+          return next;
+        });
       }
     }
   }
@@ -76,11 +91,6 @@ export function JobArtifactsList({
             <span className="status-badge is-neutral">Expired</span>
           ) : null}
         </div>
-        {downloadError ? (
-          <span className="field-error" role="alert">
-            {downloadError}
-          </span>
-        ) : null}
       </div>
 
       {artifacts.length === 0 ? (
@@ -90,7 +100,8 @@ export function JobArtifactsList({
       ) : (
         <div className="artifacts-list">
           {artifacts.map((artifact) => {
-            const isDownloading = downloadingId === artifact.artifact_id;
+            const isDownloading = downloadingIds.has(artifact.artifact_id);
+            const rowError = downloadErrors.get(artifact.artifact_id);
             return (
               <div key={artifact.artifact_id} className="artifact-row">
                 <div className="artifact-meta">
@@ -101,6 +112,11 @@ export function JobArtifactsList({
                     {formatBytes(artifact.size_bytes)} · sha256:
                     {truncateSha256(artifact.file_hash)}
                   </span>
+                  {rowError ? (
+                    <span className="field-error" role="alert">
+                      {rowError}
+                    </span>
+                  ) : null}
                 </div>
                 <div className="artifact-actions">
                   <CopyIdControl
@@ -112,7 +128,7 @@ export function JobArtifactsList({
                   <button
                     type="button"
                     className="btn-secondary job-download-btn"
-                    disabled={!artifact.download_url || Boolean(downloadingId)}
+                    disabled={!artifact.download_url || isDownloading}
                     title={
                       artifactsExpired
                         ? 'Object expired past retention policy'
