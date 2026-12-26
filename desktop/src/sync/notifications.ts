@@ -1,6 +1,17 @@
 import type { JobDetail, JobEvent, JobsListSnapshot } from '../types/aether';
 import { isPendingIncomingApproval } from '../utils/domainPolicy';
 
+let pendingPermissionRequest: Promise<NotificationPermission> | null = null;
+
+function requestNotificationPermissionOnce(): Promise<NotificationPermission> {
+  if (!pendingPermissionRequest) {
+    pendingPermissionRequest = Notification.requestPermission().finally(() => {
+      pendingPermissionRequest = null;
+    });
+  }
+  return pendingPermissionRequest;
+}
+
 export function emitNativeNotification(
   title: string,
   body: string,
@@ -34,7 +45,7 @@ export function emitNativeNotification(
     Notification.permission === 'default' &&
     typeof Notification.requestPermission === 'function'
   ) {
-    void Notification.requestPermission()
+    void requestNotificationPermissionOnce()
       .then((permission) => {
         if (permission === 'granted') {
           show();

@@ -107,6 +107,11 @@ export function formatVramMb(mb: number): string {
   return `${mb.toLocaleString('en-US')} MB`;
 }
 
+export function formatVramGb(mb: number): string {
+  const gb = mb / 1024;
+  return Number.isInteger(gb) ? `${gb} GB` : `${gb.toFixed(1)} GB`;
+}
+
 export function formatRelativeTime(isoTimestamp: string): string {
   const parsed = Date.parse(isoTimestamp);
   if (Number.isNaN(parsed)) {

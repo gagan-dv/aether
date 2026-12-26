@@ -27,8 +27,8 @@ interface AuthenticatedShellProps {
   isLoggingOut: boolean;
   managedWorkerStatus: ManagedWorkerStatus | null;
   workerActionBusy: boolean;
-  onStartManagedWorker: (onStarted: () => void) => Promise<void>;
-  onStopManagedWorker: (onStopped: () => void) => Promise<void>;
+  onStartManagedWorker?: () => Promise<void>;
+  onStopManagedWorker?: () => Promise<void>;
   requestedJobId: string | null;
   preselectedWorkerId: string | null;
   openSubmitOnMount: boolean;
@@ -68,22 +68,12 @@ function AuthenticatedShell({
     refreshLocalWorker,
   } = useClusterSync();
 
-  const handleStart = useCallback(
-    () =>
-      onStartManagedWorker(() => {
-        window.setTimeout(() => void refreshLocalWorker(), 600);
-        window.setTimeout(() => void refreshLocalWorker(), 1800);
-      }),
-    [onStartManagedWorker, refreshLocalWorker],
-  );
-
-  const handleStop = useCallback(
-    () =>
-      onStopManagedWorker(() => {
-        void refreshLocalWorker();
-      }),
-    [onStopManagedWorker, refreshLocalWorker],
-  );
+  const handleStopCallback = useCallback(async () => {
+    if (!onStopManagedWorker) return;
+    await onStopManagedWorker();
+    void refreshLocalWorker();
+  }, [onStopManagedWorker, refreshLocalWorker]);
+  const handleStop = onStopManagedWorker ? handleStopCallback : undefined;
 
   return (
     <div className="app-shell">
@@ -119,7 +109,7 @@ function AuthenticatedShell({
               user={user}
               managedWorkerStatus={managedWorkerStatus}
               workerActionBusy={workerActionBusy}
-              onStartManagedWorker={handleStart}
+              onStartManagedWorker={onStartManagedWorker}
               onStopManagedWorker={handleStop}
               onSelectJob={onOpenJob}
               onNewJob={() => onOpenNewJob(null)}
@@ -136,7 +126,7 @@ function AuthenticatedShell({
           localWorker={localWorker}
           managedWorkerStatus={managedWorkerStatus}
           workerActionBusy={workerActionBusy}
-          onStartManagedWorker={handleStart}
+          onStartManagedWorker={onStartManagedWorker}
           onStopManagedWorker={handleStop}
           onRefreshLocalWorker={refreshLocalWorker}
           onSwitchServerUrl={onSwitchServerUrl}
@@ -185,62 +175,57 @@ export function App() {
     }
   }, []);
 
-  const handleStartManagedWorker = useCallback(
-    async (onStarted: () => void) => {
-      const startFn = window.aetherWorker?.start;
-      const accessToken = authAndPeersApi.getAccessToken();
-      if (!startFn || !accessToken || workerActionBusy) {
-        return;
-      }
-      setWorkerActionBusy(true);
-      try {
-        const next = await startFn({
-          apiUrl: getApiBaseUrl(),
-          accessToken,
-        });
-        setManagedWorkerStatus(next);
-        onStarted();
-      } finally {
-        setWorkerActionBusy(false);
-      }
-    },
-    [workerActionBusy],
-  );
+  const handleStartManagedWorker = useCallback(async () => {
+    const startFn = window.aetherWorker?.start;
+    const accessToken = authAndPeersApi.getAccessToken();
+    if (!startFn || !accessToken || workerActionBusy) {
+      return;
+    }
+    setWorkerActionBusy(true);
+    try {
+      const next = await startFn({
+        apiUrl: getApiBaseUrl(),
+        accessToken,
+      });
+      setManagedWorkerStatus(next);
+    } finally {
+      setWorkerActionBusy(false);
+    }
+  }, [workerActionBusy]);
 
-  const handleStopManagedWorker = useCallback(
-    async (onStopped: () => void) => {
-      const stopFn = window.aetherWorker?.stop;
-      if (!stopFn || workerActionBusy) {
-        return;
-      }
-      setWorkerActionBusy(true);
-      try {
-        const next = await stopFn();
-        setManagedWorkerStatus(next);
-        onStopped();
-      } finally {
-        setWorkerActionBusy(false);
-      }
-    },
-    [workerActionBusy],
+  const handleStopManagedWorker = useCallback(async () => {
+    const stopFn = window.aetherWorker?.stop;
+    if (!stopFn || workerActionBusy) {
+      return;
+    }
+    setWorkerActionBusy(true);
+    try {
+      const next = await stopFn();
+      setManagedWorkerStatus(next);
+    } finally {
+      setWorkerActionBusy(false);
+    }
+  }, [workerActionBusy]);
+
+  const isWorkerActive = Boolean(
+    managedWorkerStatus?.running || managedWorkerStatus?.state === 'starting',
   );
+  const hasDesktopWorkerBridge =
+    typeof window !== 'undefined' && Boolean(window.aetherWorker);
 
   useEffect(() => {
     void syncManagedWorkerStatus();
   }, [syncManagedWorkerStatus]);
 
   useEffect(() => {
-    if (
-      !managedWorkerStatus ||
-      (!managedWorkerStatus.running && managedWorkerStatus.state !== 'starting')
-    ) {
+    if (!isWorkerActive) {
       return;
     }
     const intervalId = window.setInterval(() => {
       void syncManagedWorkerStatus();
     }, WORKER_STATUS_POLL_MS);
     return () => window.clearInterval(intervalId);
-  }, [managedWorkerStatus, syncManagedWorkerStatus]);
+  }, [isWorkerActive, syncManagedWorkerStatus]);
 
   useEffect(() => {
     let active = true;
@@ -298,6 +283,11 @@ export function App() {
 
   const handleSwitchServerUrl = useCallback(
     async (nextUrl: string | null) => {
+      if (nextUrl === null) {
+        resetServerUrl();
+      } else {
+        saveServerUrl(nextUrl);
+      }
       try {
         if (window.aetherWorker) {
           const stopped = await window.aetherWorker.stop().catch(() => null);
@@ -305,11 +295,6 @@ export function App() {
         }
         await authAndPeersApi.logout();
       } finally {
-        if (nextUrl === null) {
-          resetServerUrl();
-        } else {
-          saveServerUrl(nextUrl);
-        }
         resetSessionState();
       }
     },
@@ -358,8 +343,12 @@ export function App() {
           isLoggingOut={isLoggingOut}
           managedWorkerStatus={managedWorkerStatus}
           workerActionBusy={workerActionBusy}
-          onStartManagedWorker={handleStartManagedWorker}
-          onStopManagedWorker={handleStopManagedWorker}
+          onStartManagedWorker={
+            hasDesktopWorkerBridge ? handleStartManagedWorker : undefined
+          }
+          onStopManagedWorker={
+            hasDesktopWorkerBridge ? handleStopManagedWorker : undefined
+          }
           requestedJobId={requestedJobId}
           preselectedWorkerId={preselectedWorkerId}
           openSubmitOnMount={openSubmitOnMount}

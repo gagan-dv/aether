@@ -95,7 +95,7 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', (event) => {
-  if (!isQuittingAfterCleanup && workerController.isRunning()) {
+  if (!isQuittingAfterCleanup && workerController.hasActiveProcess()) {
     event.preventDefault();
     isQuittingAfterCleanup = true;
     void workerController.stop().finally(() => {

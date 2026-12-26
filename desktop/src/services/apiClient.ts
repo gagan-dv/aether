@@ -1,5 +1,8 @@
 import type { ApiFieldValidation } from '../types/aether';
+import { getErrorMessage } from '../utils/errors';
 import { getApiBaseUrl } from './config';
+
+export { getErrorMessage };
 
 export type FormField = NonNullable<ApiFieldValidation['field']>;
 
@@ -39,16 +42,6 @@ export class ApiError extends Error {
     this.field = field;
     this.status = status;
   }
-}
-
-export function getErrorMessage(error: unknown, fallback: string): string {
-  if (error instanceof ApiError) {
-    return error.message;
-  }
-  if (error instanceof Error && error.message.trim()) {
-    return error.message;
-  }
-  return fallback;
 }
 
 interface BackendErrorDetailItem {

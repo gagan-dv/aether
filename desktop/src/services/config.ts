@@ -1,5 +1,5 @@
+import { isAbortError } from '../utils/errors';
 import {
-  isLoopbackHost,
   normalizeApiBaseUrl,
   selectDiscoveredServerUrl,
 } from '../utils/serverUrl';
@@ -72,8 +72,6 @@ export function resetApiBaseUrl(): string {
   }
   return DEFAULT_API_BASE_URL;
 }
-
-export { isLoopbackHost, normalizeApiBaseUrl, selectDiscoveredServerUrl };
 
 /**
  * Silently scans the LAN for a control plane when no custom server URL is saved,
@@ -164,8 +162,7 @@ export async function testServerHealth(
     };
   } catch (error) {
     const latencyMs = Math.max(1, Math.round(performance.now() - startedAt));
-    const isTimeout =
-      error instanceof DOMException && error.name === 'AbortError';
+    const isTimeout = isAbortError(error);
     return {
       ok: false,
       status: 0,

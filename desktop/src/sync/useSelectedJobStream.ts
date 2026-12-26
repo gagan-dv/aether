@@ -5,7 +5,7 @@ import {
   useState,
   type MutableRefObject,
 } from 'react';
-import { getErrorMessage } from '../services/apiClient';
+import { getErrorMessage, isAbortError } from '../utils/errors';
 import {
   JOB_LIFECYCLE_EVENT_TYPES,
   isTerminalJobStatus,
@@ -67,6 +67,7 @@ export function useSelectedJobStream({
   const [jobActionError, setJobActionError] = useState<string | null>(null);
 
   const detailEpochRef = useRef(0);
+  const detailVersionRef = useRef(0);
   const selectedJobIdRef = useRef<string | null>(selectedJobId);
   selectedJobIdRef.current = selectedJobId;
   const jobDetailRef = useRef<JobDetail | null>(jobDetail);
@@ -76,17 +77,18 @@ export function useSelectedJobStream({
 
   const refreshDetailById = useCallback(
     async (jobId: string, expectedEpoch?: number) => {
+      const startVersion = detailVersionRef.current;
       try {
         const detail = await adapter.getJob(jobId);
         if (
           !mountedRef.current ||
           selectedJobIdRef.current !== jobId ||
+          detailVersionRef.current !== startVersion ||
           (expectedEpoch !== undefined && expectedEpoch !== detailEpochRef.current)
         ) {
           return;
         }
         setJobDetail(detail);
-        setJobActionError(null);
       } catch {
         // Preserve last loaded detail cleanly on transient poll failures.
       }
@@ -102,6 +104,7 @@ export function useSelectedJobStream({
 
   useEffect(() => {
     const epoch = ++detailEpochRef.current;
+    const loadStartVersion = detailVersionRef.current;
     if (!selectedJobId) {
       setJobDetail(null);
       setEvents([]);
@@ -151,7 +154,9 @@ export function useSelectedJobStream({
     ])
       .then(([detail, feedResult]) => {
         if (!active || epoch !== detailEpochRef.current) return;
-        setJobDetail(detail);
+        if (detailVersionRef.current === loadStartVersion) {
+          setJobDetail(detail);
+        }
         setJobActionError(null);
         setEvents((prev) => appendOrMergeEvents(prev, feedResult.events));
 
@@ -160,11 +165,6 @@ export function useSelectedJobStream({
             onConnectionChange: (state) => {
               if (active && epoch === detailEpochRef.current) {
                 setStreamState(state);
-                if (state === 'connected') {
-                  setJobActionError((prev) =>
-                    prev === 'Log stream interrupted; reconnecting...' ? null : prev,
-                  );
-                }
               }
             },
             onEvent: (ev) => {
@@ -190,7 +190,7 @@ export function useSelectedJobStream({
       })
       .catch((error) => {
         if (!active || epoch !== detailEpochRef.current) return;
-        if (error instanceof DOMException && error.name === 'AbortError') return;
+        if (isAbortError(error)) return;
         setJobActionError(getErrorMessage(error, 'Unable to load job details.'));
       })
       .finally(() => {
@@ -213,11 +213,13 @@ export function useSelectedJobStream({
 
   const applyJobDetailIfSelected = useCallback((updated: JobDetail) => {
     if (mountedRef.current && selectedJobIdRef.current === updated.job_id) {
+      detailVersionRef.current += 1;
       setJobDetail(updated);
     }
   }, [mountedRef]);
 
   const showCreatedJob = useCallback((created: JobDetail) => {
+    detailVersionRef.current += 1;
     setSelectedJobIdState(created.job_id);
     setJobDetail(created);
   }, []);

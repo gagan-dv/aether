@@ -285,4 +285,63 @@ describe('SubmitJobModal', () => {
     expect(payload.ddp_backend).toBe('auto');
     expect(payload.dataset_reference).toBe('imagenet-subset');
   });
+
+  it('ignores stale SHA-256 hash when a second file is selected before the first finishes hashing', async () => {
+    let resolveFirstDigest!: (buf: ArrayBuffer) => void;
+    let callCount = 0;
+    const digestMock = vi.fn(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise<ArrayBuffer>((resolve) => {
+          resolveFirstDigest = resolve;
+        });
+      }
+      return Promise.resolve(new Uint8Array(32).fill(0xcd).buffer);
+    });
+    Object.defineProperty(globalThis, 'crypto', {
+      configurable: true,
+      value: { subtle: { digest: digestMock } },
+    });
+
+    vi.mocked(jobsApi.createJob).mockResolvedValue({
+      job: makeJobDetail(),
+      upload_url: 'http://127.0.0.1:9000/aether-artifacts/upload',
+      storage_key: 'jobs/job-123/input/file-b.zip',
+    });
+
+    render(
+      <SubmitJobModal
+        isOpen
+        onClose={vi.fn()}
+        onJobCreated={vi.fn()}
+        onGoToPeers={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(workersApi.getAvailablePeerGpus).toHaveBeenCalledTimes(1));
+
+    fireEvent.change(screen.getByLabelText(/Job Name/i), {
+      target: { value: 'hash-race-test' },
+    });
+
+    const fileInput = document.getElementById('submit-archive-file') as HTMLInputElement;
+    const fileA = makeArchiveFile('slow-a.zip');
+    const fileB = makeArchiveFile('fast-b.zip');
+    fireEvent.change(fileInput, { target: { files: [fileA] } });
+    fireEvent.change(fileInput, { target: { files: [fileB] } });
+
+    await waitFor(() => {
+      expect(document.body.textContent).toContain('fast-b.zip');
+      expect(document.body.textContent).toContain('cdcdcdcd');
+    });
+
+    // File A's slow hash finally resolves — must NOT overwrite File B's 'cd' digest.
+    resolveFirstDigest(new Uint8Array(32).fill(0x11).buffer);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const submitBtn = screen.getByRole('button', { name: /Submit & Upload/i });
+    fireEvent.click(submitBtn);
+    await waitFor(() => expect(jobsApi.createJob).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(jobsApi.createJob).mock.calls[0][0].archive_sha256).toBe('cd'.repeat(32));
+  });
 });

@@ -62,11 +62,8 @@ export function HomeView({
   }, [managedWorkerStatus?.running, refreshLocalWorker]);
 
   const canControlManagedWorker =
-    Boolean(
-      (typeof window !== 'undefined' && window.aetherWorker) ||
-        onStartManagedWorker ||
-        onStopManagedWorker,
-    ) && managedWorkerStatus?.supported !== false;
+    Boolean(onStartManagedWorker || onStopManagedWorker) &&
+    managedWorkerStatus?.supported !== false;
   const isManagedRunning = Boolean(
     managedWorkerStatus?.running || managedWorkerStatus?.state === 'starting',
   );

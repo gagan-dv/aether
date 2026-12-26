@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { AlertCircle, FileArchive, Loader2, Upload } from 'lucide-react';
-import { getErrorMessage } from '../services/apiClient';
+import { getErrorMessage } from '../utils/errors';
 import { jobsApi } from '../services/jobsApi';
 import { workersApi } from '../services/workersApi';
 import type { DdpBackend, JobDetail, PeerGpu, TrainingMode } from '../types/aether';
@@ -55,11 +55,27 @@ export function SubmitJobModal({
 
   const dialogRef = useRef<ModalDialogHandle | null>(null);
   const isSubmittingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const hashSeqRef = useRef(0);
+  const pendingHashPromiseRef = useRef<Promise<string | null> | null>(null);
+  const targetWorkerIdRef = useRef(targetWorkerId);
+  targetWorkerIdRef.current = targetWorkerId;
+  const selectedWorkerIdsRef = useRef(selectedWorkerIds);
+  selectedWorkerIdsRef.current = selectedWorkerIds;
   const runner = useMemo(() => createJobSubmissionRunner(jobsApi), []);
   const initialPeerGpusRef = useRef<PeerGpu[] | undefined>(initialPeerGpus);
   initialPeerGpusRef.current = initialPeerGpus;
 
-  const isBusy = stage !== 'idle';
+  const isSubmitBusy = stage === 'creating' || stage === 'uploading' || stage === 'verifying';
+  const isHashing = stage === 'hashing';
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      hashSeqRef.current += 1;
+    };
+  }, []);
 
   const uniqueWorkerPeers = useMemo(() => {
     const byWorkerId = new Map<string, PeerGpu>();
@@ -72,6 +88,10 @@ export function SubmitJobModal({
   }, [peerGpus]);
 
   const resetModalForm = useCallback(() => {
+    hashSeqRef.current += 1;
+    pendingHashPromiseRef.current = null;
+    setPeerGpus([]);
+    setTargetWorkerId('');
     setTrainingMode('single');
     setDdpBackend('auto');
     setSelectedWorkerIds([]);
@@ -90,21 +110,15 @@ export function SubmitJobModal({
 
   const applyAvailablePeers = useCallback(
     (list: PeerGpu[]) => {
-      const available = list.filter((g) => g.availability === 'available');
-      setPeerGpus(available);
-      setTargetWorkerId((prevTarget) => {
-        const next = selectAvailablePeerDefaults(
-          list,
-          preselectedWorkerId,
-          prevTarget,
-          [],
-        );
-        return next.targetWorkerId;
-      });
-      setSelectedWorkerIds((prevSelected) =>
-        selectAvailablePeerDefaults(list, preselectedWorkerId, '', prevSelected)
-          .selectedWorkerIds,
+      const next = selectAvailablePeerDefaults(
+        list,
+        preselectedWorkerId,
+        targetWorkerIdRef.current,
+        selectedWorkerIdsRef.current,
       );
+      setPeerGpus(next.available);
+      setTargetWorkerId(next.targetWorkerId);
+      setSelectedWorkerIds(next.selectedWorkerIds);
     },
     [preselectedWorkerId],
   );
@@ -119,9 +133,11 @@ export function SubmitJobModal({
     setFormError(null);
     setStage('idle');
 
-    const seededPeers = initialPeerGpusRef.current;
-    const hasInitialPeers = Boolean(seededPeers && seededPeers.length > 0);
-    if (hasInitialPeers && seededPeers) {
+    const seededPeers = initialPeerGpusRef.current ?? [];
+    const hasAvailableSeededPeers = seededPeers.some(
+      (gpu) => gpu.availability === 'available',
+    );
+    if (hasAvailableSeededPeers) {
       applyAvailablePeers(seededPeers);
       setIsLoadingPeers(false);
     } else {
@@ -135,7 +151,7 @@ export function SubmitJobModal({
         applyAvailablePeers(list);
       })
       .catch((error) => {
-        if (!active || hasInitialPeers) return;
+        if (!active || hasAvailableSeededPeers) return;
         setFormError(
           getErrorMessage(error, 'Unable to load available friend GPUs.'),
         );
@@ -155,12 +171,12 @@ export function SubmitJobModal({
   }, [onClose, resetModalForm]);
 
   const handleRequestClose = useCallback(() => {
-    if (isBusy || isSubmittingRef.current) return;
+    if (isSubmitBusy || isSubmittingRef.current) return;
     dialogRef.current?.requestClose();
-  }, [isBusy]);
+  }, [isSubmitBusy]);
 
   function handleToggleDdpWorker(workerId: string) {
-    if (isBusy) return;
+    if (isSubmitBusy) return;
     setFormError(null);
     setSelectedWorkerIds((prev) => {
       const { next, error } = toggleDdpWorkerSelection(prev, workerId);
@@ -171,27 +187,52 @@ export function SubmitJobModal({
 
   async function handleFileChange(fileList: FileList | null) {
     const picked = fileList?.[0] ?? null;
+    const seq = ++hashSeqRef.current;
     runner.resetDraft();
     setArchiveFile(picked);
     setArchiveSha256(null);
     setFormError(null);
-    if (!picked) return;
+    if (!picked) {
+      pendingHashPromiseRef.current = null;
+      setStage((prev) => (prev === 'hashing' ? 'idle' : prev));
+      return;
+    }
 
     setStage('hashing');
-    try {
-      const digest = await computeBlobSha256(picked);
-      setArchiveSha256(digest);
-    } catch {
-      setFormError('Unable to read and hash the selected archive file.');
-    } finally {
-      setStage('idle');
-    }
+    const hashPromise = computeBlobSha256(picked)
+      .then((digest) => {
+        if (mountedRef.current && seq === hashSeqRef.current) {
+          setArchiveSha256(digest);
+        }
+        return digest;
+      })
+      .catch(() => {
+        if (mountedRef.current && seq === hashSeqRef.current) {
+          setFormError('Unable to read and hash the selected archive file.');
+        }
+        return null;
+      })
+      .finally(() => {
+        if (mountedRef.current && seq === hashSeqRef.current) {
+          pendingHashPromiseRef.current = null;
+          setStage((prev) => (prev === 'hashing' ? 'idle' : prev));
+        }
+      });
+    pendingHashPromiseRef.current = hashPromise;
+    await hashPromise;
   }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (isBusy || isSubmittingRef.current) return;
+    if (isSubmitBusy || isSubmittingRef.current) return;
     setFormError(null);
+
+    let resolvedSha256 = archiveSha256;
+    if (!resolvedSha256 && pendingHashPromiseRef.current) {
+      setStage('hashing');
+      resolvedSha256 = await pendingHashPromiseRef.current;
+      if (!mountedRef.current) return;
+    }
 
     const input = {
       trainingMode,
@@ -205,10 +246,11 @@ export function SubmitJobModal({
       minVramMb,
       timeoutSeconds,
       archiveFile,
-      archiveSha256,
+      archiveSha256: resolvedSha256,
     };
     const validationError = validateJobSubmission(input);
     if (validationError) {
+      setStage('idle');
       setFormError(validationError);
       return;
     }
@@ -245,7 +287,7 @@ export function SubmitJobModal({
       title="New Job"
       titleId="submit-job-modal-title"
       closeLabel="Close submit job modal"
-      closeDisabled={isBusy}
+      closeDisabled={isSubmitBusy}
       onClose={handleCloseComplete}
       dialogRef={dialogRef}
     >
@@ -265,7 +307,7 @@ export function SubmitJobModal({
                 className={`mode-segment-btn${
                   trainingMode === 'single' ? ' is-active' : ''
                 }`}
-                disabled={isBusy}
+                disabled={isSubmitBusy}
                 onClick={() => {
                   setTrainingMode('single');
                   setFormError(null);
@@ -280,7 +322,7 @@ export function SubmitJobModal({
                 className={`mode-segment-btn${
                   trainingMode === 'distributed' ? ' is-active' : ''
                 }`}
-                disabled={isBusy}
+                disabled={isSubmitBusy}
                 onClick={() => {
                   setTrainingMode('distributed');
                   setFormError(null);
@@ -300,7 +342,7 @@ export function SubmitJobModal({
           peerGpus={peerGpus}
           uniqueWorkerPeers={uniqueWorkerPeers}
           isLoadingPeers={isLoadingPeers}
-          isBusy={isBusy}
+          isBusy={isSubmitBusy}
           onChangeTargetWorker={setTargetWorkerId}
           onChangeDdpBackend={setDdpBackend}
           onToggleDdpWorker={handleToggleDdpWorker}
@@ -322,7 +364,7 @@ export function SubmitJobModal({
                 : 'tiny-mlp-ablation-01'
             }
             value={jobName}
-            disabled={isBusy}
+            disabled={isSubmitBusy}
             onChange={(e) => setJobName(e.target.value)}
             required
           />
@@ -339,7 +381,7 @@ export function SubmitJobModal({
               className="field-input mono-data"
               placeholder="train.py"
               value={entryFile}
-              disabled={isBusy}
+              disabled={isSubmitBusy}
               onChange={(e) => setEntryFile(e.target.value)}
               required
             />
@@ -355,7 +397,7 @@ export function SubmitJobModal({
               className="field-input mono-data"
               placeholder="requirements.txt"
               value={requirementsFile}
-              disabled={isBusy}
+              disabled={isSubmitBusy}
               onChange={(e) => setRequirementsFile(e.target.value)}
             />
           </div>
@@ -373,7 +415,7 @@ export function SubmitJobModal({
               step={64}
               className="field-input mono-data"
               value={minVramMb}
-              disabled={isBusy}
+              disabled={isSubmitBusy}
               onChange={(e) => setMinVramMb(e.target.value)}
               required
             />
@@ -390,7 +432,7 @@ export function SubmitJobModal({
               max={86400}
               className="field-input mono-data"
               value={timeoutSeconds}
-              disabled={isBusy}
+              disabled={isSubmitBusy}
               onChange={(e) => setTimeoutSeconds(e.target.value)}
               required
             />
@@ -407,7 +449,7 @@ export function SubmitJobModal({
             className="field-input mono-data"
             placeholder="Optional (e.g. s3://datasets/cifar10 or hf://user/ds)"
             value={datasetReference}
-            disabled={isBusy}
+            disabled={isSubmitBusy}
             onChange={(e) => setDatasetReference(e.target.value)}
           />
         </div>
@@ -421,7 +463,7 @@ export function SubmitJobModal({
               id="submit-archive-file"
               type="file"
               accept=".zip,.tar.gz,.tgz,.tar"
-              disabled={isBusy}
+              disabled={isSubmitBusy}
               className="archive-file-input"
               onChange={(e) => void handleFileChange(e.target.files)}
             />
@@ -431,9 +473,11 @@ export function SubmitJobModal({
                 <span className="mono-data">{archiveFile.name}</span>
                 <span className="archive-picked-sub mono-data">
                   {formatBytes(archiveFile.size)}
-                  {archiveSha256
-                    ? ` · sha256:${truncateSha256(archiveSha256)}`
-                    : ' · hashing...'}
+                  {isHashing
+                    ? ' · hashing...'
+                    : archiveSha256
+                      ? ` · sha256:${truncateSha256(archiveSha256)}`
+                      : ''}
                 </span>
               </div>
             ) : (
@@ -457,16 +501,16 @@ export function SubmitJobModal({
             type="button"
             className="btn-secondary"
             onClick={handleRequestClose}
-            disabled={isBusy}
+            disabled={isSubmitBusy}
           >
             Cancel
           </button>
           <button
             type="submit"
             className="btn-primary modal-submit-btn"
-            disabled={isBusy || !hasValidTarget || !archiveFile || !archiveSha256}
+            disabled={isSubmitBusy || !hasValidTarget || !archiveFile}
           >
-            {isBusy ? (
+            {stage !== 'idle' ? (
               <>
                 <Loader2 size={14} className="spin" aria-hidden="true" />
                 <span>{SUBMIT_STAGE_LABEL[stage]}</span>

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Download, Loader2, Package } from 'lucide-react';
-import { getErrorMessage } from '../services/apiClient';
+import { getErrorMessage, isAbortError } from '../utils/errors';
 import type { JobArtifact, JobStatus } from '../types/aether';
 import { formatBytes, truncateSha256 } from '../utils/format';
 import { CopyIdControl } from './CopyIdControl';
@@ -54,7 +54,7 @@ export function JobArtifactsList({
     try {
       await onDownloadArtifact(artifact, controller.signal);
     } catch (error) {
-      if (error instanceof DOMException && error.name === 'AbortError') {
+      if (isAbortError(error)) {
         return;
       }
       if (!controller.signal.aborted) {

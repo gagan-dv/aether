@@ -15,6 +15,36 @@ export const MODAL_EXIT_MS = 160;
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
+const modalStack: symbol[] = [];
+
+function isElementVisible(el: HTMLElement, root: HTMLElement): boolean {
+  let current: HTMLElement | null = el;
+  while (current) {
+    if (
+      current.hasAttribute('hidden') ||
+      current.hasAttribute('inert') ||
+      current.getAttribute('aria-hidden') === 'true'
+    ) {
+      return false;
+    }
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      const style = window.getComputedStyle(current);
+      if (style.display === 'none' || style.visibility === 'hidden') {
+        return false;
+      }
+    }
+    if (current === root) break;
+    current = current.parentElement;
+  }
+  return true;
+}
+
+function getVisibleFocusables(dialogEl: HTMLElement): HTMLElement[] {
+  return Array.from(
+    dialogEl.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+  ).filter((el) => isElementVisible(el, dialogEl));
+}
+
 export interface ModalDialogHandle {
   requestClose: () => void;
 }
@@ -57,6 +87,9 @@ export function ModalDialog({
   const mouseDownOnBackdropRef = useRef(false);
   const dialogElementRef = useRef<HTMLElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const modalTokenRef = useRef<symbol>(Symbol('modal-dialog'));
+  const isClosingRef = useRef(isClosing);
+  isClosingRef.current = isClosing;
   const closeDisabledRef = useRef(closeDisabled);
   closeDisabledRef.current = closeDisabled;
   const onCloseRef = useRef(onClose);
@@ -103,16 +136,22 @@ export function ModalDialog({
 
   useEffect(() => {
     if (!isOpen) return;
+    const token = modalTokenRef.current;
+    modalStack.push(token);
     previousFocusRef.current =
       document.activeElement instanceof HTMLElement
         ? document.activeElement
         : null;
     const dialogEl = dialogElementRef.current;
     if (dialogEl && !dialogEl.contains(document.activeElement)) {
-      const firstFocusable = dialogEl.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+      const firstFocusable = getVisibleFocusables(dialogEl)[0];
       (firstFocusable ?? dialogEl).focus({ preventScroll: true });
     }
     return () => {
+      const idx = modalStack.lastIndexOf(token);
+      if (idx !== -1) {
+        modalStack.splice(idx, 1);
+      }
       const prev = previousFocusRef.current;
       previousFocusRef.current = null;
       if (prev && prev.isConnected) {
@@ -123,7 +162,23 @@ export function ModalDialog({
 
   useEffect(() => {
     if (!isOpen) return;
+    const token = modalTokenRef.current;
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (modalStack[modalStack.length - 1] !== token) {
+        return;
+      }
+      if (isClosingRef.current || closeTimerRef.current !== null) {
+        if (
+          event.key === 'Escape' ||
+          event.key === 'Tab' ||
+          event.key === 'Enter' ||
+          event.key === ' '
+        ) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+        return;
+      }
       if (event.key === 'Escape' && !closeDisabledRef.current) {
         event.preventDefault();
         requestClose();
@@ -136,11 +191,7 @@ export function ModalDialog({
       if (!dialogEl) {
         return;
       }
-      const focusables = Array.from(
-        dialogEl.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
-      ).filter(
-        (el) => !el.hasAttribute('hidden') && el.getAttribute('aria-hidden') !== 'true',
-      );
+      const focusables = getVisibleFocusables(dialogEl);
       if (focusables.length === 0) {
         event.preventDefault();
         dialogEl.focus({ preventScroll: true });

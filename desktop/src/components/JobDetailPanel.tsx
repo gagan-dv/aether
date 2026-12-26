@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -21,7 +21,11 @@ import type {
   LocalGpuTelemetry,
   PeerGpu,
 } from '../types/aether';
-import { STOPPABLE_JOB_STATUSES } from '../utils/domainPolicy';
+import {
+  STOPPABLE_JOB_STATUSES,
+  getUserPendingApprovals,
+  isAwaitingUserApproval,
+} from '../utils/domainPolicy';
 import {
   JOB_STATUS_META,
   formatBytes,
@@ -83,15 +87,7 @@ export function JobDetailPanel({
       (job.upload_verified ||
         job.artifacts.some((item) => item.artifact_type === 'input_archive')),
   );
-  const isAwaitingCallerApproval = Boolean(
-    job &&
-      isPendingJobStatus(job.status) &&
-      ((job.approvals ?? []).some(
-        (a) => a.approver_user_id === currentUserId && a.decision === 'pending',
-      ) ||
-        (job.approver_user_id === currentUserId &&
-          job.approval?.decision === 'pending')),
-  );
+  const isAwaitingCallerApproval = isAwaitingUserApproval(job, currentUserId);
 
   const [previewOpen, setPreviewOpen] = useState(
     () => isAwaitingCallerApproval && hasUploadedArchive,
@@ -101,8 +97,10 @@ export function JobDetailPanel({
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [selectedPreviewPath, setSelectedPreviewPath] = useState<string | null>(null);
   const [previewReloadSeq, setPreviewReloadSeq] = useState(0);
+  const fetchedPreviewKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
+    fetchedPreviewKeyRef.current = null;
     setPreview(null);
     setPreviewError(null);
     setSelectedPreviewPath(null);
@@ -120,13 +118,20 @@ export function JobDetailPanel({
     if (!job || !previewOpen) {
       return;
     }
+    const fetchKey = `${job.job_id}:${previewReloadSeq}`;
+    if (fetchedPreviewKeyRef.current === fetchKey) {
+      return;
+    }
+    fetchedPreviewKeyRef.current = fetchKey;
     const controller = new AbortController();
     setPreviewLoading(true);
     setPreviewError(null);
 
     void fetchJobPreview(jobsApi.getJobPreview, job.job_id, controller.signal).then(
       (outcome) => {
-        if (outcome.kind === 'aborted') return;
+        if (outcome.kind === 'aborted') {
+          return;
+        }
         if (outcome.kind === 'ok') {
           setPreview(outcome.data);
           setSelectedPreviewPath((prev) =>
@@ -143,6 +148,10 @@ export function JobDetailPanel({
 
     return () => {
       controller.abort();
+      if (fetchedPreviewKeyRef.current === fetchKey) {
+        fetchedPreviewKeyRef.current = null;
+      }
+      setPreviewLoading(false);
     };
   }, [job?.job_id, previewOpen, previewReloadSeq]);
 
@@ -198,22 +207,14 @@ export function JobDetailPanel({
   }
 
   const statusBadge = JOB_STATUS_META[job.status];
-  const myPendingApprovals = (job.approvals ?? []).filter(
-    (a) => a.approver_user_id === currentUserId && a.decision === 'pending',
-  );
-  const myPendingFallback =
-    myPendingApprovals.length === 0 &&
-    job.approver_user_id === currentUserId &&
-    job.approval?.decision === 'pending'
-      ? job.approval
-      : null;
+  const { list: myPendingApprovals, fallback: myPendingFallback } =
+    getUserPendingApprovals(job, currentUserId);
   const scopedApprovalId =
     myPendingApprovals.length === 1
       ? myPendingApprovals[0].approval_id
       : myPendingFallback?.approval_id;
   const canRespond =
-    isPendingJobStatus(job.status) &&
-    (myPendingApprovals.length > 0 || myPendingFallback !== null);
+    myPendingApprovals.length > 0 || myPendingFallback !== null;
   const canStop = STOPPABLE_JOB_STATUSES.has(job.status) && !canRespond;
 
   const datasetReference =

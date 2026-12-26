@@ -5,7 +5,7 @@ import {
   useClusterSync,
   type ClusterSyncAdapter,
 } from '../context/ClusterSyncContext';
-import type { JobDetail, JobEvent, JobsListSnapshot, JobSummary, User } from '../types/aether';
+import type { FriendsSnapshot, JobDetail, JobEvent, JobsListSnapshot, JobSummary, User } from '../types/aether';
 
 const user: User = {
   id: 'u-bob',
@@ -311,5 +311,200 @@ describe('ClusterSyncContext', () => {
       await Promise.resolve();
     });
     expect(createdNotifications).toHaveLength(2);
+  });
+
+  it('clears isRefreshing on overlapping refreshPeers and surfaces GPU rejections', async () => {
+    let resolveFirst!: () => void;
+    let resolveSecond!: () => void;
+    let friendsCall = 0;
+
+    const adapter: ClusterSyncAdapter = {
+      listJobs: vi.fn().mockResolvedValue({ sent_jobs: [], received_jobs: [] }),
+      getJob: vi.fn().mockResolvedValue({} as JobDetail),
+      getAllJobEvents: vi.fn().mockResolvedValue({ events: [] }),
+      openJobLogStream: vi.fn(() => () => {}),
+      respondToJob: vi.fn(),
+      stopJob: vi.fn(),
+      getAvailablePeerGpus: vi.fn().mockRejectedValue(new Error('GPU API down')),
+      getFriendsSnapshot: vi.fn(
+        () =>
+          new Promise<FriendsSnapshot>((resolve) => {
+            friendsCall += 1;
+            const value: FriendsSnapshot = { friends: [], incoming_requests: [], outgoing_requests: [] };
+            if (friendsCall === 2) resolveFirst = () => resolve(value);
+            else if (friendsCall === 3) resolveSecond = () => resolve(value);
+            else resolve(value);
+          }),
+      ),
+      getLocalWorkerState: vi.fn().mockResolvedValue({
+        localGpu: {
+          worker_id: null,
+          gpu_name: 'No GPU',
+          architecture: 'offline',
+          worker_name: 'unregistered',
+          hostname: null,
+          advertised_host: null,
+          cuda_version: 'NVML offline',
+          available_vram_mb: 0,
+          total_vram_mb: 0,
+          utilization_percent: 0,
+          temperature_c: null,
+          sharing_enabled: false,
+          worker_status: 'offline',
+          listen_port: null,
+        },
+        localWorker: null,
+      }),
+      toggleGpuSharing: vi.fn(),
+    };
+
+    let ctx!: ReturnType<typeof useClusterSync>;
+    function Probe() {
+      ctx = useClusterSync();
+      return null;
+    }
+
+    render(
+      <ClusterSyncProvider user={user} adapter={adapter} pollIntervalMs={60_000}>
+        <Probe />
+      </ClusterSyncProvider>,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(ctx.peersError).toContain('GPU API down');
+
+    // Overlapping manual refreshPeers (shows spinner) superseded by background refreshPeers.
+    let manualPromise!: Promise<void>;
+    let bgPromise!: Promise<void>;
+    act(() => {
+      manualPromise = ctx.refreshPeers({ showRefreshing: true });
+      bgPromise = ctx.refreshPeers({ showRefreshing: false });
+    });
+    expect(ctx.isRefreshing).toBe(true);
+
+    await act(async () => {
+      resolveFirst();
+      await manualPromise;
+    });
+    expect(ctx.isRefreshing).toBe(false);
+
+    await act(async () => {
+      resolveSecond();
+      await bgPromise;
+    });
+    expect(ctx.isRefreshing).toBe(false);
+  });
+
+  it('prevents slow getJob poll from overwriting newer mutation or clearing jobActionError', async () => {
+    let resolveSlowPoll!: (detail: JobDetail) => void;
+    const baseDetail = (status: JobDetail['status']): JobDetail => ({
+      ...makeJob({ job_id: 'job-race', status, sender_user_id: user.id }),
+      requirements_file: null,
+      configuration: {},
+      runtime_metadata: {},
+      phase_timings: null,
+      cuda_oom_detected: false,
+      error_message: null,
+      worker_rank: 0,
+      approval: null,
+      approvals: [],
+      worker_assignment: null,
+      workers: [],
+      artifacts: [],
+    });
+
+    let getJobCall = 0;
+    const adapter: ClusterSyncAdapter = {
+      listJobs: vi.fn().mockResolvedValue({ sent_jobs: [makeJob({ job_id: 'job-race', status: 'running' })], received_jobs: [] }),
+      getJob: vi.fn(() => {
+        getJobCall += 1;
+        if (getJobCall === 1) return Promise.resolve(baseDetail('running'));
+        return new Promise<JobDetail>((resolve) => {
+          resolveSlowPoll = resolve;
+        });
+      }),
+      getAllJobEvents: vi.fn().mockResolvedValue({ events: [] }),
+      openJobLogStream: vi.fn(() => () => {}),
+      respondToJob: vi.fn(),
+      stopJob: vi.fn()
+        .mockResolvedValueOnce(baseDetail('stopped'))
+        .mockRejectedValueOnce(new Error('Stop error persisted')),
+      getAvailablePeerGpus: vi.fn().mockResolvedValue([]),
+      getFriendsSnapshot: vi.fn().mockResolvedValue({ friends: [], incoming_requests: [], outgoing_requests: [] }),
+      getLocalWorkerState: vi.fn().mockResolvedValue({
+        localGpu: {
+          worker_id: null,
+          gpu_name: 'No GPU',
+          architecture: 'offline',
+          worker_name: 'unregistered',
+          hostname: null,
+          advertised_host: null,
+          cuda_version: 'NVML offline',
+          available_vram_mb: 0,
+          total_vram_mb: 0,
+          utilization_percent: 0,
+          temperature_c: null,
+          sharing_enabled: false,
+          worker_status: 'offline',
+          listen_port: null,
+        },
+        localWorker: null,
+      }),
+      toggleGpuSharing: vi.fn(),
+    };
+
+    let ctx!: ReturnType<typeof useClusterSync>;
+    function Probe() {
+      ctx = useClusterSync();
+      return null;
+    }
+
+    render(
+      <ClusterSyncProvider user={user} adapter={adapter} pollIntervalMs={60_000}>
+        <Probe />
+      </ClusterSyncProvider>,
+    );
+
+    act(() => ctx.selectJob('job-race'));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(ctx.jobDetail?.status).toBe('running');
+
+    // Start slow poll returning 'running', then stopJob succeeds -> 'stopped'.
+    let slowPoll!: Promise<void>;
+    act(() => {
+      slowPoll = ctx.refreshSelectedJob();
+    });
+    await act(async () => {
+      await ctx.stopJob('job-race');
+    });
+    expect(ctx.jobDetail?.status).toBe('stopped');
+
+    // Slow poll resolves late; it MUST NOT regress status back to 'running'.
+    await act(async () => {
+      resolveSlowPoll(baseDetail('running'));
+      await slowPoll;
+    });
+    expect(ctx.jobDetail?.status).toBe('stopped');
+
+    // Trigger jobActionError, then run background refreshSelectedJob -> MUST NOT clear error.
+    await act(async () => {
+      await ctx.stopJob('job-race');
+    });
+    expect(ctx.jobActionError).toBe('Stop error persisted');
+
+    act(() => {
+      slowPoll = ctx.refreshSelectedJob();
+    });
+    await act(async () => {
+      resolveSlowPoll(baseDetail('stopped'));
+      await slowPoll;
+    });
+    expect(ctx.jobActionError).toBe('Stop error persisted');
   });
 });

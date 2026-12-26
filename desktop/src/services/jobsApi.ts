@@ -11,7 +11,12 @@ import type {
   JobStreamHandlers,
   JobSummary,
 } from '../types/aether';
-import { isPendingIncomingApproval, triggerBlobDownload } from '../utils/domainPolicy';
+import {
+  isPendingIncomingApproval,
+  normalizeDatasetReference,
+} from '../utils/domainPolicy';
+import { triggerBlobDownload } from '../utils/download';
+import { isAbortError } from '../utils/errors';
 import {
   ApiError,
   authorizedRequestJson,
@@ -101,10 +106,7 @@ export const jobsApi = {
    * Creates a pending job and requests a presigned RustFS PUT upload URL via POST /api/v1/jobs.
    */
   async createJob(payload: CreateJobPayload): Promise<CreateJobResponse> {
-    const cleanDatasetRef =
-      typeof payload.dataset_reference === 'string'
-        ? payload.dataset_reference.trim()
-        : '';
+    const cleanDatasetRef = normalizeDatasetReference(payload.dataset_reference);
     const mergedConfiguration: Record<string, unknown> = {
       ...payload.configuration,
       ...(cleanDatasetRef ? { dataset_reference: cleanDatasetRef } : {}),
@@ -255,7 +257,7 @@ export const jobsApi = {
     try {
       response = await fetch(downloadUrl, { method: 'GET', signal });
     } catch (error) {
-      if (error instanceof DOMException && error.name === 'AbortError') {
+      if (isAbortError(error)) {
         throw error;
       }
       throw new ApiError(

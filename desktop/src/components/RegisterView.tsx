@@ -15,6 +15,15 @@ interface RegisterViewProps {
 type FieldKey = 'name' | 'email' | 'password' | 'confirmPassword';
 type FieldErrors = Partial<Record<FieldKey, string>>;
 
+function isRegisterFieldKey(field: string | undefined): field is FieldKey {
+  return (
+    field === 'name' ||
+    field === 'email' ||
+    field === 'password' ||
+    field === 'confirmPassword'
+  );
+}
+
 function validateRegisterFields(values: Record<FieldKey, string>): FieldErrors {
   const errors: FieldErrors = {};
 
@@ -119,10 +128,11 @@ export function RegisterView({
       setIssuedAuth(response);
     } catch (error) {
       if (error instanceof ApiError) {
-        if (error.field) {
+        if (isRegisterFieldKey(error.field)) {
+          const targetField = error.field;
           setFieldErrors((prev) => ({
             ...prev,
-            [error.field as FieldKey]: error.message,
+            [targetField]: error.message,
           }));
         } else {
           setFormError(error.message);

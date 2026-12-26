@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
   Check,
@@ -7,7 +7,6 @@ import {
   RotateCcw,
   Server,
 } from 'lucide-react';
-import { getErrorMessage } from '../services/apiClient';
 import { DEFAULT_API_BASE_URL, testServerHealth } from '../services/config';
 import {
   resetServerUrl,
@@ -17,7 +16,11 @@ import {
   syncSavedServerUrl,
   useServerConnection,
 } from '../sync/serverConnectionStore';
-import { normalizeApiBaseUrl } from '../utils/serverUrl';
+import { getErrorMessage } from '../utils/errors';
+import {
+  normalizeApiBaseUrl,
+  tryNormalizeApiBaseUrl,
+} from '../utils/serverUrl';
 import type { LanDiscoveredServer } from '../vite-env';
 
 interface ServerUrlControlProps {
@@ -45,26 +48,38 @@ export function ServerUrlControl({
   const [isTesting, setIsTesting] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [isScanningLan, setIsScanningLan] = useState(false);
+  const isDirtyRef = useRef(false);
+  const mountedRef = useRef(true);
+  const scanSeqRef = useRef(0);
+  const probeSeqRef = useRef(0);
 
   useEffect(() => {
-    const current = syncSavedServerUrl();
-    setServerInput(current);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      scanSeqRef.current += 1;
+      probeSeqRef.current += 1;
+    };
   }, []);
 
   useEffect(() => {
-    setServerInput(savedUrl);
+    const current = syncSavedServerUrl();
+    if (!isDirtyRef.current) {
+      setServerInput(current);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isDirtyRef.current) {
+      setServerInput(savedUrl);
+    }
   }, [savedUrl]);
 
   const controlsDisabled = disabled || isTesting || isSaving;
   const hasLanDiscovery =
     typeof window !== 'undefined' && typeof window.aetherDiscovery?.scan === 'function';
 
-  let normalizedCandidate: string | null = null;
-  try {
-    normalizedCandidate = normalizeApiBaseUrl(serverInput);
-  } catch {
-    normalizedCandidate = null;
-  }
+  const normalizedCandidate = tryNormalizeApiBaseUrl(serverInput);
   const willSwitchHostOnSave =
     Boolean(onSwitchServerUrl) &&
     normalizedCandidate !== null &&
@@ -73,14 +88,18 @@ export function ServerUrlControl({
   const runLanScan = useCallback(async () => {
     const scanFn = window.aetherDiscovery?.scan;
     if (!scanFn) return;
+    const seq = ++scanSeqRef.current;
     setIsScanningLan(true);
     try {
       const found = await scanFn();
+      if (!mountedRef.current || seq !== scanSeqRef.current) return;
       setDiscoveredLanServers(Array.isArray(found) ? found : []);
     } catch {
       // LAN broadcast failures shouldn't clutter manual Server URL entry.
     } finally {
-      setIsScanningLan(false);
+      if (mountedRef.current && seq === scanSeqRef.current) {
+        setIsScanningLan(false);
+      }
     }
   }, []);
 
@@ -91,6 +110,8 @@ export function ServerUrlControl({
 
   async function handleSelectLanServer(item: LanDiscoveredServer) {
     if (controlsDisabled) return;
+    const seq = ++probeSeqRef.current;
+    isDirtyRef.current = false;
     setUrlError(null);
     setSaveFeedback(null);
     setServerInput(item.url);
@@ -98,6 +119,7 @@ export function ServerUrlControl({
     setIsTesting(true);
     try {
       const result = await testServerHealth(item.url);
+      if (!mountedRef.current || seq !== probeSeqRef.current) return;
       setServerHealthResult(result);
       if (!onSwitchServerUrl && result.ok) {
         try {
@@ -108,20 +130,26 @@ export function ServerUrlControl({
         }
       }
     } finally {
-      setIsTesting(false);
+      if (mountedRef.current && seq === probeSeqRef.current) {
+        setIsTesting(false);
+      }
     }
   }
 
   async function handleTest() {
     if (controlsDisabled) return;
+    const seq = ++probeSeqRef.current;
     setUrlError(null);
     setSaveFeedback(null);
     setIsTesting(true);
     try {
       const result = await testServerHealth(serverInput);
+      if (!mountedRef.current || seq !== probeSeqRef.current) return;
       setServerHealthResult(result);
     } finally {
-      setIsTesting(false);
+      if (mountedRef.current && seq === probeSeqRef.current) {
+        setIsTesting(false);
+      }
     }
   }
 
@@ -143,14 +171,24 @@ export function ServerUrlControl({
       setIsSaving(true);
       try {
         await onSwitchServerUrl(normalized);
+        if (mountedRef.current) {
+          isDirtyRef.current = false;
+        }
+      } catch (error) {
+        if (mountedRef.current) {
+          setUrlError(getErrorMessage(error, 'Unable to switch server URL.'));
+        }
       } finally {
-        setIsSaving(false);
+        if (mountedRef.current) {
+          setIsSaving(false);
+        }
       }
       return;
     }
 
     try {
       const persisted = saveServerUrl(normalized);
+      isDirtyRef.current = false;
       setServerInput(persisted);
       setSaveFeedback('Saved');
     } catch (error) {
@@ -168,13 +206,23 @@ export function ServerUrlControl({
       setIsSaving(true);
       try {
         await onSwitchServerUrl(null);
+        if (mountedRef.current) {
+          isDirtyRef.current = false;
+        }
+      } catch (error) {
+        if (mountedRef.current) {
+          setUrlError(getErrorMessage(error, 'Unable to reset server URL.'));
+        }
       } finally {
-        setIsSaving(false);
+        if (mountedRef.current) {
+          setIsSaving(false);
+        }
       }
       return;
     }
 
     const restored = resetServerUrl();
+    isDirtyRef.current = false;
     setServerInput(restored);
     setSaveFeedback('Default restored');
   }
@@ -204,6 +252,7 @@ export function ServerUrlControl({
       value={serverInput}
       disabled={controlsDisabled}
       onChange={(e) => {
+        isDirtyRef.current = true;
         setServerInput(e.target.value);
         setUrlError(null);
         setSaveFeedback(null);

@@ -5,12 +5,11 @@ import {
   autoDiscoverLanServerUrl,
   getApiBaseUrl,
   hasCustomApiBaseUrl,
-  isLoopbackHost,
-  normalizeApiBaseUrl,
   resetApiBaseUrl,
   setApiBaseUrl,
   testServerHealth,
 } from '../services/config';
+import { isLoopbackHost, normalizeApiBaseUrl } from '../utils/serverUrl';
 
 describe('server config normalization and persistence', () => {
   beforeEach(() => {

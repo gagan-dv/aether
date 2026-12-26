@@ -139,6 +139,12 @@ function validateStartOptions(options: WorkerStartOptions): {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error('Worker apiUrl must start with http:// or https://.');
   }
+  if (!parsed.hostname) {
+    throw new Error('Worker apiUrl must include a hostname or IP address.');
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error('Worker apiUrl must not include query parameters or fragments.');
+  }
   const token = options.accessToken.trim();
   if (!token || token.length > 4096 || /[\r\n\0]/.test(token)) {
     throw new Error('Invalid accessToken provided to local worker.');
@@ -157,9 +163,10 @@ export class ManagedWorkerController {
   private exitCode: number | null = null;
   private error: string | null = null;
   private recentLogs: string[] = [];
-  private activeToken: string | null = null;
+  private activeRedactedTokens: Set<string> = new Set();
   private stoppingIntentional = false;
   private stopPromise: Promise<ManagedWorkerStatus> | null = null;
+  private opQueue: Promise<unknown> = Promise.resolve();
 
   constructor(host: WorkerHostAdapter) {
     this.host = host;
@@ -167,8 +174,21 @@ export class ManagedWorkerController {
     this.stopGraceMs = host.stopGraceMs ?? DEFAULT_STOP_GRACE_MS;
   }
 
+  private enqueueOp<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.opQueue.then(fn, fn);
+    this.opQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
   isRunning(): boolean {
-    return this.child !== null && this.child.exitCode === null && !this.child.killed;
+    return this.child !== null && this.child.exitCode === null;
+  }
+
+  hasActiveProcess(): boolean {
+    return this.child !== null || this.stopPromise !== null;
   }
 
   getStatus(): ManagedWorkerStatus {
@@ -177,7 +197,7 @@ export class ManagedWorkerController {
       supported: paths !== null,
       running: this.isRunning(),
       state: this.state,
-      pid: this.child?.pid ?? null,
+      pid: this.isRunning() ? (this.child?.pid ?? null) : null,
       apiUrl: this.apiUrl,
       startedAt: this.startedAt,
       exitCode: this.exitCode,
@@ -186,10 +206,13 @@ export class ManagedWorkerController {
     };
   }
 
-  private pushLogLines(chunk: string): void {
-    const sanitized = this.activeToken
-      ? chunk.split(this.activeToken).join('[REDACTED]')
-      : chunk;
+  private pushLogLines(chunk: string, redactedTokens: ReadonlySet<string>): void {
+    let sanitized = chunk;
+    for (const token of redactedTokens) {
+      if (token) {
+        sanitized = sanitized.split(token).join('[REDACTED]');
+      }
+    }
     const lines = sanitized
       .split(/\r?\n/)
       .map((line) => line.trimEnd())
@@ -201,23 +224,42 @@ export class ManagedWorkerController {
     }
   }
 
-  async start(rawOptions: WorkerStartOptions): Promise<ManagedWorkerStatus> {
+  private clearActiveChildState(child: ChildProcessLike): void {
+    if (this.child !== child) return;
+    this.child = null;
+    this.activeRedactedTokens = new Set();
+  }
+
+  start(rawOptions: WorkerStartOptions): Promise<ManagedWorkerStatus> {
+    return this.enqueueOp(() => this.startInternal(rawOptions));
+  }
+
+  stop(): Promise<ManagedWorkerStatus> {
+    return this.enqueueOp(() => this.stopInternal());
+  }
+
+  private async startInternal(
+    rawOptions: WorkerStartOptions,
+  ): Promise<ManagedWorkerStatus> {
     const { apiUrl, accessToken } = validateStartOptions(rawOptions);
     const runtime = this.host.resolveWorkerPaths();
     if (!runtime) {
-      this.state = 'error';
-      this.error = 'Local worker script (worker/agent.py) not found.';
+      if (!this.hasActiveProcess()) {
+        this.state = 'error';
+        this.error = 'Local worker script (worker/agent.py) not found.';
+      }
       return this.getStatus();
     }
 
     if (this.isRunning() && this.apiUrl === apiUrl) {
-      this.activeToken = accessToken;
+      this.activeRedactedTokens.add(accessToken);
       return this.getStatus();
     }
-    if (this.isRunning()) {
-      await this.stop();
+    if (this.child !== null || this.stopPromise !== null) {
+      await this.stopInternal();
     }
 
+    const redactedTokens = new Set<string>([accessToken]);
     this.stoppingIntentional = false;
     this.state = 'starting';
     this.apiUrl = apiUrl;
@@ -225,7 +267,7 @@ export class ManagedWorkerController {
     this.exitCode = null;
     this.error = null;
     this.recentLogs = [];
-    this.activeToken = accessToken;
+    this.activeRedactedTokens = redactedTokens;
 
     const child = this.host.spawnProcess(
       runtime.pythonBin,
@@ -244,11 +286,41 @@ export class ManagedWorkerController {
     );
     this.child = child;
 
+    let stdoutBuffer = '';
+    let stderrBuffer = '';
+
+    const handleStreamChunk = (stream: 'stdout' | 'stderr', buf: Buffer | string) => {
+      if (this.child !== child) return;
+      const text = buf.toString('utf-8');
+      const combined = (stream === 'stdout' ? stdoutBuffer : stderrBuffer) + text;
+      const parts = combined.split(/\r?\n/);
+      const trailing = parts.pop() ?? '';
+      if (stream === 'stdout') {
+        stdoutBuffer = trailing;
+      } else {
+        stderrBuffer = trailing;
+      }
+      if (parts.length > 0) {
+        this.pushLogLines(parts.join('\n'), redactedTokens);
+      }
+    };
+
+    const flushStreamBuffers = () => {
+      if (stdoutBuffer) {
+        this.pushLogLines(stdoutBuffer, redactedTokens);
+        stdoutBuffer = '';
+      }
+      if (stderrBuffer) {
+        this.pushLogLines(stderrBuffer, redactedTokens);
+        stderrBuffer = '';
+      }
+    };
+
     child.stdout?.on('data', (buf) => {
-      this.pushLogLines(buf.toString('utf-8'));
+      handleStreamChunk('stdout', buf);
     });
     child.stderr?.on('data', (buf) => {
-      this.pushLogLines(buf.toString('utf-8'));
+      handleStreamChunk('stderr', buf);
     });
 
     await new Promise<void>((resolve) => {
@@ -269,19 +341,25 @@ export class ManagedWorkerController {
       }, this.startupSettleMs);
 
       child.once('error', (err) => {
-        if (this.child === child) {
-          this.child = null;
-          this.state = 'error';
-          this.error = `Unable to launch Python worker (${runtime.pythonBin}): ${err.message}`;
+        if (this.child !== child) {
+          done();
+          return;
         }
+        flushStreamBuffers();
+        this.clearActiveChildState(child);
+        this.state = 'error';
+        this.error = `Unable to launch Python worker (${runtime.pythonBin}): ${err.message}`;
         done();
       });
 
       child.on('exit', (code) => {
-        const wasIntentional = this.stoppingIntentional;
-        if (this.child === child) {
-          this.child = null;
+        if (this.child !== child) {
+          done();
+          return;
         }
+        flushStreamBuffers();
+        const wasIntentional = this.stoppingIntentional;
+        this.clearActiveChildState(child);
         this.exitCode = code;
         if (wasIntentional) {
           this.state = 'stopped';
@@ -301,29 +379,37 @@ export class ManagedWorkerController {
     return this.getStatus();
   }
 
-  async stop(): Promise<ManagedWorkerStatus> {
+  private async stopInternal(): Promise<ManagedWorkerStatus> {
     if (this.stopPromise) {
       return this.stopPromise;
     }
     const child = this.child;
     if (!child || child.exitCode !== null) {
-      this.child = null;
+      if (child) {
+        this.clearActiveChildState(child);
+      } else {
+        this.activeRedactedTokens = new Set();
+      }
       this.state = 'stopped';
       this.error = null;
       return this.getStatus();
     }
 
     this.stoppingIntentional = true;
-    this.stopPromise = new Promise<ManagedWorkerStatus>((resolve) => {
+    const stopTask = new Promise<ManagedWorkerStatus>((resolve) => {
       let finished = false;
       const finalize = () => {
         if (finished) return;
         finished = true;
         clearTimeout(forceTimer);
-        this.child = null;
-        this.state = 'stopped';
-        this.error = null;
-        this.stopPromise = null;
+        if (this.child === child) {
+          this.clearActiveChildState(child);
+          this.state = 'stopped';
+          this.error = null;
+        }
+        if (this.stopPromise === stopTask) {
+          this.stopPromise = null;
+        }
         resolve(this.getStatus());
       };
 
@@ -350,7 +436,8 @@ export class ManagedWorkerController {
         finalize();
       }, this.stopGraceMs);
     });
+    this.stopPromise = stopTask;
 
-    return this.stopPromise;
+    return stopTask;
   }
 }

@@ -86,6 +86,7 @@ describe('ManagedWorkerController with injected WorkerHostAdapter', () => {
       apiUrl: 'http://192.168.1.10:8000/',
       accessToken: 'super-secret-jwt',
     });
+    await Promise.resolve();
     const child = children[0];
     child.stdout.emit('data', Buffer.from('booting with token super-secret-jwt\n'));
 
@@ -117,6 +118,7 @@ describe('ManagedWorkerController with injected WorkerHostAdapter', () => {
       apiUrl: 'http://192.168.1.10:8000',
       accessToken: 'crash-token',
     });
+    await Promise.resolve();
     const crashChild = children[1];
     crashChild.stderr.emit('data', Buffer.from('fatal auth error crash-token\n'));
     crashChild.exitCode = 2;
@@ -126,5 +128,90 @@ describe('ManagedWorkerController with injected WorkerHostAdapter', () => {
     expect(crashed.state).toBe('error');
     expect(crashed.exitCode).toBe(2);
     expect(crashed.error).toBe('fatal auth error [REDACTED]');
+  });
+
+  it('rejects query strings, hash fragments, and handles split-chunk redaction + late events across restarts', async () => {
+    const { host, spawnProcess, children } = makeHost();
+    const controller = new ManagedWorkerController(host);
+
+    await expect(
+      controller.start({ apiUrl: 'http://127.0.0.1:8000?foo=1', accessToken: 'tok' }),
+    ).rejects.toThrow();
+    await expect(
+      controller.start({ apiUrl: 'http://127.0.0.1:8000#frag', accessToken: 'tok' }),
+    ).rejects.toThrow();
+
+    // Start A and split token across two chunks before newline.
+    const startA = controller.start({
+      apiUrl: 'http://192.168.1.10:8000',
+      accessToken: 'split-secret-jwt-99',
+    });
+    await Promise.resolve();
+    const childA = children[0];
+    childA.stdout.emit('data', Buffer.from('auth=split-sec'));
+    childA.stdout.emit('data', Buffer.from('ret-jwt-99 ready\n'));
+    await vi.advanceTimersByTimeAsync(15);
+    const statusA = await startA;
+    expect(statusA.recentLogs).toEqual(['auth=[REDACTED] ready']);
+
+    // Concurrent restart (start B) + stop serialization: child A stops before child B spawns.
+    const startB = controller.start({
+      apiUrl: 'http://192.168.1.20:8000',
+      accessToken: 'second-secret-jwt',
+    });
+    await vi.advanceTimersByTimeAsync(15);
+    const statusB = await startB;
+    expect(spawnProcess).toHaveBeenCalledTimes(2);
+    expect(statusB.apiUrl).toBe('http://192.168.1.20:8000');
+
+    // Late buffered stdout chunk and exit from dead child A must NOT touch child B.
+    const childB = children[1];
+    childA.stdout.emit('data', Buffer.from('ghost-from-A\n'));
+    childA.emit('exit', 1);
+    childB.stdout.emit('data', Buffer.from('live-from-B second-secret-jwt\n'));
+    expect(controller.getStatus().running).toBe(true);
+    expect(controller.getStatus().recentLogs).toEqual(['live-from-B [REDACTED]']);
+
+    // Quit check: hasActiveProcess() stays true while stop() is still awaiting child B exit.
+    childB.kill = vi.fn(() => {
+      // Delay exit to simulate slow SIGTERM shutdown.
+      return true;
+    });
+    const stopPromise = controller.stop();
+    await Promise.resolve();
+    expect(controller.hasActiveProcess()).toBe(true);
+    expect(controller.getStatus().running).toBe(true);
+
+    childB.exitCode = 0;
+    childB.emit('exit', 0);
+    const finalStatus = await stopPromise;
+    expect(controller.hasActiveProcess()).toBe(false);
+    expect(finalStatus.running).toBe(false);
+    expect(
+      (controller as unknown as { activeRedactedTokens: Set<string> }).activeRedactedTokens.size,
+    ).toBe(0);
+  });
+
+  it('serializes concurrent start() calls so two workers never overlap', async () => {
+    const { host, spawnProcess, children } = makeHost();
+    const controller = new ManagedWorkerController(host);
+
+    const p1 = controller.start({
+      apiUrl: 'http://192.168.1.10:8000',
+      accessToken: 'tok-1',
+    });
+    const p2 = controller.start({
+      apiUrl: 'http://192.168.1.20:8000',
+      accessToken: 'tok-2',
+    });
+
+    await vi.advanceTimersByTimeAsync(100);
+    const [s1, s2] = await Promise.all([p1, p2]);
+    expect(spawnProcess).toHaveBeenCalledTimes(2);
+    expect(children[0].killSignals).toEqual(['SIGTERM']);
+    expect(s1.apiUrl).toBe('http://192.168.1.10:8000');
+    expect(s2.apiUrl).toBe('http://192.168.1.20:8000');
+    expect(controller.getStatus().apiUrl).toBe('http://192.168.1.20:8000');
+    expect(controller.isRunning()).toBe(true);
   });
 });

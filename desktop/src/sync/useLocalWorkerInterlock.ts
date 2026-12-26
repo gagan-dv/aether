@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState, type MutableRefObject } from 'react';
-import { getErrorMessage } from '../services/apiClient';
+import { getErrorMessage } from '../utils/errors';
 import type { LocalWorkerState } from '../services/workersApi';
 import type { LocalGpuTelemetry, LocalWorkerSummary } from '../types/aether';
 
@@ -40,7 +40,13 @@ export function useLocalWorkerInterlock(
       setLocalWorker(state.localWorker);
       setWorkerError(null);
     } catch (error) {
-      if (!mountedRef.current || epoch !== workerEpochRef.current) return;
+      if (
+        !mountedRef.current ||
+        epoch !== workerEpochRef.current ||
+        toggleEpochRef.current !== startToggleEpoch
+      ) {
+        return;
+      }
       setWorkerError(
         getErrorMessage(
           error,
@@ -66,8 +72,8 @@ export function useLocalWorkerInterlock(
             ...prev,
             sharing_enabled: nextEnabled,
             worker_status:
-              prev.worker_status === 'offline'
-                ? 'offline'
+              prev.worker_status === 'offline' || prev.worker_status === 'busy'
+                ? prev.worker_status
                 : nextEnabled
                   ? 'online_ready'
                   : 'sharing_paused',

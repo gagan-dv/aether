@@ -1,11 +1,12 @@
-import { ApiError, getErrorMessage } from '../services/apiClient';
+import { ApiError } from '../services/apiClient';
 import type {
   JobApproval,
   JobArchivePreview,
   JobDetail,
   JobEvent,
 } from '../types/aether';
-import { triggerBlobDownload } from '../utils/domainPolicy';
+import { triggerBlobDownload } from '../utils/download';
+import { getErrorMessage, isAbortError } from '../utils/errors';
 
 const EVENT_TAG_LABELS: Record<string, string> = {
   log: 'OUT',
@@ -150,7 +151,7 @@ export function exportJobLogs(job: JobDetail, events: JobEvent[]): void {
 }
 
 export function mapPreviewError(error: unknown): string | null {
-  if (error instanceof DOMException && error.name === 'AbortError') {
+  if (isAbortError(error)) {
     return null;
   }
   if (error instanceof ApiError && error.code === 'INPUT_ARCHIVE_NOT_READY') {

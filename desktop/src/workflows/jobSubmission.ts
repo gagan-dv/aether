@@ -6,7 +6,7 @@ import type {
   PeerGpu,
   TrainingMode,
 } from '../types/aether';
-import { MAX_DDP_WORKERS } from '../utils/domainPolicy';
+import { MAX_DDP_WORKERS, normalizeDatasetReference } from '../utils/domainPolicy';
 import { computeBlobSha256 } from '../utils/format';
 
 export type SubmitStage =
@@ -132,12 +132,12 @@ export function validateJobSubmission(input: JobSubmissionInput): string | null 
 export function buildDraftSignature(
   input: JobSubmissionInput,
   sha256: string,
+  archiveFile: File,
 ): string {
-  const archiveFile = input.archiveFile!;
   const cleanName = input.jobName.trim();
   const cleanEntry = input.entryFile.trim();
   const cleanReqs = input.requirementsFile.trim();
-  const cleanDatasetRef = input.datasetReference.trim();
+  const cleanDatasetRef = normalizeDatasetReference(input.datasetReference);
   const parsedVram = Number.parseInt(input.minVramMb, 10);
   const parsedTimeout = Number.parseInt(input.timeoutSeconds, 10);
   const targetKey =
@@ -150,12 +150,12 @@ export function buildDraftSignature(
 export function buildCreateJobPayload(
   input: JobSubmissionInput,
   sha256: string,
+  archiveFile: File,
 ): CreateJobPayload {
-  const archiveFile = input.archiveFile!;
   const cleanName = input.jobName.trim();
   const cleanEntry = input.entryFile.trim();
   const cleanReqs = input.requirementsFile.trim();
-  const cleanDatasetRef = input.datasetReference.trim();
+  const cleanDatasetRef = normalizeDatasetReference(input.datasetReference);
   const parsedVram = Number.parseInt(input.minVramMb, 10);
   const parsedTimeout = Number.parseInt(input.timeoutSeconds, 10);
   const configuration: Record<string, unknown> = {
@@ -236,11 +236,13 @@ export function createJobSubmissionRunner(
         onSha256(sha256);
       }
 
-      const signature = buildDraftSignature(input, sha256);
+      const signature = buildDraftSignature(input, sha256, archiveFile);
       let created = draft?.signature === signature ? draft.created : null;
       if (!created) {
         onStage('creating');
-        created = await adapter.createJob(buildCreateJobPayload(input, sha256));
+        created = await adapter.createJob(
+          buildCreateJobPayload(input, sha256, archiveFile),
+        );
         draft = { signature, created };
       }
 

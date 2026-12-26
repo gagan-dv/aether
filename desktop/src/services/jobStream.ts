@@ -56,10 +56,7 @@ export function createJobLogStream(
     }
   };
 
-  const cleanupSocket = (closeCode?: number) => {
-    const socket = activeSocket;
-    activeSocket = null;
-    if (!socket) return;
+  const closeSocketSafely = (socket: WebSocket, closeCode?: number) => {
     socket.onopen = null;
     socket.onmessage = null;
     socket.onerror = null;
@@ -71,6 +68,13 @@ export function createJobLogStream(
         // Ignore close failures on tearing down sockets.
       }
     }
+  };
+
+  const cleanupSocket = (closeCode?: number) => {
+    const socket = activeSocket;
+    activeSocket = null;
+    if (!socket) return;
+    closeSocketSafely(socket, closeCode);
   };
 
   const abortSync = () => {
@@ -182,7 +186,7 @@ export function createJobLogStream(
 
     socket.onopen = () => {
       if (disposed || activeSocket !== socket) {
-        cleanupSocket(1000);
+        closeSocketSafely(socket, 1000);
         return;
       }
       reconnectAttempts = 0;

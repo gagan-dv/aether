@@ -6,7 +6,7 @@ import type {
   PeerReachabilityResult,
   WorkerStatus,
 } from '../types/aether';
-import { formatVramGb } from '../utils/domainPolicy';
+import { formatVramGb } from '../utils/format';
 import { authorizedRequestJson } from './apiClient';
 
 interface BackendGpuDevice {
@@ -218,14 +218,6 @@ export const workersApi = {
       localGpu: toLocalGpuTelemetry(activeWorker),
       localWorker: toLocalWorkerSummary(activeWorker),
     };
-  },
-
-  /**
-   * Fetches the authenticated operator's active or most recent local worker via GET /api/v1/workers/me.
-   */
-  async getMyLocalWorker(): Promise<LocalWorkerSummary | null> {
-    const state = await workersApi.getLocalWorkerState();
-    return state.localWorker;
   },
 
   /**

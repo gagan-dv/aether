@@ -1,4 +1,4 @@
-import { getErrorMessage } from '../services/apiClient';
+import { getErrorMessage } from '../utils/errors';
 import type {
   PeerLookupResult,
   PeerReachabilityResult,
@@ -7,6 +7,11 @@ import { AETHER_ID_REGEX } from '../utils/domainPolicy';
 
 export interface PeersWorkflowAdapter {
   lookupPeerByAetherId: (aetherId: string) => Promise<PeerLookupResult>;
+  sendFriendRequest: (aetherId: string) => Promise<{ friendship_id: string }>;
+  acceptFriendRequest: (friendshipId: string) => Promise<unknown>;
+  rejectFriendRequest: (friendshipId: string) => Promise<unknown>;
+  cancelFriendRequest: (friendshipId: string) => Promise<unknown>;
+  unfriend: (friendshipId: string) => Promise<unknown>;
   checkPeerReachability: (workerId: string) => Promise<PeerReachabilityResult>;
 }
 
@@ -15,6 +20,13 @@ export function clearLookupFriendship(prev: PeerLookupResult): PeerLookupResult 
     ...prev,
     relationship_status: 'none',
     friendship_id: null,
+  };
+}
+
+export function markLookupFriends(prev: PeerLookupResult): PeerLookupResult {
+  return {
+    ...prev,
+    relationship_status: 'friends',
   };
 }
 
@@ -77,6 +89,72 @@ export function createPeerLookupController(adapter: Pick<PeersWorkflowAdapter, '
       }
     },
   };
+}
+
+export type PeerMutationOutcome =
+  | { kind: 'ok'; friendshipId?: string }
+  | { kind: 'error'; error: string };
+
+export type PeerFriendshipAction = 'accept' | 'reject' | 'cancel' | 'unfriend';
+
+const FRIENDSHIP_ACTION_FALLBACK: Record<PeerFriendshipAction, string> = {
+  accept: 'Unable to accept request.',
+  reject: 'Unable to reject request.',
+  cancel: 'Unable to cancel request.',
+  unfriend: 'Unable to remove friend.',
+};
+
+/**
+ * Executes a friend-request send mutation via the injected workflow adapter.
+ */
+export async function executeSendFriendRequest(
+  adapter: Pick<PeersWorkflowAdapter, 'sendFriendRequest'>,
+  aetherId: string,
+): Promise<PeerMutationOutcome> {
+  try {
+    const created = await adapter.sendFriendRequest(aetherId);
+    return { kind: 'ok', friendshipId: created.friendship_id };
+  } catch (error) {
+    return {
+      kind: 'error',
+      error: getErrorMessage(error, 'Unable to send friend request.'),
+    };
+  }
+}
+
+/**
+ * Executes accept/reject/cancel/unfriend mutations via the injected workflow adapter.
+ */
+export async function executeFriendshipAction(
+  adapter: Pick<
+    PeersWorkflowAdapter,
+    'acceptFriendRequest' | 'rejectFriendRequest' | 'cancelFriendRequest' | 'unfriend'
+  >,
+  action: PeerFriendshipAction,
+  friendshipId: string,
+): Promise<PeerMutationOutcome> {
+  try {
+    switch (action) {
+      case 'accept':
+        await adapter.acceptFriendRequest(friendshipId);
+        break;
+      case 'reject':
+        await adapter.rejectFriendRequest(friendshipId);
+        break;
+      case 'cancel':
+        await adapter.cancelFriendRequest(friendshipId);
+        break;
+      case 'unfriend':
+        await adapter.unfriend(friendshipId);
+        break;
+    }
+    return { kind: 'ok', friendshipId };
+  } catch (error) {
+    return {
+      kind: 'error',
+      error: getErrorMessage(error, FRIENDSHIP_ACTION_FALLBACK[action]),
+    };
+  }
 }
 
 /**

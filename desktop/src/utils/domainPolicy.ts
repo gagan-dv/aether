@@ -1,4 +1,4 @@
-import type { JobStatus, JobSummary } from '../types/aether';
+import type { JobApproval, JobDetail, JobStatus, JobSummary } from '../types/aether';
 import { isPendingJobStatus } from './format';
 
 export const AETHER_ID_REGEX = /^AETH-[A-Z0-9]{4}-[A-Z0-9]{4}$/;
@@ -12,29 +12,38 @@ export const STOPPABLE_JOB_STATUSES: ReadonlySet<JobStatus> = new Set([
   'running',
 ]);
 
+export function normalizeDatasetReference(raw: string | null | undefined): string {
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
 export function isPendingIncomingApproval(job: JobSummary): boolean {
   return isPendingJobStatus(job.status) && job.approval_decision === 'pending';
 }
 
-export function formatVramGb(mb: number): string {
-  const gb = mb / 1024;
-  return Number.isInteger(gb) ? `${gb} GB` : `${gb.toFixed(1)} GB`;
+export function getUserPendingApprovals(
+  job: JobDetail | null | undefined,
+  userId: string,
+): { list: JobApproval[]; fallback: JobApproval | null } {
+  if (!job || !isPendingJobStatus(job.status)) {
+    return { list: [], fallback: null };
+  }
+  const list = (job.approvals ?? []).filter(
+    (approval) =>
+      approval.approver_user_id === userId && approval.decision === 'pending',
+  );
+  const fallback =
+    list.length === 0 &&
+    job.approver_user_id === userId &&
+    job.approval?.decision === 'pending'
+      ? job.approval
+      : null;
+  return { list, fallback };
 }
 
-/**
- * Triggers a browser/Electron download from an in-memory Blob using a temporary object URL.
- */
-export function triggerBlobDownload(blob: Blob, filename: string): void {
-  const objectUrl = URL.createObjectURL(blob);
-  try {
-    const anchor = document.createElement('a');
-    anchor.href = objectUrl;
-    anchor.download = filename;
-    anchor.style.display = 'none';
-    document.body.appendChild(anchor);
-    anchor.click();
-    document.body.removeChild(anchor);
-  } finally {
-    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
-  }
+export function isAwaitingUserApproval(
+  job: JobDetail | null | undefined,
+  userId: string,
+): boolean {
+  const { list, fallback } = getUserPendingApprovals(job, userId);
+  return list.length > 0 || fallback !== null;
 }

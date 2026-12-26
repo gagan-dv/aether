@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
   Loader2,
@@ -8,7 +8,6 @@ import {
   Users,
 } from 'lucide-react';
 import { useClusterSync } from '../context/ClusterSyncContext';
-import { getErrorMessage } from '../services/apiClient';
 import { authAndPeersApi } from '../services/authAndPeersApi';
 import { workersApi } from '../services/workersApi';
 import type {
@@ -17,14 +16,17 @@ import type {
   PeerReachabilityResult,
   User,
 } from '../types/aether';
-import { formatVramGb } from '../utils/domainPolicy';
-import { buildHardwarePills, formatVramMb } from '../utils/format';
+import { buildHardwarePills, formatVramGb, formatVramMb } from '../utils/format';
 import { resolvePeerStatus, selectFriendPeerGpu } from '../utils/peerStatus';
 import { trackCardSpotlight } from '../utils/spotlight';
 import {
   clearLookupFriendship,
   createPeerLookupController,
+  executeFriendshipAction,
+  executeSendFriendRequest,
+  markLookupFriends,
   probePeerReachability,
+  type PeerFriendshipAction,
 } from '../workflows/peersWorkflow';
 import { PeerStatusBadge } from './PeerStatusBadge';
 import { PeersSidePanels } from './PeersSidePanels';
@@ -78,6 +80,13 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
   );
   const lookupBusyRef = useRef(false);
   const inFlightIdsRef = useRef<Set<string>>(new Set());
+  const probingIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    return () => {
+      lookupController.invalidate();
+    };
+  }, [lookupController]);
 
   const loadFriends = (showRefreshing = false) =>
     refreshPeers({ showRefreshing });
@@ -99,6 +108,8 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
   }
 
   function handleLookupChange(rawValue: string) {
+    lookupController.invalidate();
+    setIsSearching(false);
     setLookupInput(rawValue.toUpperCase());
     setLookupError(null);
     setLookupActionError(null);
@@ -132,97 +143,93 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
     setLookupActionError(null);
     setLookupActionBusy(true);
     try {
-      const created = await authAndPeersApi.sendFriendRequest(targetAetherId);
+      const outcome = await executeSendFriendRequest(authAndPeersApi, targetAetherId);
+      if (outcome.kind === 'error') {
+        setLookupActionError(outcome.error);
+        return;
+      }
       setLookupResult((prev) =>
         prev && prev.peer.aether_id === targetAetherId
           ? {
               ...prev,
               relationship_status: 'outgoing_pending',
-              friendship_id: created.friendship_id,
+              friendship_id: outcome.friendshipId ?? null,
             }
           : prev,
       );
       await loadFriends();
-    } catch (error) {
-      setLookupActionError(
-        getErrorMessage(error, 'Unable to send friend request.'),
-      );
     } finally {
       lookupBusyRef.current = false;
-      setLookupActionBusy(false);
-    }
-  }
-
-  async function handleLookupAcceptIncoming() {
-    const targetFriendshipId = lookupResult?.friendship_id;
-    if (
-      !lookupResult ||
-      !targetFriendshipId ||
-      lookupBusyRef.current ||
-      isSearching ||
-      inFlightIdsRef.current.has(targetFriendshipId)
-    ) {
-      return;
-    }
-
-    lookupBusyRef.current = true;
-    const targetAetherId = lookupResult.peer.aether_id;
-    setActionError(null);
-    setLookupActionError(null);
-    setLookupActionBusy(true);
-    setItemBusy(targetFriendshipId, true);
-    try {
-      await authAndPeersApi.acceptFriendRequest(targetFriendshipId);
-      setLookupResult((prev) =>
-        prev &&
-        prev.peer.aether_id === targetAetherId &&
-        prev.friendship_id === targetFriendshipId
-          ? { ...prev, relationship_status: 'friends' }
-          : prev,
-      );
-      await loadFriends();
-    } catch (error) {
-      setLookupActionError(
-        getErrorMessage(error, 'Unable to accept incoming request.'),
-      );
-    } finally {
-      lookupBusyRef.current = false;
-      setItemBusy(targetFriendshipId, false);
       setLookupActionBusy(false);
     }
   }
 
   async function runFriendshipRowAction(
     friendshipId: string,
-    fallbackError: string,
-    request: () => Promise<void>,
+    action: PeerFriendshipAction,
     patchLookup: (prev: PeerLookupResult) => PeerLookupResult,
-    onSuccess?: () => void,
+    options?: {
+      onSuccess?: () => void;
+      onError?: (message: string) => void;
+      markLookupBusy?: boolean;
+    },
   ) {
     if (inFlightIdsRef.current.has(friendshipId)) return;
+    if (options?.markLookupBusy) {
+      if (lookupBusyRef.current || isSearching) return;
+      lookupBusyRef.current = true;
+      setLookupActionError(null);
+      setLookupActionBusy(true);
+    }
     setActionError(null);
     setItemBusy(friendshipId, true);
     try {
-      await request();
-      onSuccess?.();
+      const outcome = await executeFriendshipAction(authAndPeersApi, action, friendshipId);
+      if (outcome.kind === 'error') {
+        if (options?.onError) {
+          options.onError(outcome.error);
+        } else {
+          setActionError(outcome.error);
+        }
+        return;
+      }
+      options?.onSuccess?.();
       setLookupResult((prev) =>
         prev && prev.friendship_id === friendshipId ? patchLookup(prev) : prev,
       );
       await loadFriends();
-    } catch (error) {
-      setActionError(getErrorMessage(error, fallbackError));
     } finally {
+      if (options?.markLookupBusy) {
+        lookupBusyRef.current = false;
+        setLookupActionBusy(false);
+      }
       setItemBusy(friendshipId, false);
     }
   }
 
+  async function handleLookupAcceptIncoming() {
+    const targetFriendshipId = lookupResult?.friendship_id;
+    if (!targetFriendshipId) return;
+    await runFriendshipRowAction(
+      targetFriendshipId,
+      'accept',
+      markLookupFriends,
+      {
+        markLookupBusy: true,
+        onError: setLookupActionError,
+      },
+    );
+  }
+
   async function handleTestReachability(workerId: string) {
-    if (probingWorkerIds[workerId]) return;
+    if (probingIdsRef.current.has(workerId)) return;
+    probingIdsRef.current.add(workerId);
     setProbingWorkerIds((prev) => ({ ...prev, [workerId]: true }));
     try {
       const result = await probePeerReachability(workersApi, workerId);
       setReachabilityByWorker((prev) => ({ ...prev, [workerId]: result }));
     } finally {
+      probingIdsRef.current.delete(workerId);
       setProbingWorkerIds((prev) => {
         const next = { ...prev };
         delete next[workerId];
@@ -473,10 +480,9 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
                                 onClick={() =>
                                   void runFriendshipRowAction(
                                     friend.friendship_id,
-                                    'Unable to remove friend.',
-                                    () => authAndPeersApi.unfriend(friend.friendship_id),
+                                    'unfriend',
                                     clearLookupFriendship,
-                                    () => setConfirmUnfriendId(null),
+                                    { onSuccess: () => setConfirmUnfriendId(null) },
                                   )
                                 }
                               >
@@ -555,28 +561,13 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
             onLookupSendRequest={() => void handleLookupSendRequest()}
             onLookupAcceptIncoming={() => void handleLookupAcceptIncoming()}
             onAcceptIncoming={(id) =>
-              void runFriendshipRowAction(
-                id,
-                'Unable to accept request.',
-                () => authAndPeersApi.acceptFriendRequest(id),
-                (prev) => ({ ...prev, relationship_status: 'friends' }),
-              )
+              void runFriendshipRowAction(id, 'accept', markLookupFriends)
             }
             onRejectIncoming={(id) =>
-              void runFriendshipRowAction(
-                id,
-                'Unable to reject request.',
-                () => authAndPeersApi.rejectFriendRequest(id),
-                clearLookupFriendship,
-              )
+              void runFriendshipRowAction(id, 'reject', clearLookupFriendship)
             }
             onCancelOutgoing={(id) =>
-              void runFriendshipRowAction(
-                id,
-                'Unable to cancel request.',
-                () => authAndPeersApi.cancelFriendRequest(id),
-                clearLookupFriendship,
-              )
+              void runFriendshipRowAction(id, 'cancel', clearLookupFriendship)
             }
           />
         </div>

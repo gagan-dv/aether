@@ -16,6 +16,10 @@ interface LoginViewProps {
 type FieldKey = 'email' | 'password';
 type FieldErrors = Partial<Record<FieldKey, string>>;
 
+function isLoginFieldKey(field: string | undefined): field is FieldKey {
+  return field === 'email' || field === 'password';
+}
+
 function validateLoginFields(email: string, password: string): FieldErrors {
   const errors: FieldErrors = {};
   const trimmed = email.trim();
@@ -99,10 +103,11 @@ export function LoginView({
       onCompleteAuth(response);
     } catch (error) {
       if (error instanceof ApiError) {
-        if (error.field && (error.field === 'email' || error.field === 'password')) {
+        if (isLoginFieldKey(error.field)) {
+          const targetField = error.field;
           setFieldErrors((prev) => ({
             ...prev,
-            [error.field as FieldKey]: error.message,
+            [targetField]: error.message,
           }));
         } else {
           setFormError(error.message);

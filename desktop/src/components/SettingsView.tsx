@@ -14,7 +14,7 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import { getErrorMessage } from '../services/apiClient';
+import { getErrorMessage } from '../utils/errors';
 import { authAndPeersApi } from '../services/authAndPeersApi';
 import { useServerConnection } from '../sync/serverConnectionStore';
 import type { LocalWorkerSummary, User } from '../types/aether';
@@ -132,9 +132,9 @@ export function SettingsView({
       isLoopbackHost(localWorker.advertised_host) &&
       hasLanServerDetected,
   );
-  const hasDesktopWorkerBridge =
-    typeof window !== 'undefined' &&
-    Boolean(window.aetherWorker || onStartManagedWorker || onStopManagedWorker);
+  const hasDesktopWorkerBridge = Boolean(
+    onStartManagedWorker || onStopManagedWorker,
+  );
   const canLaunchLocally =
     hasDesktopWorkerBridge && managedWorkerStatus?.supported !== false;
   const isManagedRunning = Boolean(

@@ -8,10 +8,9 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { getErrorMessage } from '../services/apiClient';
+import { getErrorMessage } from '../utils/errors';
 import { authAndPeersApi } from '../services/authAndPeersApi';
 import {
-  countPendingApprovals,
   jobsApi,
   mergeJobsUnique,
 } from '../services/jobsApi';
@@ -144,9 +143,22 @@ export function ClusterSyncProvider({
   const mountedRef = useRef(true);
   const jobsEpochRef = useRef(0);
   const peersEpochRef = useRef(0);
+  const refreshInFlightRef = useRef(0);
   const busyJobIdsRef = useRef<Set<string>>(new Set());
   const onOpenJobRef = useRef(onOpenJob);
   onOpenJobRef.current = onOpenJob;
+
+  const beginRefreshing = useCallback(() => {
+    refreshInFlightRef.current += 1;
+    setIsRefreshing(true);
+  }, []);
+
+  const endRefreshing = useCallback(() => {
+    refreshInFlightRef.current = Math.max(0, refreshInFlightRef.current - 1);
+    if (mountedRef.current && refreshInFlightRef.current === 0) {
+      setIsRefreshing(false);
+    }
+  }, []);
 
   const notificationTracker = useMemo(
     () =>
@@ -181,7 +193,7 @@ export function ClusterSyncProvider({
     async (options?: { showRefreshing?: boolean }) => {
       const epoch = ++peersEpochRef.current;
       if (options?.showRefreshing) {
-        setIsRefreshing(true);
+        beginRefreshing();
       }
       try {
         const [friendsRes, gpusRes] = await Promise.allSettled([
@@ -190,25 +202,30 @@ export function ClusterSyncProvider({
         ]);
         if (!mountedRef.current || epoch !== peersEpochRef.current) return;
 
+        const errors: string[] = [];
         if (friendsRes.status === 'fulfilled') {
           setFriendsSnapshot(friendsRes.value);
-          setPeersError(null);
         } else {
-          setPeersError(
+          errors.push(
             getErrorMessage(friendsRes.reason, 'Unable to load peers right now.'),
           );
         }
 
         if (gpusRes.status === 'fulfilled') {
           setPeerGpus(gpusRes.value);
+        } else {
+          errors.push(
+            getErrorMessage(gpusRes.reason, 'Unable to load available peer GPUs.'),
+          );
         }
+        setPeersError(errors.length > 0 ? errors.join(' ') : null);
       } finally {
-        if (mountedRef.current && options?.showRefreshing && epoch === peersEpochRef.current) {
-          setIsRefreshing(false);
+        if (options?.showRefreshing) {
+          endRefreshing();
         }
       }
     },
-    [adapter],
+    [adapter, beginRefreshing, endRefreshing],
   );
 
   const {
@@ -243,20 +260,20 @@ export function ClusterSyncProvider({
   const refreshCluster = useCallback(
     async (options?: { showRefreshing?: boolean }) => {
       if (options?.showRefreshing) {
-        setIsRefreshing(true);
+        beginRefreshing();
       }
       try {
         await Promise.all([refreshJobs(), refreshPeers(), refreshLocalWorker()]);
       } finally {
         if (mountedRef.current) {
           setIsInitialLoading(false);
-          if (options?.showRefreshing) {
-            setIsRefreshing(false);
-          }
+        }
+        if (options?.showRefreshing) {
+          endRefreshing();
         }
       }
     },
-    [refreshJobs, refreshPeers, refreshLocalWorker],
+    [refreshJobs, refreshPeers, refreshLocalWorker, beginRefreshing, endRefreshing],
   );
 
   // Visibility-aware single cluster polling loop.
@@ -319,55 +336,50 @@ export function ClusterSyncProvider({
     });
   }, []);
 
-  const respondToJob = useCallback(
-    async (jobId: string, decision: JobRespondDecision, approvalId?: string) => {
+  const runJobMutation = useCallback(
+    async (
+      jobId: string,
+      fallbackError: string,
+      request: () => Promise<JobDetail>,
+    ) => {
       if (busyJobIdsRef.current.has(jobId)) return;
       setJobActionError(null);
       markJobBusy(jobId, true);
       try {
-        const updated = await adapter.respondToJob(
-          jobId,
-          decision,
-          approvalId ? { approval_id: approvalId } : undefined,
-        );
+        const updated = await request();
         applyJobDetailIfSelected(updated);
         await Promise.all([refreshJobs(), refreshPeers()]);
       } catch (error) {
         if (!mountedRef.current) return;
-        setJobActionError(
-          getErrorMessage(
-            error,
-            `Unable to ${decision === 'approved' ? 'approve' : 'reject'} job.`,
-          ),
-        );
+        setJobActionError(getErrorMessage(error, fallbackError));
       } finally {
         if (mountedRef.current) {
           markJobBusy(jobId, false);
         }
       }
     },
-    [adapter, applyJobDetailIfSelected, markJobBusy, refreshJobs, refreshPeers, setJobActionError],
+    [applyJobDetailIfSelected, markJobBusy, refreshJobs, refreshPeers, setJobActionError],
+  );
+
+  const respondToJob = useCallback(
+    (jobId: string, decision: JobRespondDecision, approvalId?: string) =>
+      runJobMutation(
+        jobId,
+        `Unable to ${decision === 'approved' ? 'approve' : 'reject'} job.`,
+        () =>
+          adapter.respondToJob(
+            jobId,
+            decision,
+            approvalId ? { approval_id: approvalId } : undefined,
+          ),
+      ),
+    [adapter, runJobMutation],
   );
 
   const stopJob = useCallback(
-    async (jobId: string) => {
-      if (busyJobIdsRef.current.has(jobId)) return;
-      setJobActionError(null);
-      markJobBusy(jobId, true);
-      try {
-        const updated = await adapter.stopJob(jobId);
-        applyJobDetailIfSelected(updated);
-        await Promise.all([refreshJobs(), refreshPeers()]);
-      } catch (error) {
-        if (!mountedRef.current) return;
-        setJobActionError(getErrorMessage(error, 'Unable to stop job.'));
-      } finally {
-        if (mountedRef.current) {
-          markJobBusy(jobId, false);
-        }
-      }
-    },
-    [adapter, applyJobDetailIfSelected, markJobBusy, refreshJobs, refreshPeers, setJobActionError],
+    (jobId: string) =>
+      runJobMutation(jobId, 'Unable to stop job.', () => adapter.stopJob(jobId)),
+    [adapter, runJobMutation],
   );
 
   const registerCreatedJob = useCallback(
@@ -390,10 +402,7 @@ export function ClusterSyncProvider({
     [jobsSnapshot],
   );
 
-  const pendingApprovalCount = useMemo(
-    () => (jobsSnapshot ? countPendingApprovals(jobsSnapshot) : 0),
-    [jobsSnapshot],
-  );
+  const pendingApprovalCount = pendingApprovals.length;
 
   const incomingFriendRequestCount = friendsSnapshot?.incoming_requests.length ?? 0;
 

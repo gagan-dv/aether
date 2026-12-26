@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import {
+  API_BASE_URL_STORAGE_KEY,
   getApiBaseUrl,
   resetApiBaseUrl,
   setApiBaseUrl,
@@ -16,12 +17,27 @@ export interface ServerConnectionSnapshot {
 type Listener = () => void;
 
 const listeners = new Set<Listener>();
+let storageListenerAttached = false;
 
 let snapshot: ServerConnectionSnapshot = {
   savedUrl: getApiBaseUrl(),
   healthResult: null,
   discoveredServers: [],
 };
+
+function handleStorageEvent(event: StorageEvent): void {
+  if (event.key === API_BASE_URL_STORAGE_KEY || event.key === null) {
+    syncSavedServerUrl();
+  }
+}
+
+function ensureStorageListener(): void {
+  if (storageListenerAttached || typeof window === 'undefined') {
+    return;
+  }
+  storageListenerAttached = true;
+  window.addEventListener('storage', handleStorageEvent);
+}
 
 function emit(): void {
   for (const listener of listeners) {
@@ -35,9 +51,14 @@ function updateSnapshot(patch: Partial<ServerConnectionSnapshot>): void {
 }
 
 export function subscribeServerConnection(listener: Listener): () => void {
+  ensureStorageListener();
   listeners.add(listener);
   return () => {
     listeners.delete(listener);
+    if (listeners.size === 0 && storageListenerAttached && typeof window !== 'undefined') {
+      window.removeEventListener('storage', handleStorageEvent);
+      storageListenerAttached = false;
+    }
   };
 }
 
