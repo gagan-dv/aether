@@ -93,7 +93,7 @@ describe('LAN Auto-Discovery and Electron Managed Worker Controls', () => {
     expect(input.value).toBe('http://192.168.1.42:8000');
   });
 
-  it('renders interactive Local Worker Node start/stop controls and collapsible Headless CLI in SettingsView', () => {
+  it('hides server/network controls behind collapsed Advanced / Developer section while keeping Start/Stop Worker accessible', () => {
     const onStart = vi.fn().mockResolvedValue(undefined);
     const onStop = vi.fn().mockResolvedValue(undefined);
 
@@ -110,13 +110,15 @@ describe('LAN Auto-Discovery and Electron Managed Worker Controls', () => {
       />,
     );
 
+    // Consumer surface keeps Identity and Start Worker directly visible, hiding developer/infra controls.
+    expect(screen.queryByLabelText('Server URL')).toBeNull();
+    expect(screen.queryByRole('tab', { name: 'Same Wi-Fi / LAN' })).toBeNull();
+    expect(screen.queryByRole('tab', { name: 'Different Wi-Fi / Remote' })).toBeNull();
     expect(screen.queryByText(/python agent\.py/i)).toBeNull();
+    expect(screen.queryByText(/Headless CLI/i)).toBeNull();
     const startBtn = screen.getByRole('button', { name: 'Start Worker' });
     fireEvent.click(startBtn);
     expect(onStart).toHaveBeenCalledTimes(1);
-
-    fireEvent.click(screen.getByRole('button', { name: 'Headless CLI' }));
-    expect(screen.getByText(/python agent\.py --api-url/i)).toBeTruthy();
 
     rerender(
       <SettingsView
@@ -146,13 +148,23 @@ describe('LAN Auto-Discovery and Electron Managed Worker Controls', () => {
       />,
     );
 
-    expect(screen.getByText('Running · PID 4242')).toBeTruthy();
-    expect(screen.getByText(/DDP IP 192\.168\.1\.42/i)).toBeTruthy();
+    expect(screen.getByText('Running')).toBeTruthy();
+    expect(screen.queryByText(/DDP IP 192\.168\.1\.42/i)).toBeNull();
+    expect(screen.queryByText(/PID 4242/i)).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Stop Worker' }));
     expect(onStop).toHaveBeenCalledTimes(1);
+
+    // Expanding Advanced / Developer reveals server URL, LAN/Remote mode, PID, DDP IP, and CLI command.
+    fireEvent.click(screen.getByRole('button', { name: 'Advanced / Developer' }));
+    expect(screen.getByLabelText('Server URL')).toBeTruthy();
+    expect(screen.getByRole('tab', { name: 'Same Wi-Fi / LAN' })).toBeTruthy();
+    expect(screen.getByRole('tab', { name: 'Different Wi-Fi / Remote' })).toBeTruthy();
+    expect(screen.getByText(/Running · PID 4242/i)).toBeTruthy();
+    expect(screen.getByText(/DDP IP 192\.168\.1\.42/i)).toBeTruthy();
+    expect(screen.getByText(/python agent\.py --api-url/i)).toBeTruthy();
   });
 
-  it('keeps Identity free of Local Worker row and shows loopback DDP warning when a LAN server is detected', async () => {
+  it('keeps Identity clean and reveals loopback DDP warning only inside Advanced / Developer', async () => {
     window.aetherDiscovery = {
       scan: vi.fn().mockResolvedValue([
         {
@@ -189,7 +201,13 @@ describe('LAN Auto-Discovery and Electron Managed Worker Controls', () => {
     expect(identityCard.textContent).toContain('alice@aether.dev');
     expect(identityCard.textContent).toContain('AETH-ALIC-1234');
     expect(identityCard.textContent).not.toContain('Local Worker');
+    expect(
+      screen.queryByText(
+        'Loopback only — switch to LAN or mesh IP for multi-node DDP',
+      ),
+    ).toBeNull();
 
+    fireEvent.click(screen.getByRole('button', { name: 'Advanced / Developer' }));
     expect(
       await screen.findByText(
         'Loopback only — switch to LAN or mesh IP for multi-node DDP',

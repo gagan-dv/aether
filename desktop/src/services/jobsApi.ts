@@ -127,7 +127,7 @@ export const jobsApi = {
       });
     } catch {
       throw new ApiError(
-        'Direct upload to RustFS object storage failed. Verify RustFS CORS and network connectivity.',
+        'Project upload failed. Check your internet connection and try again.',
         'STORAGE_UPLOAD_ERROR',
       );
     }
@@ -254,7 +254,7 @@ export const jobsApi = {
         throw error;
       }
       throw new ApiError(
-        'Unable to download artifact from RustFS storage.',
+        'Unable to download output file right now. Check your connection and try again.',
         'STORAGE_DOWNLOAD_ERROR',
       );
     }

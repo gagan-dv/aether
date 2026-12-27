@@ -12,13 +12,13 @@ import {
   ShieldCheck,
   Square,
   Terminal,
+  Wrench,
   X,
 } from 'lucide-react';
-import { getErrorMessage } from '../utils/errors';
 import { authAndPeersApi } from '../services/authAndPeersApi';
 import { useServerConnection } from '../sync/serverConnectionStore';
 import type { LocalWorkerSummary, User } from '../types/aether';
-import type { ManagedWorkerStatus } from '../vite-env';
+import { getErrorMessage } from '../utils/errors';
 import { buildHardwarePills } from '../utils/format';
 import {
   describeDdpHostKind,
@@ -27,6 +27,7 @@ import {
   isNonLoopbackUrlHost,
   type DdpHostKind,
 } from '../utils/serverUrl';
+import type { ManagedWorkerStatus } from '../vite-env';
 import { CopyIdControl } from './CopyIdControl';
 import { ModalDialog } from './ModalDialog';
 import { ServerUrlControl } from './ServerUrlControl';
@@ -72,7 +73,7 @@ export function SettingsView({
   const [nameError, setNameError] = useState<string | null>(null);
   const [nameSavedBadge, setNameSavedBadge] = useState(false);
   const [isSavingName, setIsSavingName] = useState(false);
-  const [showCliCommand, setShowCliCommand] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const nameBadgeTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -155,14 +156,12 @@ export function SettingsView({
   let managedBadgeTone: 'is-sage' | 'is-amber' | 'is-crimson' | 'is-neutral' =
     'is-neutral';
   if (!canLaunchLocally) {
-    managedBadgeLabel = 'Headless CLI';
+    managedBadgeLabel = 'CLI only';
   } else if (managedWorkerStatus?.state === 'starting') {
     managedBadgeLabel = 'Starting...';
     managedBadgeTone = 'is-amber';
   } else if (managedWorkerStatus?.running) {
-    managedBadgeLabel = managedWorkerStatus.pid
-      ? `Running · PID ${managedWorkerStatus.pid}`
-      : 'Running';
+    managedBadgeLabel = 'Running';
     managedBadgeTone = 'is-sage';
   } else if (managedWorkerStatus?.state === 'error') {
     managedBadgeLabel = 'Error';
@@ -173,13 +172,17 @@ export function SettingsView({
     ? healthResult.ok
       ? 'meta-dot'
       : 'meta-dot is-error'
-    : 'meta-dot is-paused';
+    : 'meta-dot';
 
-  const headerLabel = healthResult
-    ? healthResult.ok
-      ? `${formatHostDisplay(savedUrl)} · ${healthResult.latencyMs} ms`
-      : `${formatHostDisplay(savedUrl)} · Unreachable`
-    : formatHostDisplay(savedUrl);
+  const headerLabel = showAdvanced
+    ? healthResult
+      ? healthResult.ok
+        ? `${formatHostDisplay(savedUrl)} · ${healthResult.latencyMs} ms`
+        : `${formatHostDisplay(savedUrl)} · Unreachable`
+      : formatHostDisplay(savedUrl)
+    : healthResult && !healthResult.ok
+      ? 'Offline'
+      : 'Connected';
 
   const hardwarePills = buildHardwarePills(localWorker, {
     includeGpuAndVram: true,
@@ -197,137 +200,126 @@ export function SettingsView({
       headerMeta={
         <div className="workspace-meta">
           <span className={headerDotClass} aria-hidden="true" />
-          <span className="mono-data">{headerLabel}</span>
+          <span className={showAdvanced ? 'mono-data' : undefined}>{headerLabel}</span>
         </div>
       }
     >
       <div className="settings-modal-body">
-          <section
-            className="settings-modal-section"
-            aria-label="Control Plane configuration"
-          >
-            <ServerUrlControl
-              inputId="settings-server-url"
-              variant="settings"
-              onSwitchServerUrl={onSwitchServerUrl}
-            />
-          </section>
-
-          <section
-            className="settings-modal-section"
-            aria-label="Operator identity"
-          >
-            <div className="panel-header">
-              <div className="panel-title-group">
-                <ShieldCheck size={15} strokeWidth={1.75} aria-hidden="true" />
-                <h2 className="panel-title">Identity</h2>
-              </div>
-              {nameSavedBadge ? (
-                <span className="status-badge is-sage">
-                  <Check size={12} strokeWidth={2} aria-hidden="true" />
-                  <span>Updated</span>
-                </span>
-              ) : null}
+        <section
+          className="settings-modal-section"
+          aria-label="Operator identity"
+        >
+          <div className="panel-header">
+            <div className="panel-title-group">
+              <ShieldCheck size={15} strokeWidth={1.75} aria-hidden="true" />
+              <h2 className="panel-title">Identity</h2>
             </div>
+            {nameSavedBadge ? (
+              <span className="status-badge is-sage">
+                <Check size={12} strokeWidth={2} aria-hidden="true" />
+                <span>Updated</span>
+              </span>
+            ) : null}
+          </div>
 
-            <div className="settings-identity-rows">
-              <div className="settings-kv-row">
-                <span className="metric-label">Name</span>
-                {isEditingName ? (
-                  <form
-                    className="settings-name-form"
-                    onSubmit={(e) => void handleNameSubmit(e)}
-                    noValidate
-                  >
-                    <input
-                      type="text"
-                      aria-label="Display name"
-                      className={`field-input settings-name-input${
-                        nameError ? ' has-error' : ''
-                      }`}
-                      value={nameInput}
-                      maxLength={120}
-                      disabled={isSavingName}
-                      onChange={(e) => {
-                        setNameInput(e.target.value);
-                        setNameError(null);
-                      }}
-                    />
-                    <button
-                      type="submit"
-                      className="btn-indigo-sm settings-name-btn"
-                      aria-label="Save display name"
-                      disabled={isSavingName}
-                    >
-                      {isSavingName ? (
-                        <Loader2 size={12} className="spin" aria-hidden="true" />
-                      ) : (
-                        <Check size={12} strokeWidth={2.2} aria-hidden="true" />
-                      )}
-                      <span>Save</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-ghost-sm settings-name-btn"
-                      aria-label="Cancel editing display name"
-                      disabled={isSavingName}
-                      onClick={() => {
-                        setIsEditingName(false);
-                        setNameInput(user.name);
-                        setNameError(null);
-                      }}
-                    >
-                      <X size={12} strokeWidth={2} aria-hidden="true" />
-                    </button>
-                  </form>
-                ) : (
-                  <div className="settings-id-inline">
-                    <span className="settings-kv-val">{user.name}</span>
-                    <button
-                      type="button"
-                      className="btn-ghost-sm settings-edit-btn"
-                      aria-label="Edit display name"
-                      onClick={() => {
-                        setNameInput(user.name);
-                        setNameError(null);
-                        setNameSavedBadge(false);
-                        setIsEditingName(true);
-                      }}
-                    >
-                      <Pencil size={12} strokeWidth={1.75} aria-hidden="true" />
-                      <span>Edit</span>
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              {nameError ? (
-                <div className="field-error" role="alert">
-                  {nameError}
-                </div>
-              ) : null}
-
-              <div className="settings-kv-row">
-                <span className="metric-label">Email</span>
-                <span className="settings-kv-val mono-data">{user.email}</span>
-              </div>
-
-              <div className="settings-kv-row">
-                <span className="metric-label">Aether ID</span>
-                <div className="settings-id-inline">
-                  <span className="settings-kv-val mono-data">
-                    {user.aether_id}
-                  </span>
-                  <CopyIdControl
-                    value={user.aether_id}
-                    variant="pill"
-                    idleLabel="Copy"
-                    labelPrefix="Copy Aether ID"
+          <div className="settings-identity-rows">
+            <div className="settings-kv-row">
+              <span className="metric-label">Name</span>
+              {isEditingName ? (
+                <form
+                  className="settings-name-form"
+                  onSubmit={(e) => void handleNameSubmit(e)}
+                  noValidate
+                >
+                  <input
+                    type="text"
+                    aria-label="Display name"
+                    className={`field-input settings-name-input${
+                      nameError ? ' has-error' : ''
+                    }`}
+                    value={nameInput}
+                    maxLength={120}
+                    disabled={isSavingName}
+                    onChange={(e) => {
+                      setNameInput(e.target.value);
+                      setNameError(null);
+                    }}
                   />
+                  <button
+                    type="submit"
+                    className="btn-indigo-sm settings-name-btn"
+                    aria-label="Save display name"
+                    disabled={isSavingName}
+                  >
+                    {isSavingName ? (
+                      <Loader2 size={12} className="spin" aria-hidden="true" />
+                    ) : (
+                      <Check size={12} strokeWidth={2.2} aria-hidden="true" />
+                    )}
+                    <span>Save</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost-sm settings-name-btn"
+                    aria-label="Cancel editing display name"
+                    disabled={isSavingName}
+                    onClick={() => {
+                      setIsEditingName(false);
+                      setNameInput(user.name);
+                      setNameError(null);
+                    }}
+                  >
+                    <X size={12} strokeWidth={2} aria-hidden="true" />
+                  </button>
+                </form>
+              ) : (
+                <div className="settings-id-inline">
+                  <span className="settings-kv-val">{user.name}</span>
+                  <button
+                    type="button"
+                    className="btn-ghost-sm settings-edit-btn"
+                    aria-label="Edit display name"
+                    onClick={() => {
+                      setNameInput(user.name);
+                      setNameError(null);
+                      setNameSavedBadge(false);
+                      setIsEditingName(true);
+                    }}
+                  >
+                    <Pencil size={12} strokeWidth={1.75} aria-hidden="true" />
+                    <span>Edit</span>
+                  </button>
                 </div>
+              )}
+            </div>
+
+            {nameError ? (
+              <div className="field-error" role="alert">
+                {nameError}
+              </div>
+            ) : null}
+
+            <div className="settings-kv-row">
+              <span className="metric-label">Email</span>
+              <span className="settings-kv-val mono-data">{user.email}</span>
+            </div>
+
+            <div className="settings-kv-row">
+              <span className="metric-label">Aether ID</span>
+              <div className="settings-id-inline">
+                <span className="settings-kv-val mono-data">
+                  {user.aether_id}
+                </span>
+                <CopyIdControl
+                  value={user.aether_id}
+                  variant="pill"
+                  idleLabel="Copy"
+                  labelPrefix="Copy Aether ID"
+                />
               </div>
             </div>
-          </section>
+          </div>
+        </section>
 
         <section
           className="settings-modal-section"
@@ -336,84 +328,58 @@ export function SettingsView({
           <div className="panel-header">
             <div className="panel-title-group">
               <Cpu size={15} strokeWidth={1.75} aria-hidden="true" />
-              <h2 className="panel-title">Local Worker Node</h2>
-              <span className={`status-badge mono-data ${managedBadgeTone}`}>
+              <h2 className="panel-title">Local GPU Worker</h2>
+              <span className={`status-badge ${managedBadgeTone}`}>
                 {managedBadgeLabel}
               </span>
             </div>
 
-            <div className="panel-actions">
-              {canLaunchLocally ? (
-                isManagedRunning ? (
-                  <button
-                    type="button"
-                    className="btn-danger-ghost settings-worker-action-btn"
-                    disabled={workerActionBusy}
-                    onClick={() => void onStopManagedWorker?.()}
-                  >
-                    {workerActionBusy ? (
-                      <Loader2 size={13} className="spin" aria-hidden="true" />
-                    ) : (
-                      <Square size={12} strokeWidth={2.2} aria-hidden="true" />
-                    )}
-                    <span>Stop Worker</span>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="btn-primary settings-worker-action-btn"
-                    disabled={workerActionBusy}
-                    onClick={() => void onStartManagedWorker?.()}
-                  >
-                    {workerActionBusy ? (
-                      <Loader2 size={13} className="spin" aria-hidden="true" />
-                    ) : (
-                      <Play size={13} strokeWidth={2.1} aria-hidden="true" />
-                    )}
-                    <span>Start Worker</span>
-                  </button>
-                )
-              ) : null}
-
-              <button
-                type="button"
-                className="btn-ghost-sm settings-cli-toggle"
-                aria-expanded={showCliCommand}
-                onClick={() => setShowCliCommand((prev) => !prev)}
-              >
-                <Terminal size={12} strokeWidth={1.75} aria-hidden="true" />
-                <span>Headless CLI</span>
-                {showCliCommand ? (
-                  <ChevronUp size={12} strokeWidth={1.75} aria-hidden="true" />
-                ) : (
-                  <ChevronDown size={12} strokeWidth={1.75} aria-hidden="true" />
-                )}
-              </button>
-            </div>
-          </div>
-
-          <div className="settings-worker-meta mono-data">
-            <span>
-              {localWorker
-                ? `Registered as ${localWorker.worker_name} · DDP IP ${
-                    localWorker.advertised_host ?? 'auto'
-                  } (${DDP_HOST_KIND_LABEL[describeDdpHostKind(localWorker.advertised_host)]})`
-                : canLaunchLocally
-                  ? 'Start the background GPU daemon using your signed-in session.'
-                  : 'Run worker/agent.py manually on headless Linux GPU hosts.'}
-            </span>
-            {showLoopbackDdpWarning ? (
-              <span className="settings-ddp-hint" role="note">
-                <AlertTriangle size={13} strokeWidth={1.9} aria-hidden="true" />
-                <span>
-                  Loopback only — switch to LAN or mesh IP for multi-node DDP
-                </span>
-              </span>
+            {canLaunchLocally ? (
+              isManagedRunning ? (
+                <button
+                  type="button"
+                  className="btn-danger-ghost settings-worker-action-btn"
+                  disabled={workerActionBusy}
+                  onClick={() => void onStopManagedWorker?.()}
+                >
+                  {workerActionBusy ? (
+                    <Loader2 size={13} className="spin" aria-hidden="true" />
+                  ) : (
+                    <Square size={12} strokeWidth={2.2} aria-hidden="true" />
+                  )}
+                  <span>Stop Worker</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn-primary settings-worker-action-btn"
+                  disabled={workerActionBusy}
+                  onClick={() => void onStartManagedWorker?.()}
+                >
+                  {workerActionBusy ? (
+                    <Loader2 size={13} className="spin" aria-hidden="true" />
+                  ) : (
+                    <Play size={13} strokeWidth={2.1} aria-hidden="true" />
+                  )}
+                  <span>Start Worker</span>
+                </button>
+              )
             ) : null}
           </div>
 
+          <p className="settings-worker-summary">
+            {localWorker
+              ? `Ready to share ${localWorker.worker_name} with trusted friends.`
+              : canLaunchLocally
+                ? 'Start the local GPU worker to share compute with friends you approve.'
+                : 'Managed GPU workers are available in the desktop app.'}
+          </p>
+
           {hardwarePills.length > 0 ? (
-            <div className="hardware-pills-row mono-data" aria-label="Local GPU hardware and runtime telemetry">
+            <div
+              className="hardware-pills-row mono-data"
+              aria-label="Local GPU hardware and runtime telemetry"
+            >
               {hardwarePills.map((label) => (
                 <span key={label} className="hardware-telemetry-pill">
                   {label}
@@ -428,18 +394,80 @@ export function SettingsView({
               <span>{managedWorkerStatus.error}</span>
             </div>
           ) : null}
+        </section>
 
-          {showCliCommand ? (
-            <div className="settings-cli-drawer">
-              <pre className="settings-command-well mono-data">
-                <code>{launchCommand}</code>
-              </pre>
-              <CopyIdControl
-                value={launchCommand}
-                variant="pill"
-                idleLabel="Copy"
-                labelPrefix="Copy worker launch command"
-              />
+        <section
+          className="settings-modal-section settings-advanced-section"
+          aria-label="Advanced and developer settings"
+        >
+          <button
+            type="button"
+            className="settings-advanced-toggle"
+            aria-expanded={showAdvanced}
+            onClick={() => setShowAdvanced((prev) => !prev)}
+          >
+            <span className="panel-title-group">
+              <Wrench size={14} strokeWidth={1.75} aria-hidden="true" />
+              <span className="panel-title">Advanced / Developer</span>
+            </span>
+            {showAdvanced ? (
+              <ChevronUp size={15} strokeWidth={1.75} aria-hidden="true" />
+            ) : (
+              <ChevronDown size={15} strokeWidth={1.75} aria-hidden="true" />
+            )}
+          </button>
+
+          {showAdvanced ? (
+            <div className="settings-advanced-body">
+              <div className="settings-advanced-group">
+                <ServerUrlControl
+                  inputId="settings-server-url"
+                  variant="settings"
+                  onSwitchServerUrl={onSwitchServerUrl}
+                />
+              </div>
+
+              <div className="settings-advanced-group">
+                <div className="panel-title-group">
+                  <Terminal size={14} strokeWidth={1.75} aria-hidden="true" />
+                  <h3 className="settings-advanced-subtitle">
+                    Worker Diagnostics &amp; Headless CLI
+                  </h3>
+                </div>
+
+                <div className="settings-worker-meta mono-data">
+                  <span>
+                    {managedWorkerStatus?.running && managedWorkerStatus.pid
+                      ? `Running · PID ${managedWorkerStatus.pid}`
+                      : managedBadgeLabel}
+                    {localWorker
+                      ? ` · Registered as ${localWorker.worker_name} · DDP IP ${
+                          localWorker.advertised_host ?? 'auto'
+                        } (${DDP_HOST_KIND_LABEL[describeDdpHostKind(localWorker.advertised_host)]})`
+                      : ''}
+                  </span>
+                  {showLoopbackDdpWarning ? (
+                    <span className="settings-ddp-hint" role="note">
+                      <AlertTriangle size={13} strokeWidth={1.9} aria-hidden="true" />
+                      <span>
+                        Loopback only — switch to LAN or mesh IP for multi-node DDP
+                      </span>
+                    </span>
+                  ) : null}
+                </div>
+
+                <div className="settings-cli-drawer">
+                  <pre className="settings-command-well mono-data">
+                    <code>{launchCommand}</code>
+                  </pre>
+                  <CopyIdControl
+                    value={launchCommand}
+                    variant="pill"
+                    idleLabel="Copy"
+                    labelPrefix="Copy worker launch command"
+                  />
+                </div>
+              </div>
             </div>
           ) : null}
         </section>

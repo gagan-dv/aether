@@ -74,6 +74,7 @@ describe('App server switch JWT revocation isolation', () => {
 
     // 1. Storage failure leaves current session & token completely intact.
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Advanced / Developer' }));
     const serverInput = await screen.findByLabelText('Server URL');
     const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
       throw new Error('QuotaExceeded');

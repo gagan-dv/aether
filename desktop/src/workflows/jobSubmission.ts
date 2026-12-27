@@ -19,7 +19,7 @@ export type SubmitStage =
 export const SUBMIT_STAGE_LABEL: Record<Exclude<SubmitStage, 'idle'>, string> = {
   hashing: 'Computing SHA-256...',
   creating: 'Registering job...',
-  uploading: 'Uploading archive to RustFS...',
+  uploading: 'Uploading project bundle...',
   verifying: 'Verifying SHA-256 checksum...',
 };
 

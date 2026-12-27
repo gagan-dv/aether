@@ -267,7 +267,7 @@ describe('Unified peer status, Run Job actions, and Recent Jobs badge hierarchy'
     expect(screen.getByText('PyTorch 2.6.0')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: 'Test Reachability' }));
-    expect(await screen.findByText('9 ms · Tailscale Mesh')).toBeTruthy();
+    expect(await screen.findByText('9 ms · Private Mesh')).toBeTruthy();
     expect(reachSpy).toHaveBeenCalledWith('worker-rohan');
   });
 

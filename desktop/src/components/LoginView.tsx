@@ -1,8 +1,7 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useState, type FormEvent } from 'react';
 import { AlertCircle, Loader2 } from 'lucide-react';
 import { ApiError } from '../services/apiClient';
 import { authAndPeersApi } from '../services/authAndPeersApi';
-import { autoDiscoverLanServerUrl } from '../services/config';
 import type { AuthResponse } from '../types/aether';
 import { trackCardSpotlight } from '../utils/spotlight';
 import { BrandMark } from './BrandMark';
@@ -43,19 +42,6 @@ export function LoginView({
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
   const [formError, setFormError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const discoveryAbortRef = useRef<AbortController | null>(null);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    discoveryAbortRef.current = controller;
-    void autoDiscoverLanServerUrl(controller.signal);
-    return () => {
-      controller.abort();
-      if (discoveryAbortRef.current === controller) {
-        discoveryAbortRef.current = null;
-      }
-    };
-  }, []);
 
   function handleBlur(field: FieldKey) {
     setTouched((prev) => ({ ...prev, [field]: true }));
@@ -93,7 +79,6 @@ export function LoginView({
       return;
     }
 
-    discoveryAbortRef.current?.abort();
     setIsSubmitting(true);
     try {
       const response = await authAndPeersApi.login({

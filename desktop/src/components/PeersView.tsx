@@ -37,9 +37,9 @@ interface PeersViewProps {
 }
 
 const NETWORK_CLASS_LABEL: Record<PeerNetworkClass, string> = {
-  tailscale: 'Tailscale Mesh',
+  tailscale: 'Private Mesh',
   lan: 'LAN',
-  wan: 'Direct WAN',
+  wan: 'Direct',
 };
 
 function getPeerInitials(name: string): string {
@@ -504,7 +504,7 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
                                   type="button"
                                   className="btn-ghost-sm peer-reach-btn"
                                   disabled={isBusy || isProbing}
-                                  title={`Measure DDP reachability to ${liveGpu.advertised_host ?? liveGpu.worker_name}`}
+                                  title="Check connection latency to this peer GPU"
                                   onClick={() => void handleTestReachability(liveGpu.worker_id)}
                                 >
                                   {isProbing ? (

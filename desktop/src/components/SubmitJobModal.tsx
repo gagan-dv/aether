@@ -435,7 +435,7 @@ export function SubmitJobModal({
             id="submit-dataset-ref"
             type="text"
             className="field-input mono-data"
-            placeholder="Optional (e.g. s3://datasets/cifar10 or hf://user/ds)"
+            placeholder="Optional (e.g. hf://user/dataset)"
             value={datasetReference}
             disabled={isSubmitBusy}
             onChange={(e) => setDatasetReference(e.target.value)}

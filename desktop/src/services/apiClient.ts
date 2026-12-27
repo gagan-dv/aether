@@ -186,8 +186,8 @@ export async function requestJson<T>(
   } catch {
     throw new ApiError(
       baseUrl.startsWith('https://')
-        ? 'Unable to reach Aether backend — check network, DNS, or HTTPS/TLS certificate.'
-        : 'Unable to reach Aether backend — check server IP, port 8000, and firewall.',
+        ? 'Unable to connect to Aether right now. Check your internet connection and try again.'
+        : 'Unable to reach the configured Aether server. Check the server address and try again.',
       'NETWORK_ERROR',
     );
   }

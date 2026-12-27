@@ -44,8 +44,19 @@ describe('server config normalization and persistence', () => {
     expect(() => normalizeApiBaseUrl('http://127.0.0.1:8000#frag')).toThrow();
   });
 
-  it('persists, reads, falls back cleanly, and resets server URL in localStorage', () => {
+  it('persists, reads, falls back cleanly to the baked cloud URL, and resets server URL in localStorage', async () => {
+    const expectedDefault = (
+      import.meta.env.VITE_API_BASE_URL || 'https://api.65.2.80.12.sslip.io'
+    ).replace(/\/+$/, '');
+    expect(DEFAULT_API_BASE_URL).toBe(expectedDefault);
     expect(getApiBaseUrl()).toBe(DEFAULT_API_BASE_URL);
+
+    vi.stubEnv('VITE_API_BASE_URL', '');
+    vi.resetModules();
+    const freshConfig = await import('../services/config');
+    expect(freshConfig.DEFAULT_API_BASE_URL).toBe('https://api.65.2.80.12.sslip.io');
+    vi.unstubAllEnvs();
+    vi.resetModules();
 
     const saved = setApiBaseUrl('http://100.88.1.5:8000/');
     expect(saved).toBe('http://100.88.1.5:8000');

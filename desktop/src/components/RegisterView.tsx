@@ -182,8 +182,8 @@ export function RegisterView({
             </div>
 
             <p className="issued-note">
-              Friends use this exact Aether ID to trust your machine and connect
-              to shared GPUs on the peer mesh.
+              Share this exact Aether ID with friends so they can add you and
+              connect to your shared GPU.
             </p>
 
             <button
