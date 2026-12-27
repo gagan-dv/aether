@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { JobDetailPanel } from '../components/JobDetailPanel';
 import { jobsApi } from '../services/jobsApi';
@@ -391,5 +391,64 @@ describe('JobDetailPanel pre-approval Code & Files inspector', () => {
     expect(workerLostTag.className).toContain('is-error');
     expect(screen.getByText('ABANDONED').className).toContain('is-error');
     expect(screen.getByText('EXPIRED').className).toContain('is-warn');
+    const alertBanner = screen.getByRole('alert');
+    expect(within(alertBanner).getByText('Worker Connection Lost')).toBeTruthy();
+    expect(
+      within(alertBanner).getByText('Worker connection lost mid-execution.'),
+    ).toBeTruthy();
+  });
+
+  it('surfaces clear diagnostic banners for rejected jobs and expired approvals', () => {
+    const { rerender } = render(
+      <JobDetailPanel
+        currentUserId="user-sender"
+        job={buildJob({ status: 'rejected', error_message: null })}
+        events={[]}
+        streamState="closed"
+        isLoading={false}
+        actionBusy={false}
+        actionError={null}
+        onApprove={vi.fn()}
+        onReject={vi.fn()}
+        onStop={vi.fn()}
+        onDownloadArtifact={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+    const rejectedBanner = screen.getByRole('alert');
+    expect(within(rejectedBanner).getByText('Job Rejected')).toBeTruthy();
+    expect(
+      within(rejectedBanner).getByText('A peer declined this training job.'),
+    ).toBeTruthy();
+
+    rerender(
+      <JobDetailPanel
+        currentUserId="user-sender"
+        job={buildJob({ status: 'stopped', error_message: null })}
+        events={[
+          {
+            event_id: 'ev-exp',
+            seq: 1,
+            worker_id: null,
+            worker_rank: null,
+            event_type: 'approval_expired',
+            message: 'Approval window timed out after 30 minutes.',
+            created_at: '2026-12-18T01:00:00Z',
+          },
+        ]}
+        streamState="closed"
+        isLoading={false}
+        actionBusy={false}
+        actionError={null}
+        onApprove={vi.fn()}
+        onReject={vi.fn()}
+        onStop={vi.fn()}
+        onDownloadArtifact={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+    const expiredBanner = screen.getByRole('alert');
+    expect(within(expiredBanner).getByText('Approval Expired')).toBeTruthy();
+    expect(
+      within(expiredBanner).getByText('Approval window timed out after 30 minutes.'),
+    ).toBeTruthy();
   });
 });

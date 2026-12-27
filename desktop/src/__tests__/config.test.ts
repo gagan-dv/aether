@@ -111,7 +111,12 @@ describe('server config normalization and persistence', () => {
     const netErr = await testServerHealth('http://100.64.0.10:8000');
     expect(netErr.ok).toBe(false);
     expect(netErr.status).toBe(0);
-    expect(netErr.detail).toBe('Host unreachable');
+    expect(netErr.detail).toBe('Unreachable — check server IP, port 8000, and firewall');
+
+    const tlsErr = await testServerHealth('https://api.aether.example.com');
+    expect(tlsErr.ok).toBe(false);
+    expect(tlsErr.status).toBe(0);
+    expect(tlsErr.detail).toBe('Unreachable — check network, DNS, or HTTPS/TLS certificate');
 
     vi.stubGlobal(
       'fetch',

@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
+import ipaddress
 import logging
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
@@ -27,6 +28,48 @@ from app.services.storage_service import (
 )
 
 logger = logging.getLogger("aether.control_plane")
+
+_ALLOWED_FORWARDED_PROTOS = frozenset({"http", "https"})
+_IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+def _parse_trusted_proxy_networks(cidrs: list[str]) -> tuple[_IPNetwork, ...]:
+    return tuple(ipaddress.ip_network(cidr, strict=False) for cidr in cidrs)
+
+
+def _is_trusted_proxy(
+    client_host: str | None,
+    networks: tuple[_IPNetwork, ...],
+) -> bool:
+    if not client_host or not networks:
+        return False
+    try:
+        addr = ipaddress.ip_address(client_host.strip("[]"))
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return any(addr in net for net in networks)
+
+
+def resolve_request_s3_origin(
+    request: Request,
+    trusted_networks: tuple[_IPNetwork, ...],
+) -> tuple[str, str | None]:
+    """Extract request scheme and host, honoring forwarded headers only from trusted proxies."""
+    client_host = request.client.host if request.client else None
+    request_scheme = request.url.scheme.lower()
+    if _is_trusted_proxy(client_host, trusted_networks):
+        host = request.headers.get("x-forwarded-host") or request.headers.get("host")
+        raw_proto = (
+            (request.headers.get("x-forwarded-proto") or request_scheme)
+            .split(",")[0]
+            .strip()
+            .lower()
+        )
+        proto = raw_proto if raw_proto in _ALLOWED_FORWARDED_PROTOS else request_scheme
+        return proto, host
+    return request_scheme, request.headers.get("host")
 
 
 @asynccontextmanager
@@ -125,10 +168,14 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
+    trusted_proxy_networks = _parse_trusted_proxy_networks(settings.trusted_proxy_cidrs)
+
     @app.middleware("http")
     async def bind_request_s3_origin(request: Request, call_next):
-        forwarded_host = request.headers.get("x-forwarded-host") or request.headers.get("host")
-        forwarded_proto = (request.headers.get("x-forwarded-proto") or request.url.scheme).split(",")[0].strip().lower()
+        forwarded_proto, forwarded_host = resolve_request_s3_origin(
+            request,
+            trusted_proxy_networks,
+        )
         token = set_request_s3_origin(forwarded_proto, forwarded_host)
         try:
             return await call_next(request)

@@ -163,11 +163,16 @@ export async function testServerHealth(
   } catch (error) {
     const latencyMs = Math.max(1, Math.round(performance.now() - startedAt));
     const isTimeout = isAbortError(error);
+    const isHttps = target.startsWith('https://');
     return {
       ok: false,
       status: 0,
       latencyMs,
-      detail: isTimeout ? 'Timed out after 5000 ms' : 'Host unreachable',
+      detail: isTimeout
+        ? 'Timed out after 5000 ms'
+        : isHttps
+          ? 'Unreachable — check network, DNS, or HTTPS/TLS certificate'
+          : 'Unreachable — check server IP, port 8000, and firewall',
     };
   } finally {
     window.clearTimeout(timeoutId);

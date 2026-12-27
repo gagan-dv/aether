@@ -314,8 +314,8 @@ export function ServerUrlControl({
   const modeHint = (
     <p className="connection-mode-hint">
       {connectionMode === 'lan'
-        ? 'Allow ports 8000/9000/29500-29699 and avoid campus Wi-Fi client isolation.'
-        : 'Single-GPU jobs work over the Internet; multi-node DDP requires Tailscale/Headscale.'}
+        ? 'Auto-discovers hosts on this Wi-Fi. Allow ports 8000/9000/29500-29699 and avoid campus Wi-Fi client isolation.'
+        : 'Single-GPU jobs work over HTTPS; multi-node DDP requires Tailscale/Headscale (direct via UDP 3478 STUN, or DERP relay over TCP 443 fallback).'}
     </p>
   );
 

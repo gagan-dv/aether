@@ -1,8 +1,5 @@
 import type { ApiFieldValidation } from '../types/aether';
-import { getErrorMessage } from '../utils/errors';
 import { getApiBaseUrl } from './config';
-
-export { getErrorMessage };
 
 export type FormField = NonNullable<ApiFieldValidation['field']>;
 
@@ -145,6 +142,22 @@ function parseErrorPayload(
     );
   }
 
+  if (status === 401) {
+    return new ApiError(
+      'Authentication failed. Check your credentials or sign in again.',
+      'HTTP_401',
+      undefined,
+      status,
+    );
+  }
+  if (status === 403) {
+    return new ApiError(
+      'Access denied for this server or resource.',
+      'HTTP_403',
+      undefined,
+      status,
+    );
+  }
   return new ApiError(
     `Request failed with status ${status}.`,
     `HTTP_${status}`,
@@ -163,15 +176,18 @@ export async function requestJson<T>(
     headers.set('Content-Type', 'application/json');
   }
 
+  const baseUrl = baseUrlOverride ?? getApiBaseUrl();
   let response: Response;
   try {
-    response = await fetch(`${baseUrlOverride ?? getApiBaseUrl()}${path}`, {
+    response = await fetch(`${baseUrl}${path}`, {
       ...options,
       headers,
     });
   } catch {
     throw new ApiError(
-      'Unable to reach Aether backend. Ensure the API server is running.',
+      baseUrl.startsWith('https://')
+        ? 'Unable to reach Aether backend — check network, DNS, or HTTPS/TLS certificate.'
+        : 'Unable to reach Aether backend — check server IP, port 8000, and firewall.',
       'NETWORK_ERROR',
     );
   }

@@ -11,10 +11,7 @@ import type {
   JobStreamHandlers,
   JobSummary,
 } from '../types/aether';
-import {
-  isPendingIncomingApproval,
-  normalizeDatasetReference,
-} from '../utils/domainPolicy';
+import { normalizeDatasetReference } from '../utils/domainPolicy';
 import { triggerBlobDownload } from '../utils/download';
 import { isAbortError } from '../utils/errors';
 import {
@@ -34,10 +31,6 @@ export function mergeJobsUnique(snapshot: JobsListSnapshot): JobSummary[] {
   return Array.from(byId.values()).sort(
     (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at),
   );
-}
-
-export function countPendingApprovals(snapshot: JobsListSnapshot): number {
-  return snapshot.received_jobs.filter(isPendingIncomingApproval).length;
 }
 
 const TERMINAL_JOB_STATUSES = new Set<JobStatus>([

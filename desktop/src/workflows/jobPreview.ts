@@ -160,6 +160,102 @@ export function mapPreviewError(error: unknown): string | null {
   return getErrorMessage(error, 'Unable to load code preview.');
 }
 
+const FAILURE_EVENT_TYPES = new Set([
+  'worker_lost',
+  'download_failed',
+  'upload_failed',
+  'job_timed_out',
+  'runner_error',
+  'job_failed',
+  'upload_abandoned',
+]);
+
+const REJECTION_EVENT_TYPES = new Set(['job_rejected', 'upload_abandoned']);
+
+const STOP_EVENT_TYPES = new Set([
+  'approval_expired',
+  'worker_lost',
+  'kill_switch_stopped',
+  'stop_requested',
+  'job_stopped',
+]);
+
+function findLatestEventMessage(
+  events: JobEvent[],
+  allowedTypes: ReadonlySet<string>,
+): JobEvent | null {
+  let match: JobEvent | null = null;
+  for (const ev of events) {
+    if (!allowedTypes.has(ev.event_type)) {
+      continue;
+    }
+    if (!match || ev.seq >= match.seq) {
+      match = ev;
+    }
+  }
+  return match;
+}
+
+export function resolveJobDiagnostic(
+  job: JobDetail,
+  events: JobEvent[],
+): { title: string; message: string } | null {
+  const preflight = findLatestEventMessage(events, new Set(['preflight_failed']));
+  if (job.cuda_oom_detected) {
+    return {
+      title: 'CUDA Out of Memory on Target GPU',
+      message: job.error_message || 'GPU memory exhausted during training.',
+    };
+  }
+  if (preflight) {
+    return {
+      title: 'Pre-flight AST Safety Filter Rejected Job',
+      message: job.error_message || preflight.message,
+    };
+  }
+  if (job.status === 'failed') {
+    const workerLost = findLatestEventMessage(events, new Set(['worker_lost']));
+    const timedOut = findLatestEventMessage(events, new Set(['job_timed_out']));
+    const failureEvent =
+      workerLost ?? timedOut ?? findLatestEventMessage(events, FAILURE_EVENT_TYPES);
+    return {
+      title: workerLost
+        ? 'Worker Connection Lost'
+        : timedOut
+          ? 'Execution Timed Out'
+          : 'Execution Failed',
+      message:
+        job.error_message || failureEvent?.message || 'Job exited with an error.',
+    };
+  }
+  if (job.status === 'rejected') {
+    const rejectEvent = findLatestEventMessage(events, REJECTION_EVENT_TYPES);
+    return {
+      title: 'Job Rejected',
+      message:
+        job.error_message ||
+        rejectEvent?.message ||
+        'A peer declined this training job.',
+    };
+  }
+  if (job.status === 'stopped') {
+    const expired = findLatestEventMessage(events, new Set(['approval_expired']));
+    const workerLost = findLatestEventMessage(events, new Set(['worker_lost']));
+    const stopEvent =
+      expired ?? workerLost ?? findLatestEventMessage(events, STOP_EVENT_TYPES);
+    const message = job.error_message || stopEvent?.message;
+    if (message) {
+      const title = expired
+        ? 'Approval Expired'
+        : workerLost
+          ? 'Worker Connection Lost'
+          : 'Job Stopped';
+      return { title, message };
+    }
+  }
+  return null;
+}
+
 export async function fetchJobPreview(
   fetcher: (jobId: string, signal?: AbortSignal) => Promise<JobArchivePreview>,
   jobId: string,

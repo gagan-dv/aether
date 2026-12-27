@@ -26,17 +26,20 @@ from app.core.exceptions import AppServiceError
 _STREAM_CHUNK_BYTES = 64 * 1024
 _MAX_PRESIGN_CLIENTS = 32
 _RFC_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+_INTERNAL_SERVICE_HOSTS = frozenset({"testserver", "rustfs", "minio", "postgres", "backend"})
 
 
-def _is_valid_public_host(hostname: str) -> bool:
-    if not hostname or hostname.lower() == "testserver":
-        return False
+def _is_valid_public_host(hostname: str, *, internal_hostname: str | None = None) -> bool:
     unbracketed = hostname.strip("[]")
+    lowered = unbracketed.lower()
+    if not unbracketed or lowered in _INTERNAL_SERVICE_HOSTS:
+        return False
     try:
         ipaddress.ip_address(unbracketed)
         return True
     except ValueError:
-        return bool(_RFC_HOSTNAME_RE.match(unbracketed)) and ".." not in unbracketed
+        is_bare_internal = bool(internal_hostname and "." not in internal_hostname and internal_hostname.lower() != "localhost" and lowered == internal_hostname.lower())
+        return not is_bare_internal and bool(_RFC_HOSTNAME_RE.match(unbracketed)) and ".." not in unbracketed
 _request_s3_origin: ContextVar[tuple[str | None, str | None] | None] = ContextVar(
     "aether_s3_request_origin",
     default=None,
@@ -219,11 +222,14 @@ class StorageService:
         except ValueError:
             return self.public_endpoint_url
 
-        if not hostname or not _is_valid_public_host(hostname):
+        internal_parts = urlsplit(self.endpoint_url)
+        if not hostname or not _is_valid_public_host(
+            hostname,
+            internal_hostname=internal_parts.hostname,
+        ):
             return self.public_endpoint_url
 
         origin_scheme = (scheme or (origin_pair[0] if origin_pair else None) or "").strip().lower()
-        internal_parts = urlsplit(self.endpoint_url)
         resolved_scheme = origin_scheme or (internal_parts.scheme or "http").lower()
         formatted_host = f"[{hostname}]" if ":" in hostname and not hostname.startswith("[") else hostname
         if resolved_scheme == "https":

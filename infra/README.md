@@ -1,6 +1,6 @@
 # Aether Infrastructure & Deployment Guide
 
-This directory contains Docker Compose stacks and reverse-proxy configs for running the Aether control plane (**PostgreSQL 18**, **RustFS S3 object storage**, **FastAPI**, and **Caddy HTTPS proxy**).
+Docker Compose stacks and reverse-proxy configs for running the Aether control plane (**PostgreSQL 18**, **RustFS S3 object storage**, **FastAPI**, **Caddy HTTPS proxy**, and optional **Headscale** peer mesh).
 
 ---
 
@@ -14,87 +14,64 @@ docker compose up -d
 docker compose ps
 ```
 
-In local development, `backend/.env` leaves `S3_PUBLIC_ENDPOINT_URL` unset so presigned URLs automatically fall back to `S3_ENDPOINT_URL=http://127.0.0.1:9000`.
+In local development, `backend/.env` leaves `S3_PUBLIC_ENDPOINT_URL` unset (or `auto` for LAN testing) so presigned URLs resolve to `http://127.0.0.1:9000` or the LAN host instead of an internal Docker hostname.
 
 ---
 
 ## 2. Production VPS + HTTPS Deployment (`docker-compose.prod.yml`)
 
 ### Prerequisites
-- DNS A/AAAA records pointing two hostnames at your VPS public IP:
-  - `api.aether.example.com` -> FastAPI control plane (`/api/*`, `/ws/*`, `/health`)
-  - `s3.aether.example.com` -> RustFS presigned upload/download endpoint
-- Ports `80/tcp`, `443/tcp`, and `443/udp` open in your VPS firewall for Let's Encrypt ACME + HTTP/3.
+- DNS A/AAAA records pointing at your VPS public IP (or `<ip>.sslip.io` for test deployments):
+  - `api.your-domain.com` -> FastAPI control plane (`/api/*`, `/ws/*`, `/health`)
+  - `s3.your-domain.com` -> RustFS presigned upload/download endpoint
+  - `mesh.your-domain.com` -> Headscale coordination server (when using `--profile mesh`)
+- Inbound firewall / cloud Security Group ports:
+  - `80/tcp` — Let's Encrypt HTTP-01 ACME & HTTP→HTTPS redirect
+  - `443/tcp` — HTTPS API, S3 presigned transfers, Headscale control, and **DERP relay fallback**
+  - `443/udp` — Optional HTTP/3 (QUIC)
+  - `3478/udp` — **STUN** for direct WireGuard NAT traversal (recommended when running `--profile mesh`)
 
 ### Setup Steps
-1. Create the active Caddyfile from the example:
+1. Copy the example config files (never commit real `.env` or secret keys):
    ```bash
    cd infra
+   cp .env.example .env
    cp Caddyfile.example Caddyfile
+   cp headscale/config.yaml.example headscale/config.yaml
+   chmod 600 .env
    ```
+   Fill in strong generated secrets inside `infra/.env` (for example `openssl rand -hex 48` for `JWT_SECRET_KEY`). Note that `CORS_ORIGIN_REGEX` and `TRUSTED_PROXY_CIDRS` are single-quoted in `infra/.env.example` so both Docker Compose and bash `source .env` parse them cleanly.
 
-2. Create `infra/.env` (never commit real secrets):
-   ```env
-   POSTGRES_DB=aether
-   POSTGRES_USER=aether
-   POSTGRES_PASSWORD=replace-with-strong-postgres-password
-
-   JWT_SECRET_KEY=replace-with-64-byte-random-hex-secret
-
-   S3_ACCESS_KEY=replace-with-rustfs-access-key
-   S3_SECRET_KEY=replace-with-rustfs-secret-key
-   S3_BUCKET_NAME=aether-artifacts
-   S3_REGION=us-east-1
-
-   AETHER_ACME_EMAIL=ops@your-domain.com
-   AETHER_API_DOMAIN=api.your-domain.com
-   AETHER_S3_DOMAIN=s3.your-domain.com
-
-   # FastAPI talks internally to http://rustfs:9000 while signing presigned URLs
-   # with the public HTTPS domain routed by Caddy (Host header preserved for SigV4):
-   S3_PUBLIC_ENDPOINT_URL=https://s3.your-domain.com
-
-   # Allow Electron packaged renderer (file:// / null) and your desktop/dev origins
-   CORS_ORIGINS=["http://localhost:5173","http://127.0.0.1:5173","file://","null"]
-   # Optional regex for LAN/Tailscale Electron dev servers:
-   # CORS_ORIGIN_REGEX=^https?://(localhost|127\.0\.0\.1|100\.\d+\.\d+\.\d+)(:\d+)?$
-   ```
-
-3. Build and start the production stack (`backend/Dockerfile` automatically runs `alembic upgrade head` before starting Uvicorn):
+2. Build and start the stack (`backend/Dockerfile` automatically runs `alembic upgrade head` before starting Uvicorn):
    ```bash
-   docker compose --env-file .env -f docker-compose.prod.yml up -d --build
+   docker compose --env-file .env -f docker-compose.prod.yml --profile mesh up -d --build
    docker compose -f docker-compose.prod.yml ps
    ```
+   Omit `--profile mesh` if you are only running single-GPU HTTPS jobs or an external tailnet.
 
-4. Verify TLS and health:
+3. After `headscale` starts (when using `--profile mesh`), create your Headscale user, generate `HEADSCALE_API_KEY`, mint a `BACKEND_MESH_AUTH_KEY` for `backend-mesh`, place both in `infra/.env`, and recreate `backend` / `backend-mesh`.
+
+4. Verify TLS and health (certificate verification stays enabled):
    ```bash
    curl -fsS https://api.your-domain.com/health
+   curl -fsS https://s3.your-domain.com/health
    ```
 
 ---
 
-## 3. Cross-Machine Tailscale Mesh (VPS Control Plane + Friend GPU Nodes)
+## 3. Reverse Proxy & S3 Endpoint Hardening
 
-For multi-machine single-GPU and distributed PyTorch DDP runs across peers on a Tailscale tailnet:
+- **`TRUSTED_PROXY_CIDRS`**: FastAPI only trusts `X-Forwarded-Host` and `X-Forwarded-Proto` from IP addresses inside `TRUSTED_PROXY_CIDRS` (default: loopback and RFC1918 private bridges such as Docker's `172.16.0.0/12` where Caddy runs). Direct untrusted clients cannot spoof forwarded headers.
+- **`S3_PUBLIC_ENDPOINT_URL`**: Always set this to the public HTTPS domain in production (e.g. `https://s3.your-domain.com`). FastAPI uses `http://rustfs:9000` strictly internally and refuses to emit internal service hostnames (`rustfs`, `minio`, `postgres`, `backend`, `testserver`) in `auto` presign mode.
+- **Database isolation**: PostgreSQL (`5432`) and RustFS (`9000`) stay isolated on the `aether-internal` Docker bridge and are never published publicly.
 
-1. **Control-Plane VPS:**
-   - Option A (Public HTTPS + Caddy above): workers and Electron desktops connect to `https://api.your-domain.com` and upload/download artifacts via `https://s3.your-domain.com`.
-   - Option B (Private Tailnet Control Plane without public DNS): run `tailscale up` on the host, bind FastAPI (`uvicorn --host <vps-tailscale-ip> --port 8000`) and RustFS (`<vps-tailscale-ip>:9000`), and set `S3_PUBLIC_ENDPOINT_URL=http://<vps-tailscale-ip>:9000` in `backend/.env` so RustFS SigV4 `Host` signatures match `<vps-tailscale-ip>:9000`.
+---
 
-2. **GPU Worker Machines (each peer with an NVIDIA GPU + Docker + NVIDIA Container Toolkit):**
-   - Join the tailnet (`tailscale up`) and note each peer's Tailscale IP (`tailscale ip -4`, e.g., `100.64.0.10`).
-   - Run the worker daemon pointing at the control plane and advertising its reachable Tailscale IP + interface:
-     ```bash
-     cd worker
-     .venv/bin/python agent.py \
-       --api-url https://api.your-domain.com \
-       --email peer@example.com \
-       --password "..." \
-       --advertise-host 100.64.0.10 \
-       --ddp-interface tailscale0
-     ```
+## 4. STUN (UDP 3478) vs DERP Relay (TCP 443) Fallback
 
-3. **Firewall & Distributed DDP Networking Notes:**
-   - Distributed DDP jobs run Stage-2 containers with `--network=host` and `MASTER_ADDR` set to Rank 0's `advertised_host`.
-   - Ensure peers can reach Rank 0 on TCP rendezvous ports **`29500-29699`** and ephemeral NCCL/Gloo socket ports over `tailscale0`.
-   - Do **not** expose PostgreSQL (`5432`) publicly—in `docker-compose.prod.yml`, PostgreSQL stays isolated inside the `aether-internal` Docker bridge.
+- Headscale uses **STUN on `3478/udp`** to discover peer public endpoints and establish direct encrypted WireGuard tunnels between GPU machines.
+- If `3478/udp` is blocked by a cloud Security Group or strict campus/corporate NAT, peers **automatically fall back to DERP relay over `443/tcp`**. Control-plane connections and peer connectivity stay functional, but bulk multi-node DDP traffic routed through a DERP relay has higher latency and lower throughput than direct WireGuard links.
+- For best multi-node DDP throughput:
+  - Open inbound `3478/udp` on your Headscale host's firewall / AWS Security Group (`0.0.0.0/0`).
+  - Ensure peers can reach Rank 0 on TCP rendezvous ports **`29500-29699`** over their mesh interface (`tailscale0`) or LAN.
+  - On the same Wi-Fi/LAN without Headscale, allow TCP ports `8000` (API), `9000` (RustFS), and `29500-29699` (DDP) and avoid client-isolated guest networks.

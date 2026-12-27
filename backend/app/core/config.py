@@ -1,4 +1,5 @@
 from functools import lru_cache
+import ipaddress
 import json
 import re
 from typing import Annotated
@@ -55,6 +56,13 @@ class Settings(BaseSettings):
         "null",
     ]
     cors_origin_regex: str | None = r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
+    trusted_proxy_cidrs: Annotated[list[str], NoDecode] = [
+        "127.0.0.1/32",
+        "::1/128",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+    ]
 
     @property
     def is_auto_s3_public_endpoint(self) -> bool:
@@ -94,6 +102,23 @@ class Settings(BaseSettings):
             return None
         re.compile(cleaned)
         return cleaned
+
+    @field_validator("trusted_proxy_cidrs", mode="before")
+    @classmethod
+    def parse_trusted_proxy_cidrs(cls, value: object) -> list[str]:
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return []
+            if raw.startswith("["):
+                items = [str(item).strip() for item in json.loads(raw) if str(item).strip()]
+            else:
+                items = [item.strip() for item in raw.split(",") if item.strip()]
+        elif isinstance(value, list):
+            items = [str(item).strip() for item in value if str(item).strip()]
+        else:
+            raise ValueError("trusted_proxy_cidrs must be a list or comma-separated string.")
+        return [str(ipaddress.ip_network(item, strict=False)) for item in items]
 
 
 @lru_cache(maxsize=1)

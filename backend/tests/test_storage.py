@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from app.core.config import Settings, get_settings
+from app.main import _is_trusted_proxy, _parse_trusted_proxy_networks, resolve_request_s3_origin
 from app.services.lan_discovery import start_lan_discovery
 from app.services.storage_service import (
     StorageService,
@@ -267,3 +268,105 @@ def test_presign_clients_lru_bounded_and_rejects_bad_hosts() -> None:
         storage._get_presign_client(f"http://10.0.0.{idx + 1}:9000")
     assert len(storage._presign_clients) <= 32
     assert storage.public_endpoint_url in storage._presign_clients
+
+
+def test_presigned_urls_never_expose_internal_hostnames() -> None:
+    explicit_cfg = Settings(
+        s3_endpoint_url="http://rustfs:9000",
+        s3_public_endpoint_url="https://s3.aether.example.com",
+        s3_access_key="test_access_key",
+        s3_secret_key="test_secret_key",
+    )
+    explicit_storage = StorageService.from_settings(explicit_cfg)
+    tok = set_request_s3_origin("http", "rustfs:9000")
+    try:
+        for url in (
+            explicit_storage.generate_presigned_put_url("jobs/a/input.zip"),
+            explicit_storage.generate_presigned_get_url("jobs/a/model.pt"),
+        ):
+            parsed = urlparse(url)
+            assert parsed.scheme == "https"
+            assert parsed.netloc == "s3.aether.example.com"
+            assert "rustfs" not in (parsed.hostname or "")
+            assert "rustfs:9000" not in url
+    finally:
+        reset_request_s3_origin(tok)
+
+    auto_cfg = Settings(
+        s3_endpoint_url="http://objectstore:9000",
+        s3_public_endpoint_url="auto",
+    )
+    auto_storage = StorageService.from_settings(auto_cfg)
+    auto_storage.public_endpoint_url = "https://s3.aether.example.com"
+    assert auto_storage.resolve_public_endpoint_url("rustfs:9000") == "https://s3.aether.example.com"
+    assert auto_storage.resolve_public_endpoint_url("objectstore:9000") == "https://s3.aether.example.com"
+    assert auto_storage.resolve_public_endpoint_url("192.168.1.42:8000", scheme="http") == "http://192.168.1.42:9000"
+
+
+def test_trusted_proxy_cidrs_gate_forwarded_headers() -> None:
+    class _FakeClient:
+        def __init__(self, host: str) -> None:
+            self.host = host
+
+    class _FakeUrl:
+        scheme = "http"
+
+    class _FakeRequest:
+        def __init__(self, client_host: str | None, headers: dict[str, str]) -> None:
+            self.client = _FakeClient(client_host) if client_host is not None else None
+            self.headers = {k.lower(): v for k, v in headers.items()}
+            self.url = _FakeUrl()
+
+    cfg = Settings(trusted_proxy_cidrs="127.0.0.1/32, ::1/128, 172.16.0.0/12")
+    networks = _parse_trusted_proxy_networks(cfg.trusted_proxy_cidrs)
+    assert _is_trusted_proxy("172.18.0.2", networks) is True
+    assert _is_trusted_proxy("::ffff:172.18.0.2", networks) is True
+    assert _is_trusted_proxy("203.0.113.10", networks) is False
+    assert _is_trusted_proxy("testclient", networks) is False
+    assert _is_trusted_proxy(None, networks) is False
+
+    # Untrusted public client cannot spoof X-Forwarded-Host or X-Forwarded-Proto.
+    spoofed = _FakeRequest(
+        "203.0.113.10",
+        {
+            "Host": "api.aether.example.com",
+            "X-Forwarded-Host": "evil.example.com",
+            "X-Forwarded-Proto": "https",
+        },
+    )
+    assert resolve_request_s3_origin(spoofed, networks) == ("http", "api.aether.example.com")  # type: ignore[arg-type]
+
+    # Missing/non-IP client fails closed.
+    no_client = _FakeRequest(
+        None,
+        {
+            "Host": "api.aether.example.com",
+            "X-Forwarded-Host": "evil.example.com",
+            "X-Forwarded-Proto": "https",
+        },
+    )
+    assert resolve_request_s3_origin(no_client, networks) == ("http", "api.aether.example.com")  # type: ignore[arg-type]
+
+    # Trusted Caddy bridge proxy forwards public host and scheme safely.
+    proxied = _FakeRequest(
+        "172.18.0.2",
+        {
+            "Host": "backend:8000",
+            "X-Forwarded-Host": "s3.aether.example.com",
+            "X-Forwarded-Proto": "https, http",
+        },
+    )
+    assert resolve_request_s3_origin(proxied, networks) == ("https", "s3.aether.example.com")  # type: ignore[arg-type]
+
+    # Invalid forwarded protocol falls back to request.url.scheme.
+    bad_proto = _FakeRequest(
+        "172.18.0.2",
+        {
+            "Host": "s3.aether.example.com",
+            "X-Forwarded-Proto": "javascript",
+        },
+    )
+    assert resolve_request_s3_origin(bad_proto, networks) == ("http", "s3.aether.example.com")  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError):
+        Settings(trusted_proxy_cidrs="not-a-cidr")

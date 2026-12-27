@@ -37,6 +37,7 @@ import {
   exportJobLogs,
   fetchJobPreview,
   getRankStatusMeta,
+  resolveJobDiagnostic,
 } from '../workflows/jobPreview';
 import { JobArtifactsList } from './JobArtifactsList';
 import { JobCodePreviewPanel } from './JobCodePreviewPanel';
@@ -227,20 +228,13 @@ export function JobDetailPanel({
     approvalByWorkerId.set(appr.worker_id, appr);
   }
 
-  const preflightFailures = events.filter(
-    (ev) => ev.event_type === 'preflight_failed',
-  );
   const outputArtifacts = job.artifacts.filter(
     (a) => a.artifact_type !== 'input_archive',
   );
   const inputArtifact = job.artifacts.find(
     (a) => a.artifact_type === 'input_archive',
   );
-
-  const showFailureBanner =
-    job.cuda_oom_detected ||
-    preflightFailures.length > 0 ||
-    (job.status === 'failed' && Boolean(job.error_message));
+  const diagnostic = resolveJobDiagnostic(job, events);
 
   const timings = job.phase_timings;
   const phaseEntries = [
@@ -398,22 +392,12 @@ export function JobDetailPanel({
         </div>
       ) : null}
 
-      {showFailureBanner ? (
+      {diagnostic ? (
         <div className="job-diagnostic-banner" role="alert">
           <AlertTriangle size={15} strokeWidth={1.75} aria-hidden="true" />
           <div className="job-diagnostic-copy">
-            <strong>
-              {job.cuda_oom_detected
-                ? 'CUDA Out of Memory on Target GPU'
-                : preflightFailures.length > 0
-                  ? 'Pre-flight AST Safety Filter Rejected Job'
-                  : 'Execution Failed'}
-            </strong>
-            <span>
-              {job.error_message ||
-                preflightFailures[0]?.message ||
-                'Job exited with an error.'}
-            </span>
+            <strong>{diagnostic.title}</strong>
+            <span>{diagnostic.message}</span>
           </div>
         </div>
       ) : null}
