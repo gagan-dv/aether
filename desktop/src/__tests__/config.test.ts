@@ -1,154 +1,29 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import {
-  API_BASE_URL_STORAGE_KEY,
-  DEFAULT_API_BASE_URL,
-  getApiBaseUrl,
-  resetApiBaseUrl,
-  setApiBaseUrl,
-  testServerHealth,
-} from '../services/config';
-import { isLoopbackHost, normalizeApiBaseUrl } from '../utils/serverUrl';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { DEFAULT_API_BASE_URL, getApiBaseUrl } from '../services/config';
 
-describe('server config normalization and persistence', () => {
-  beforeEach(() => {
-    window.localStorage.clear();
-  });
-
+describe('baked control-plane config', () => {
   afterEach(() => {
-    vi.restoreAllMocks();
-    vi.unstubAllGlobals();
-    window.localStorage.clear();
+    vi.unstubAllEnvs();
+    vi.resetModules();
   });
 
-  it('normalizes valid http and https URLs by trimming whitespace and trailing slashes', () => {
-    expect(normalizeApiBaseUrl('  http://127.0.0.1:8000///  ')).toBe(
-      'http://127.0.0.1:8000'
-    );
-    expect(normalizeApiBaseUrl('https://control.aether.ts.net/api/')).toBe(
-      'https://control.aether.ts.net/api'
-    );
-    expect(normalizeApiBaseUrl('http://100.64.0.10:8000')).toBe(
-      'http://100.64.0.10:8000'
-    );
-  });
-
-  it('rejects empty URLs, unsupported schemes, queries, and fragments', () => {
-    expect(() => normalizeApiBaseUrl('')).toThrow();
-    expect(() => normalizeApiBaseUrl('   ')).toThrow();
-    expect(() => normalizeApiBaseUrl('not-a-url')).toThrow();
-    expect(() => normalizeApiBaseUrl('ws://127.0.0.1:8000')).toThrow();
-    expect(() => normalizeApiBaseUrl('ftp://127.0.0.1:8000')).toThrow();
-    expect(() => normalizeApiBaseUrl('http://127.0.0.1:8000?token=1')).toThrow();
-    expect(() => normalizeApiBaseUrl('http://127.0.0.1:8000#frag')).toThrow();
-  });
-
-  it('persists, reads, falls back cleanly to the baked cloud URL, and resets server URL in localStorage', async () => {
-    const expectedDefault = (
+  it('defaults to https://api.65.2.80.12.sslip.io when VITE_API_BASE_URL is unset and respects build env overrides', async () => {
+    const expected = (
       import.meta.env.VITE_API_BASE_URL || 'https://api.65.2.80.12.sslip.io'
     ).replace(/\/+$/, '');
-    expect(DEFAULT_API_BASE_URL).toBe(expectedDefault);
+    expect(DEFAULT_API_BASE_URL).toBe(expected);
     expect(getApiBaseUrl()).toBe(DEFAULT_API_BASE_URL);
 
     vi.stubEnv('VITE_API_BASE_URL', '');
     vi.resetModules();
-    const freshConfig = await import('../services/config');
-    expect(freshConfig.DEFAULT_API_BASE_URL).toBe('https://api.65.2.80.12.sslip.io');
-    vi.unstubAllEnvs();
+    const defaultMod = await import('../services/config');
+    expect(defaultMod.DEFAULT_API_BASE_URL).toBe('https://api.65.2.80.12.sslip.io');
+    expect(defaultMod.getApiBaseUrl()).toBe('https://api.65.2.80.12.sslip.io');
+
+    vi.stubEnv('VITE_API_BASE_URL', 'https://custom.aether.example.com///');
     vi.resetModules();
-
-    const saved = setApiBaseUrl('http://100.88.1.5:8000/');
-    expect(saved).toBe('http://100.88.1.5:8000');
-    expect(window.localStorage.getItem(API_BASE_URL_STORAGE_KEY)).toBe(
-      'http://100.88.1.5:8000'
-    );
-    expect(getApiBaseUrl()).toBe('http://100.88.1.5:8000');
-
-    window.localStorage.setItem(API_BASE_URL_STORAGE_KEY, 'not a valid url');
-    expect(getApiBaseUrl()).toBe(DEFAULT_API_BASE_URL);
-
-    const reset = resetApiBaseUrl();
-    expect(reset).toBe(DEFAULT_API_BASE_URL);
-    expect(window.localStorage.getItem(API_BASE_URL_STORAGE_KEY)).toBeNull();
-  });
-
-  it('reports latency on healthy responses and descriptive failures on HTTP, status, or network errors', async () => {
-    const okFetch = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: new Headers({ 'content-type': 'application/json' }),
-      json: async () => ({ status: 'ok' }),
-    });
-    vi.stubGlobal('fetch', okFetch);
-
-    const okResult = await testServerHealth('http://100.64.0.10:8000/');
-    expect(okResult.ok).toBe(true);
-    expect(okResult.status).toBe(200);
-    expect(okResult.latencyMs).toBeGreaterThanOrEqual(1);
-    expect(okFetch).toHaveBeenCalledWith(
-      'http://100.64.0.10:8000/health',
-      expect.objectContaining({ method: 'GET' })
-    );
-
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        headers: new Headers({ 'content-type': 'application/json' }),
-        json: async () => ({ status: 'degraded' }),
-      })
-    );
-    const degraded = await testServerHealth('http://100.64.0.10:8000');
-    expect(degraded.ok).toBe(false);
-    expect(degraded.detail).toContain('degraded');
-
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: false,
-        status: 503,
-        headers: new Headers({ 'content-type': 'application/json' }),
-        json: async () => ({ detail: 'database unavailable' }),
-      })
-    );
-    const httpErr = await testServerHealth('http://100.64.0.10:8000');
-    expect(httpErr.ok).toBe(false);
-    expect(httpErr.status).toBe(503);
-    expect(httpErr.detail).toContain('database unavailable');
-
-    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('ECONNREFUSED')));
-    const netErr = await testServerHealth('http://100.64.0.10:8000');
-    expect(netErr.ok).toBe(false);
-    expect(netErr.status).toBe(0);
-    expect(netErr.detail).toBe('Unreachable — check server IP, port 8000, and firewall');
-
-    const tlsErr = await testServerHealth('https://api.aether.example.com');
-    expect(tlsErr.ok).toBe(false);
-    expect(tlsErr.status).toBe(0);
-    expect(tlsErr.detail).toBe('Unreachable — check network, DNS, or HTTPS/TLS certificate');
-
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockRejectedValue(new DOMException('aborted', 'AbortError'))
-    );
-    const timeoutErr = await testServerHealth('http://100.64.0.10:8000');
-    expect(timeoutErr.ok).toBe(false);
-    expect(timeoutErr.status).toBe(0);
-    expect(timeoutErr.detail).toBe('Timed out after 5000 ms');
-
-    const invalidResult = await testServerHealth('ws://bad-scheme');
-    expect(invalidResult.ok).toBe(false);
-    expect(invalidResult.status).toBe(0);
-    expect(invalidResult.detail).toBeTruthy();
-  });
-
-  it('recognizes IPv4, localhost, IPv6, and bracketed IPv6 loopback hosts', () => {
-    expect(isLoopbackHost('127.0.0.1')).toBe(true);
-    expect(isLoopbackHost('localhost')).toBe(true);
-    expect(isLoopbackHost('::1')).toBe(true);
-    expect(isLoopbackHost('[::1]')).toBe(true);
-    expect(isLoopbackHost('192.168.1.42')).toBe(false);
-    expect(isLoopbackHost('100.64.0.10')).toBe(false);
-    expect(isLoopbackHost(null)).toBe(false);
+    const overrideMod = await import('../services/config');
+    expect(overrideMod.DEFAULT_API_BASE_URL).toBe('https://custom.aether.example.com');
+    expect(overrideMod.getApiBaseUrl()).toBe('https://custom.aether.example.com');
   });
 });

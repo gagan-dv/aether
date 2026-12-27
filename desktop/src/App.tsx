@@ -4,13 +4,11 @@ import { JobsView } from './components/JobsView';
 import { LoginView } from './components/LoginView';
 import { PeersView } from './components/PeersView';
 import { RegisterView } from './components/RegisterView';
-import { SettingsView } from './components/SettingsView';
 import { TopNavBar } from './components/TopNavBar';
 import { ClusterSyncProvider, useClusterSync } from './context/ClusterSyncContext';
-import { persistToken, readStoredToken, setUnauthorizedHandler } from './services/apiClient';
+import { setUnauthorizedHandler } from './services/apiClient';
 import { authAndPeersApi } from './services/authAndPeersApi';
 import { getApiBaseUrl } from './services/config';
-import { resetServerUrl, saveServerUrl } from './sync/serverConnectionStore';
 import type { ActiveNavId, AppScreen, AuthResponse, User } from './types/aether';
 import type { ManagedWorkerStatus } from './vite-env';
 
@@ -20,9 +18,6 @@ interface AuthenticatedShellProps {
   user: User;
   activeNav: ActiveNavId;
   onSelectNav: (nav: ActiveNavId) => void;
-  settingsOpen: boolean;
-  onOpenSettings: () => void;
-  onCloseSettings: () => void;
   onLogout: () => void;
   isLoggingOut: boolean;
   managedWorkerStatus: ManagedWorkerStatus | null;
@@ -35,7 +30,6 @@ interface AuthenticatedShellProps {
   onOpenJob: (jobId: string) => void;
   onOpenNewJob: (workerId?: string | null) => void;
   onConsumeJobIntent: () => void;
-  onSwitchServerUrl: (nextUrl: string | null) => Promise<void>;
   onUserUpdated: (user: User) => void;
 }
 
@@ -43,9 +37,6 @@ function AuthenticatedShell({
   user,
   activeNav,
   onSelectNav,
-  settingsOpen,
-  onOpenSettings,
-  onCloseSettings,
   onLogout,
   isLoggingOut,
   managedWorkerStatus,
@@ -58,13 +49,11 @@ function AuthenticatedShell({
   onOpenJob,
   onOpenNewJob,
   onConsumeJobIntent,
-  onSwitchServerUrl,
   onUserUpdated,
 }: AuthenticatedShellProps) {
   const {
     pendingApprovalCount,
     incomingFriendRequestCount,
-    localWorker,
     refreshLocalWorker,
   } = useClusterSync();
 
@@ -80,11 +69,10 @@ function AuthenticatedShell({
       <TopNavBar
         user={user}
         activeNav={activeNav}
-        settingsOpen={settingsOpen}
         pendingApprovalCount={pendingApprovalCount}
         incomingFriendRequestCount={incomingFriendRequestCount}
         onSelectNav={onSelectNav}
-        onOpenSettings={onOpenSettings}
+        onUserUpdated={onUserUpdated}
         onLogout={onLogout}
         isLoggingOut={isLoggingOut}
       />
@@ -119,21 +107,6 @@ function AuthenticatedShell({
           )}
         </div>
       </div>
-
-      {settingsOpen ? (
-        <SettingsView
-          user={user}
-          localWorker={localWorker}
-          managedWorkerStatus={managedWorkerStatus}
-          workerActionBusy={workerActionBusy}
-          onStartManagedWorker={onStartManagedWorker}
-          onStopManagedWorker={handleStop}
-          onRefreshLocalWorker={refreshLocalWorker}
-          onSwitchServerUrl={onSwitchServerUrl}
-          onUserUpdated={onUserUpdated}
-          onClose={onCloseSettings}
-        />
-      ) : null}
     </div>
   );
 }
@@ -141,7 +114,6 @@ function AuthenticatedShell({
 export function App() {
   const [screen, setScreen] = useState<AppScreen>('login');
   const [activeNav, setActiveNav] = useState<ActiveNavId>('home');
-  const [settingsOpen, setSettingsOpen] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [managedWorkerStatus, setManagedWorkerStatus] =
     useState<ManagedWorkerStatus | null>(null);
@@ -159,7 +131,6 @@ export function App() {
     setRequestedJobId(null);
     setPreselectedWorkerId(null);
     setOpenSubmitOnMount(false);
-    setSettingsOpen(false);
     setActiveNav('home');
     setScreen('login');
   }, []);
@@ -260,7 +231,6 @@ export function App() {
     setRequestedJobId(null);
     setPreselectedWorkerId(null);
     setOpenSubmitOnMount(false);
-    setSettingsOpen(false);
     setActiveNav('home');
     setScreen('home');
     void syncManagedWorkerStatus();
@@ -280,26 +250,6 @@ export function App() {
       setIsLoggingOut(false);
     }
   }
-
-  const handleSwitchServerUrl = useCallback(
-    async (nextUrl: string | null) => {
-      const prevUrl = getApiBaseUrl();
-      const prevToken = readStoredToken();
-      if (nextUrl === null) {
-        resetServerUrl();
-      } else {
-        saveServerUrl(nextUrl);
-      }
-      persistToken(null);
-      resetSessionState();
-      if (window.aetherWorker) {
-        const stopped = await window.aetherWorker.stop().catch(() => null);
-        if (stopped) setManagedWorkerStatus(stopped);
-      }
-      await authAndPeersApi.logout({ baseUrl: prevUrl, token: prevToken });
-    },
-    [resetSessionState],
-  );
 
   const handleOpenJob = useCallback((jobId: string) => {
     setRequestedJobId(jobId);
@@ -336,9 +286,6 @@ export function App() {
           user={user}
           activeNav={activeNav}
           onSelectNav={setActiveNav}
-          settingsOpen={settingsOpen}
-          onOpenSettings={() => setSettingsOpen(true)}
-          onCloseSettings={() => setSettingsOpen(false)}
           onLogout={() => void handleLogout()}
           isLoggingOut={isLoggingOut}
           managedWorkerStatus={managedWorkerStatus}
@@ -355,7 +302,6 @@ export function App() {
           onOpenJob={handleOpenJob}
           onOpenNewJob={handleOpenNewJob}
           onConsumeJobIntent={handleConsumeJobIntent}
-          onSwitchServerUrl={handleSwitchServerUrl}
           onUserUpdated={setUser}
         />
       </ClusterSyncProvider>

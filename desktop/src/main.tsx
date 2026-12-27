@@ -10,7 +10,6 @@ import './styles/home.css';
 import './styles/peers.css';
 import './styles/jobs.css';
 import './styles/modals.css';
-import './styles/settings.css';
 import './styles/interactions.css';
 
 const rootEl = document.getElementById('root');

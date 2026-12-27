@@ -66,7 +66,6 @@
     color: var(--text-primary);
   }
 
-  .top-nav-settings-btn:hover:not(:disabled),
   .top-nav-logout-btn:hover:not(:disabled) {
     background: var(--bg-hover);
     border-color: var(--border-strong);
@@ -160,11 +159,6 @@
     border-color: var(--border-strong);
     color: var(--text-primary);
   }
-
-  .lan-discovery-pill:hover:not(:disabled) {
-    border-color: var(--signal-sage);
-    background-color: rgba(80, 250, 123, 0.24);
-  }
 }
 
 
@@ -210,8 +204,7 @@
   .mode-segment-btn,
   .jobs-filter-tab,
   .rank-filter-pill,
-  .code-file-pill,
-  .lan-discovery-pill {
+  .code-file-pill {
     transition: opacity 150ms ease, background-color 150ms ease, border-color 150ms ease, color 150ms ease;
   }
 
@@ -240,7 +233,6 @@
   .copy-btn-fixed:active,
   .copy-pill-btn:active,
   .top-nav-tab:active:not(:disabled),
-  .top-nav-settings-btn:active:not(:disabled),
   .top-nav-logout-btn:active:not(:disabled),
   .strip-switch-btn:active:not(:disabled),
   .modal-close-btn:active:not(:disabled),
@@ -248,7 +240,6 @@
   .jobs-filter-tab:active:not(:disabled),
   .rank-filter-pill:active:not(:disabled),
   .code-file-pill:active:not(:disabled),
-  .lan-discovery-pill:active:not(:disabled),
   .btn-sage:active:not(:disabled),
   .btn-sage-sm:active:not(:disabled),
   .btn-danger-ghost:active:not(:disabled),

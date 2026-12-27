@@ -1,14 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../services/apiClient';
 import { createJobNotificationTracker } from '../sync/notifications';
-import {
-  getServerConnectionSnapshot,
-  resetServerConnectionStore,
-  resetServerUrl,
-  saveServerUrl,
-  setDiscoveredLanServers,
-  setServerHealthResult,
-} from '../sync/serverConnectionStore';
 import { appendOrMergeEvents } from '../sync/useSelectedJobStream';
 import type { CreateJobResponse, JobDetail, JobEvent, JobSummary, PeerLookupResult } from '../types/aether';
 import {
@@ -99,12 +91,10 @@ function makeSubmitInput(overrides: Partial<JobSubmissionInput> = {}): JobSubmis
 
 beforeEach(() => {
   window.localStorage.clear();
-  resetServerConnectionStore();
 });
 
 afterEach(() => {
   window.localStorage.clear();
-  resetServerConnectionStore();
 });
 
 describe('jobSubmission workflow', () => {
@@ -320,7 +310,7 @@ describe('jobPreview workflow and sync helpers', () => {
     expect(text.indexOf('line 1')).toBeLessThan(text.indexOf('line 2'));
   });
 
-  it('seeds notification tracker on first snapshot and updates serverConnectionStore cleanly', () => {
+  it('seeds notification tracker on first snapshot and notifies only on new completions', () => {
     const sent: string[] = [];
     const tracker = createJobNotificationTracker('u-sender', vi.fn(), (title, body) => {
       sent.push(`${title}: ${body}`);
@@ -338,18 +328,5 @@ describe('jobPreview workflow and sync helpers', () => {
     });
     expect(sent).toHaveLength(1);
     expect(sent[0]).toContain('new-done');
-
-    saveServerUrl('http://100.64.0.5:8000/');
-    setServerHealthResult({ ok: true, status: 200, latencyMs: 12 });
-    setDiscoveredLanServers([
-      { ip: '192.168.1.9', port: 8000, url: 'http://192.168.1.9:8000', source: 'udp' },
-    ]);
-    expect(getServerConnectionSnapshot()).toMatchObject({
-      savedUrl: 'http://100.64.0.5:8000',
-      healthResult: { ok: true, status: 200, latencyMs: 12 },
-      discoveredServers: [{ ip: '192.168.1.9', port: 8000 }],
-    });
-    resetServerUrl();
-    expect(getServerConnectionSnapshot().healthResult).toBeNull();
   });
 });

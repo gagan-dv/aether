@@ -176,7 +176,7 @@ export interface HardwareTelemetryFields {
 }
 
 /**
- * Formats GPU hardware and runtime metadata pills consistently across SettingsView and PeersView.
+ * Formats GPU hardware and runtime metadata pills consistently across peer views.
  */
 export function buildHardwarePills(
   source: HardwareTelemetryFields | null | undefined,
