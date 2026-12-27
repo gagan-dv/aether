@@ -139,30 +139,3 @@ export function isNonLoopbackUrlHost(url: string): boolean {
     return false;
   }
 }
-
-/**
- * Picks the best valid discovered control-plane URL, preferring non-loopback LAN hosts.
- */
-export function selectDiscoveredServerUrl(servers: unknown): string | null {
-  if (!Array.isArray(servers) || servers.length === 0) {
-    return null;
-  }
-
-  let firstLoopback: string | null = null;
-  for (const entry of servers) {
-    const rawUrl = (entry as { url?: unknown } | null)?.url;
-    if (typeof rawUrl !== 'string') {
-      continue;
-    }
-    const normalized = tryNormalizeApiBaseUrl(rawUrl);
-    if (!normalized) {
-      continue;
-    }
-    const hostname = new URL(normalized).hostname;
-    if (!isLoopbackHost(hostname)) {
-      return normalized;
-    }
-    firstLoopback ??= normalized;
-  }
-  return firstLoopback;
-}

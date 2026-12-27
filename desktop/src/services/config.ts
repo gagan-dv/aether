@@ -1,8 +1,5 @@
 import { isAbortError } from '../utils/errors';
-import {
-  normalizeApiBaseUrl,
-  selectDiscoveredServerUrl,
-} from '../utils/serverUrl';
+import { normalizeApiBaseUrl } from '../utils/serverUrl';
 
 export const API_BASE_URL_STORAGE_KEY = 'aether.api_base_url';
 
@@ -46,22 +43,6 @@ export function setApiBaseUrl(url: string): string {
 }
 
 /**
- * Returns true when a valid custom control-plane base URL is persisted in localStorage.
- */
-export function hasCustomApiBaseUrl(): boolean {
-  try {
-    const raw = window.localStorage.getItem(API_BASE_URL_STORAGE_KEY);
-    if (!raw) {
-      return false;
-    }
-    normalizeApiBaseUrl(raw);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
  * Clears any custom control-plane base URL and returns DEFAULT_API_BASE_URL.
  */
 export function resetApiBaseUrl(): string {
@@ -71,33 +52,6 @@ export function resetApiBaseUrl(): string {
     // Ignore storage access errors when clearing override.
   }
   return DEFAULT_API_BASE_URL;
-}
-
-/**
- * Silently scans the LAN for a control plane when no custom server URL is saved,
- * persisting the best discovered URL unless aborted or overridden while scanning.
- */
-export async function autoDiscoverLanServerUrl(
-  signal?: AbortSignal,
-): Promise<string | null> {
-  if (typeof window === 'undefined' || signal?.aborted || hasCustomApiBaseUrl()) {
-    return null;
-  }
-  const scanFn = window.aetherDiscovery?.scan;
-  if (typeof scanFn !== 'function') {
-    return null;
-  }
-
-  try {
-    const servers = await scanFn();
-    if (signal?.aborted || hasCustomApiBaseUrl()) {
-      return null;
-    }
-    const selected = selectDiscoveredServerUrl(servers);
-    return selected ? setApiBaseUrl(selected) : null;
-  } catch {
-    return null;
-  }
 }
 
 /**

@@ -58,9 +58,6 @@ class FriendSummaryResponse(BaseModel):
     has_active_job: bool = False
 
 
-FriendItemResponse = FriendSummaryResponse
-
-
 class FriendActionResponse(BaseModel):
     """Serialized friendship transition response after request creation or response."""
 

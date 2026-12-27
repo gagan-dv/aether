@@ -32,10 +32,6 @@ def job_input_key(job_id: UUID, filename: str) -> str:
     return f"jobs/{job_id}/input/{filename}"
 
 
-def job_output_prefix(job_id: UUID) -> str:
-    return f"jobs/{job_id}/output/"
-
-
 def job_output_key(job_id: UUID, relative_name: str) -> str:
     return f"jobs/{job_id}/output/{relative_name}"
 

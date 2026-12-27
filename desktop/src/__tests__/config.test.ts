@@ -2,9 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   API_BASE_URL_STORAGE_KEY,
   DEFAULT_API_BASE_URL,
-  autoDiscoverLanServerUrl,
   getApiBaseUrl,
-  hasCustomApiBaseUrl,
   resetApiBaseUrl,
   setApiBaseUrl,
   testServerHealth,
@@ -142,46 +140,6 @@ describe('server config normalization and persistence', () => {
     expect(invalidResult.ok).toBe(false);
     expect(invalidResult.status).toBe(0);
     expect(invalidResult.detail).toBeTruthy();
-  });
-
-  it('silently discovers and saves a LAN control plane only when no custom URL is saved', async () => {
-    delete window.aetherDiscovery;
-    expect(hasCustomApiBaseUrl()).toBe(false);
-    expect(await autoDiscoverLanServerUrl()).toBeNull();
-
-    const scanMock = vi.fn().mockResolvedValue([
-      { ip: '192.168.1.50', port: 8000, url: 'http://192.168.1.50:8000/', source: 'udp' as const },
-    ]);
-    window.aetherDiscovery = { scan: scanMock };
-
-    expect(await autoDiscoverLanServerUrl()).toBe('http://192.168.1.50:8000');
-    expect(scanMock).toHaveBeenCalledTimes(1);
-    expect(hasCustomApiBaseUrl()).toBe(true);
-    expect(getApiBaseUrl()).toBe('http://192.168.1.50:8000');
-
-    // Existing custom override is preserved without calling scan again.
-    expect(await autoDiscoverLanServerUrl()).toBeNull();
-    expect(scanMock).toHaveBeenCalledTimes(1);
-
-    // Failures are swallowed silently.
-    resetApiBaseUrl();
-    window.aetherDiscovery = { scan: vi.fn().mockRejectedValue(new Error('network down')) };
-    expect(await autoDiscoverLanServerUrl()).toBeNull();
-    expect(hasCustomApiBaseUrl()).toBe(false);
-
-    // Late discovery responses are ignored when aborted mid-scan.
-    const controller = new AbortController();
-    window.aetherDiscovery = {
-      scan: vi.fn().mockImplementation(async () => {
-        controller.abort();
-        return [
-          { ip: '192.168.1.99', port: 8000, url: 'http://192.168.1.99:8000', source: 'udp' as const },
-        ];
-      }),
-    };
-    expect(await autoDiscoverLanServerUrl(controller.signal)).toBeNull();
-    expect(hasCustomApiBaseUrl()).toBe(false);
-    delete window.aetherDiscovery;
   });
 
   it('recognizes IPv4, localhost, IPv6, and bracketed IPv6 loopback hosts', () => {

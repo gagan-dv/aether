@@ -47,9 +47,6 @@ class JobRespondRequest(BaseModel):
     worker_id: UUID | None = None
 
 
-JobApprovalDecisionRequest = JobRespondRequest
-
-
 class PhaseTimingsPayload(BaseModel):
     """Seconds spent in each execution phase on the worker."""
 

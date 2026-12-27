@@ -257,8 +257,6 @@ export interface JobWorkerSummary {
   advertised_host: string | null;
 }
 
-export type JobWorkerAssignment = JobWorkerSummary;
-
 export interface JobSummary {
   job_id: string;
   job_name: string;
@@ -377,13 +375,6 @@ export interface JobStreamHandlers {
   onStatus?: (update: JobStreamStatusUpdate) => void;
   onConnectionChange?: (state: JobStreamConnectionState) => void;
   onError?: (message: string) => void;
-}
-
-export interface HomeDashboardSnapshot {
-  local_gpu: LocalGpuTelemetry;
-  peer_gpus: PeerGpu[];
-  recent_jobs: JobSummary[];
-  pending_approval_count: number;
 }
 
 export interface ApiFieldValidation {
