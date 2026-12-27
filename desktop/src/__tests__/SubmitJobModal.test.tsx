@@ -339,9 +339,54 @@ describe('SubmitJobModal', () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    const submitBtn = screen.getByRole('button', { name: /Submit & Upload/i });
+    const submitBtn = screen.getByRole('button', { name: /Submit & Upload/i }) as HTMLButtonElement;
+    expect(submitBtn.disabled).toBe(false);
     fireEvent.click(submitBtn);
     await waitFor(() => expect(jobsApi.createJob).toHaveBeenCalledTimes(1));
     expect(vi.mocked(jobsApi.createJob).mock.calls[0][0].archive_sha256).toBe('cd'.repeat(32));
+  });
+
+  it('keeps Submit disabled while hashing and after hash failure without double-hashing or submitting', async () => {
+    let rejectDigest!: (err: Error) => void;
+    const digestMock = vi.fn(
+      () =>
+        new Promise<ArrayBuffer>((_resolve, reject) => {
+          rejectDigest = reject;
+        }),
+    );
+    Object.defineProperty(globalThis, 'crypto', {
+      configurable: true,
+      value: { subtle: { digest: digestMock } },
+    });
+
+    render(
+      <SubmitJobModal
+        isOpen
+        onClose={vi.fn()}
+        onJobCreated={vi.fn()}
+        onGoToPeers={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(workersApi.getAvailablePeerGpus).toHaveBeenCalledTimes(1));
+
+    fireEvent.change(screen.getByLabelText(/Job Name/i), {
+      target: { value: 'hash-fail-test' },
+    });
+    const fileInput = document.getElementById('submit-archive-file') as HTMLInputElement;
+    fireEvent.change(fileInput, { target: { files: [makeArchiveFile('broken.zip')] } });
+
+    const hashingBtn = await screen.findByRole('button', { name: /Computing SHA-256/i }) as HTMLButtonElement;
+    expect(hashingBtn.disabled).toBe(true);
+    fireEvent.submit(hashingBtn.closest('form')!);
+    expect(jobsApi.createJob).not.toHaveBeenCalled();
+
+    await waitFor(() => expect(digestMock).toHaveBeenCalledTimes(1));
+    rejectDigest(new Error('disk read failed'));
+    await screen.findByText(/Unable to read and hash the selected archive file/i);
+    const submitBtn = screen.getByRole('button', { name: /Submit & Upload/i }) as HTMLButtonElement;
+    expect(submitBtn.disabled).toBe(true);
+    fireEvent.submit(submitBtn.closest('form')!);
+    expect(jobsApi.createJob).not.toHaveBeenCalled();
+    expect(digestMock).toHaveBeenCalledTimes(1);
   });
 });

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import math
 import re
 from typing import Any
 from uuid import UUID
@@ -137,6 +138,26 @@ def extract_min_vram_mb(configuration: dict[str, Any] | None) -> int:
             "configuration.min_vram_mb",
         )
     return raw
+
+
+def extract_timeout_seconds(configuration: dict[str, Any] | None) -> float | None:
+    """Validate optional configuration.timeout_seconds as a finite positive number."""
+    if not configuration or "timeout_seconds" not in configuration:
+        return None
+    raw = configuration.get("timeout_seconds")
+    if raw is None:
+        return None
+    if (
+        isinstance(raw, bool)
+        or not isinstance(raw, (int, float))
+        or not math.isfinite(raw)
+        or raw <= 0
+    ):
+        raise _validation_error(
+            "configuration.timeout_seconds must be a finite positive number.",
+            "configuration.timeout_seconds",
+        )
+    return float(raw)
 
 
 def resolve_target_worker_ids(payload: JobCreateRequest) -> tuple[list[UUID], str]:

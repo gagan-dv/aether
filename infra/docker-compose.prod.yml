@@ -94,6 +94,8 @@ services:
     profiles: ["mesh"]
     restart: unless-stopped
     command: serve
+    ports:
+      - "3478:3478/udp"
     volumes:
       - ./headscale/config.yaml:/etc/headscale/config.yaml:ro
       - headscale-data:/var/lib/headscale
@@ -109,6 +111,8 @@ services:
     depends_on:
       backend:
         condition: service_healthy
+      headscale:
+        condition: service_started
     cap_add:
       - NET_ADMIN
       - NET_RAW

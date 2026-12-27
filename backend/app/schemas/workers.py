@@ -118,6 +118,7 @@ class WorkerHeartbeatRequest(BaseModel):
     cuda_runtime_version: str | None = Field(default=None, max_length=64)
     advertised_host: str | None = Field(default=None, max_length=255)
     ddp_interface: str | None = Field(default=None, max_length=64)
+    active_job_id: UUID | None = None
 
     @field_validator("advertised_host", mode="before")
     @classmethod

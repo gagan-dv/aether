@@ -222,10 +222,13 @@ class StorageService:
         if not hostname or not _is_valid_public_host(hostname):
             return self.public_endpoint_url
 
+        origin_scheme = (scheme or (origin_pair[0] if origin_pair else None) or "").strip().lower()
         internal_parts = urlsplit(self.endpoint_url)
-        s3_port = internal_parts.port or 9000
-        resolved_scheme = (internal_parts.scheme or scheme or "http").lower()
+        resolved_scheme = origin_scheme or (internal_parts.scheme or "http").lower()
         formatted_host = f"[{hostname}]" if ":" in hostname and not hostname.startswith("[") else hostname
+        if resolved_scheme == "https":
+            return f"https://{formatted_host}"
+        s3_port = internal_parts.port or 9000
         return f"{resolved_scheme}://{formatted_host}:{s3_port}"
 
     def _get_presign_client(self, public_endpoint_url: str | None = None) -> BaseClient:

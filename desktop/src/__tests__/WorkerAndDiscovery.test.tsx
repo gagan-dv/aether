@@ -339,4 +339,64 @@ describe('LAN Auto-Discovery and Electron Managed Worker Controls', () => {
     fireEvent.click(startBtn);
     expect(onStart).toHaveBeenCalledTimes(1);
   });
+
+  it('toggles LAN vs Remote mode without dropping dirty input and calls onSwitchServerUrl when picking a LAN host', async () => {
+    window.localStorage.setItem('aether.api_base_url', 'http://100.64.0.9:8000');
+    resetServerConnectionStore();
+
+    const scanMock = vi.fn().mockResolvedValue([
+      {
+        ip: '192.168.1.42',
+        port: 8000,
+        url: 'http://192.168.1.42:8000',
+        hostname: 'gpu-host',
+        source: 'udp' as const,
+      },
+    ]);
+    window.aetherDiscovery = { scan: scanMock };
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ status: 'ok' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    const onSwitchServerUrl = vi.fn().mockResolvedValue(undefined);
+    render(
+      <ServerUrlControl
+        inputId="mode-switch-url"
+        variant="settings"
+        onSwitchServerUrl={onSwitchServerUrl}
+      />,
+    );
+
+    // Defaults to Remote for Tailscale 100.x.y.z host without auto-scanning LAN.
+    const remoteTab = screen.getByRole('tab', { name: 'Different Wi-Fi / Remote' });
+    const lanTab = screen.getByRole('tab', { name: 'Same Wi-Fi / LAN' });
+    expect(remoteTab.getAttribute('aria-selected')).toBe('true');
+    expect(scanMock).not.toHaveBeenCalled();
+    expect(screen.getByText(/multi-node DDP requires Tailscale\/Headscale/i)).toBeTruthy();
+
+    // Dirty input survives switching to LAN mode and back.
+    const input = screen.getByLabelText('Server URL') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: 'https://unsaved.aether.dev' } });
+
+    fireEvent.click(lanTab);
+    expect(lanTab.getAttribute('aria-selected')).toBe('true');
+    expect(input.value).toBe('https://unsaved.aether.dev');
+    expect(screen.getByText(/Allow ports 8000\/9000\/29500-29699/i)).toBeTruthy();
+    expect(scanMock).toHaveBeenCalledTimes(1);
+
+    // Picking discovered LAN host invokes onSwitchServerUrl with that URL.
+    const pill = await screen.findByRole('button', {
+      name: 'Use LAN control plane 192.168.1.42:8000',
+    });
+    fireEvent.click(pill);
+    await waitFor(() => {
+      expect(onSwitchServerUrl).toHaveBeenCalledWith('http://192.168.1.42:8000');
+    });
+
+    fireEvent.click(remoteTab);
+    expect(screen.queryByRole('button', { name: /Use LAN control plane/i })).toBeNull();
+  });
 });

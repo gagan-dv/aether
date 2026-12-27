@@ -57,7 +57,6 @@ export function SubmitJobModal({
   const isSubmittingRef = useRef(false);
   const mountedRef = useRef(true);
   const hashSeqRef = useRef(0);
-  const pendingHashPromiseRef = useRef<Promise<string | null> | null>(null);
   const targetWorkerIdRef = useRef(targetWorkerId);
   targetWorkerIdRef.current = targetWorkerId;
   const selectedWorkerIdsRef = useRef(selectedWorkerIds);
@@ -66,7 +65,7 @@ export function SubmitJobModal({
   const initialPeerGpusRef = useRef<PeerGpu[] | undefined>(initialPeerGpus);
   initialPeerGpusRef.current = initialPeerGpus;
 
-  const isSubmitBusy = stage === 'creating' || stage === 'uploading' || stage === 'verifying';
+  const isSubmitBusy = stage !== 'idle';
   const isHashing = stage === 'hashing';
 
   useEffect(() => {
@@ -89,7 +88,6 @@ export function SubmitJobModal({
 
   const resetModalForm = useCallback(() => {
     hashSeqRef.current += 1;
-    pendingHashPromiseRef.current = null;
     setPeerGpus([]);
     setTargetWorkerId('');
     setTrainingMode('single');
@@ -193,33 +191,26 @@ export function SubmitJobModal({
     setArchiveSha256(null);
     setFormError(null);
     if (!picked) {
-      pendingHashPromiseRef.current = null;
       setStage((prev) => (prev === 'hashing' ? 'idle' : prev));
       return;
     }
 
     setStage('hashing');
-    const hashPromise = computeBlobSha256(picked)
-      .then((digest) => {
-        if (mountedRef.current && seq === hashSeqRef.current) {
-          setArchiveSha256(digest);
-        }
-        return digest;
-      })
-      .catch(() => {
-        if (mountedRef.current && seq === hashSeqRef.current) {
-          setFormError('Unable to read and hash the selected archive file.');
-        }
-        return null;
-      })
-      .finally(() => {
-        if (mountedRef.current && seq === hashSeqRef.current) {
-          pendingHashPromiseRef.current = null;
-          setStage((prev) => (prev === 'hashing' ? 'idle' : prev));
-        }
-      });
-    pendingHashPromiseRef.current = hashPromise;
-    await hashPromise;
+    try {
+      const digest = await computeBlobSha256(picked);
+      if (mountedRef.current && seq === hashSeqRef.current) {
+        setArchiveSha256(digest);
+      }
+    } catch {
+      if (mountedRef.current && seq === hashSeqRef.current) {
+        setArchiveSha256(null);
+        setFormError('Unable to read and hash the selected archive file.');
+      }
+    } finally {
+      if (mountedRef.current && seq === hashSeqRef.current) {
+        setStage((prev) => (prev === 'hashing' ? 'idle' : prev));
+      }
+    }
   }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -227,11 +218,9 @@ export function SubmitJobModal({
     if (isSubmitBusy || isSubmittingRef.current) return;
     setFormError(null);
 
-    let resolvedSha256 = archiveSha256;
-    if (!resolvedSha256 && pendingHashPromiseRef.current) {
-      setStage('hashing');
-      resolvedSha256 = await pendingHashPromiseRef.current;
-      if (!mountedRef.current) return;
+    if (!archiveSha256) {
+      setFormError('Choose an archive and wait for SHA-256 hashing to finish.');
+      return;
     }
 
     const input = {
@@ -246,11 +235,10 @@ export function SubmitJobModal({
       minVramMb,
       timeoutSeconds,
       archiveFile,
-      archiveSha256: resolvedSha256,
+      archiveSha256,
     };
     const validationError = validateJobSubmission(input);
     if (validationError) {
-      setStage('idle');
       setFormError(validationError);
       return;
     }
@@ -508,7 +496,7 @@ export function SubmitJobModal({
           <button
             type="submit"
             className="btn-primary modal-submit-btn"
-            disabled={isSubmitBusy || !hasValidTarget || !archiveFile}
+            disabled={isSubmitBusy || !hasValidTarget || !archiveFile || !archiveSha256}
           >
             {stage !== 'idle' ? (
               <>

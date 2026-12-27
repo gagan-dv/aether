@@ -192,6 +192,17 @@
   flex-wrap: wrap;
 }
 
+.connection-mode-toggle {
+  width: 100%;
+}
+
+.connection-mode-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
+
 .lan-discovery-pill {
   display: inline-flex;
   align-items: center;

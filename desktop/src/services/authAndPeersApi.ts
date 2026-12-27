@@ -182,22 +182,29 @@ export const authAndPeersApi = {
   /**
    * Invalidates the active Bearer JWT on the backend and clears local token storage.
    */
-  async logout(): Promise<void> {
-    const token = readStoredToken();
-    persistToken(null);
+  async logout(options?: { baseUrl?: string; token?: string | null }): Promise<void> {
+    const useExplicitToken = options !== undefined && 'token' in options;
+    const token = useExplicitToken ? options.token : readStoredToken();
+    if (!useExplicitToken) {
+      persistToken(null);
+    }
     if (!token) {
       return;
     }
     const controller = new AbortController();
     const timeoutId = window.setTimeout(() => controller.abort(), 2500);
     try {
-      await requestJson<{ detail: string }>('/api/v1/auth/logout', {
-        method: 'POST',
-        signal: controller.signal,
-        headers: {
-          Authorization: `Bearer ${token}`,
+      await requestJson<{ detail: string }>(
+        '/api/v1/auth/logout',
+        {
+          method: 'POST',
+          signal: controller.signal,
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
         },
-      });
+        options?.baseUrl,
+      );
     } catch {
       // Token is already cleared locally even if server revocation fails or token expired.
     } finally {

@@ -185,6 +185,15 @@ def test_auto_s3_public_endpoint_derives_host_per_request() -> None:
     assert storage.resolve_public_endpoint_url("100.64.0.10:8000") == "http://100.64.0.10:9000"
     assert storage.resolve_public_endpoint_url("[::1]:8000") == "http://[::1]:9000"
     assert storage.resolve_public_endpoint_url("testserver") == "http://127.0.0.1:9000"
+    assert storage.resolve_public_endpoint_url("s3.aether.example.com", scheme="https") == "https://s3.aether.example.com"
+
+    tok_https = set_request_s3_origin("https", "s3.aether.example.com")
+    try:
+        put_https = urlparse(storage.generate_presigned_put_url("auto/model.zip"))
+        assert put_https.scheme == "https"
+        assert put_https.netloc == "s3.aether.example.com"
+    finally:
+        reset_request_s3_origin(tok_https)
 
     tok_lan = set_request_s3_origin("http", "192.168.1.55:8000")
     try:

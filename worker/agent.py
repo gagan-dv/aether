@@ -205,10 +205,26 @@ def _run_heartbeat_loop(
     initial_probe: GpuProbeResult,
     active_advertised_host: str,
     active_ddp_interface: str | None,
+    endpoint_state: dict[str, str | None] | None = None,
+    endpoint_lock: threading.Lock | None = None,
+    endpoint_updated_event: threading.Event | None = None,
     gpu_probe: Callable[[], GpuProbeResult] = probe_gpus,
 ) -> None:
     last_probe = initial_probe
-    while not stop_event.wait(timeout=config.heartbeat_interval_seconds):
+    while not stop_event.is_set():
+        if endpoint_updated_event is not None:
+            endpoint_updated_event.wait(timeout=config.heartbeat_interval_seconds)
+            endpoint_updated_event.clear()
+        else:
+            stop_event.wait(timeout=config.heartbeat_interval_seconds)
+        if stop_event.is_set():
+            break
+
+        if endpoint_state is not None and endpoint_lock is not None:
+            with endpoint_lock:
+                active_advertised_host = str(endpoint_state.get("host") or active_advertised_host)
+                active_ddp_interface = endpoint_state.get("iface")
+
         try:
             last_probe = gpu_probe()
         except GpuProbeError as exc:
@@ -222,6 +238,7 @@ def _run_heartbeat_loop(
                 force_gpu_busy=controller.busy_event.is_set(),
                 advertised_host=active_advertised_host,
                 ddp_interface=active_ddp_interface,
+                active_job_id=controller.active_identifiers()[0],
             )
             if hb_result.sharing_enabled != sharing_enabled:
                 sharing_enabled = hb_result.sharing_enabled
@@ -265,6 +282,7 @@ def _run_heartbeat_loop(
                         force_gpu_busy=True,
                         advertised_host=active_advertised_host,
                         ddp_interface=active_ddp_interface,
+                        active_job_id=claimed_job.job_id,
                     )
                 except httpx.HTTPError:
                     pass
@@ -388,33 +406,48 @@ def run_agent(
 
         active_advertised_host = config.advertised_host
         active_ddp_interface = config.ddp_interface
+        endpoint_state: dict[str, str | None] = {
+            "host": active_advertised_host,
+            "iface": active_ddp_interface,
+        }
+        endpoint_lock = threading.Lock()
+        endpoint_updated_event = threading.Event()
+        mesh_thread: threading.Thread | None = None
 
         with ExitStack() as stack:
             if mesh_capable and reg.mesh_login_server and reg.mesh_auth_key:
                 mesh_mgr = stack.enter_context(
                     MeshManager(bin_dir=config.mesh_bin_dir, tun=config.mesh_tun)
                 )
-                mesh_ip = mesh_mgr.start(
-                    worker_id=worker_id,
-                    login_server=reg.mesh_login_server,
-                    auth_key=reg.mesh_auth_key,
-                )
-                active_advertised_host, active_ddp_interface, mesh_updated = _resolve_mesh_endpoint(
-                    mesh_ip=mesh_ip,
-                    fallback_host=config.advertised_host,
-                    fallback_interface=config.ddp_interface,
-                )
-                if mesh_updated:
-                    try:
-                        api.send_heartbeat(
-                            worker_id,
-                            initial_probe,
-                            gpu_ids,
-                            advertised_host=active_advertised_host,
-                            ddp_interface=active_ddp_interface,
+                login_server = reg.mesh_login_server
+                auth_key = reg.mesh_auth_key
+
+                def _start_mesh_async() -> None:
+                    mesh_ip = mesh_mgr.start(
+                        worker_id=worker_id,
+                        login_server=login_server,
+                        auth_key=auth_key,
+                    )
+                    if stop_event.is_set():
+                        return
+                    next_host, next_iface, mesh_updated = _resolve_mesh_endpoint(
+                        mesh_ip=mesh_ip,
+                        fallback_host=config.advertised_host,
+                        fallback_interface=config.ddp_interface,
+                    )
+                    if mesh_updated:
+                        with endpoint_lock:
+                            endpoint_state["host"] = next_host
+                            endpoint_state["iface"] = next_iface
+                        endpoint_updated_event.set()
+                        logger.info(
+                            "Mesh connected asynchronously; updated advertised_host=%s ddp_interface=%s",
+                            next_host,
+                            next_iface,
                         )
-                    except httpx.HTTPError as exc:
-                        logger.warning("Could not advertise mesh IP %s on initial heartbeat: %s", mesh_ip, exc)
+
+                mesh_thread = threading.Thread(target=_start_mesh_async, daemon=True)
+                mesh_thread.start()
 
             logger.info(
                 "Registered worker=%s (%s) advertised_host=%s ddp_interface=%s with %d GPU(s); sharing_enabled=%s",
@@ -425,20 +458,27 @@ def run_agent(
                 len(initial_probe.gpus),
                 sharing_enabled,
             )
-            _run_heartbeat_loop(
-                config,
-                api,
-                token_mgr,
-                controller,
-                stop_event,
-                worker_id=worker_id,
-                sharing_enabled=sharing_enabled,
-                gpu_ids=gpu_ids,
-                initial_probe=initial_probe,
-                active_advertised_host=active_advertised_host,
-                active_ddp_interface=active_ddp_interface,
-                gpu_probe=gpu_probe,
-            )
+            try:
+                _run_heartbeat_loop(
+                    config,
+                    api,
+                    token_mgr,
+                    controller,
+                    stop_event,
+                    worker_id=worker_id,
+                    sharing_enabled=sharing_enabled,
+                    gpu_ids=gpu_ids,
+                    initial_probe=initial_probe,
+                    active_advertised_host=active_advertised_host,
+                    active_ddp_interface=active_ddp_interface,
+                    endpoint_state=endpoint_state,
+                    endpoint_lock=endpoint_lock,
+                    endpoint_updated_event=endpoint_updated_event,
+                    gpu_probe=gpu_probe,
+                )
+            finally:
+                if mesh_thread is not None and mesh_thread.is_alive():
+                    mesh_thread.join(timeout=2.0)
 
     return 0
 

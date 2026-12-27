@@ -7,7 +7,7 @@ import { RegisterView } from './components/RegisterView';
 import { SettingsView } from './components/SettingsView';
 import { TopNavBar } from './components/TopNavBar';
 import { ClusterSyncProvider, useClusterSync } from './context/ClusterSyncContext';
-import { setUnauthorizedHandler } from './services/apiClient';
+import { persistToken, readStoredToken, setUnauthorizedHandler } from './services/apiClient';
 import { authAndPeersApi } from './services/authAndPeersApi';
 import { getApiBaseUrl } from './services/config';
 import { resetServerUrl, saveServerUrl } from './sync/serverConnectionStore';
@@ -283,20 +283,20 @@ export function App() {
 
   const handleSwitchServerUrl = useCallback(
     async (nextUrl: string | null) => {
+      const prevUrl = getApiBaseUrl();
+      const prevToken = readStoredToken();
       if (nextUrl === null) {
         resetServerUrl();
       } else {
         saveServerUrl(nextUrl);
       }
-      try {
-        if (window.aetherWorker) {
-          const stopped = await window.aetherWorker.stop().catch(() => null);
-          if (stopped) setManagedWorkerStatus(stopped);
-        }
-        await authAndPeersApi.logout();
-      } finally {
-        resetSessionState();
+      persistToken(null);
+      resetSessionState();
+      if (window.aetherWorker) {
+        const stopped = await window.aetherWorker.stop().catch(() => null);
+        if (stopped) setManagedWorkerStatus(stopped);
       }
+      await authAndPeersApi.logout({ baseUrl: prevUrl, token: prevToken });
     },
     [resetSessionState],
   );

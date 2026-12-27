@@ -7,6 +7,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 import hashlib
 import logging
+import math
 from pathlib import Path
 import threading
 import time
@@ -102,7 +103,17 @@ def _opt_float(value: object) -> float | None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError("Expected a number (not bool).")
-    return float(value)
+    num = float(value)
+    if not math.isfinite(num):
+        raise ValueError("Expected a finite number.")
+    return num
+
+
+def _opt_pos_float(value: object) -> float | None:
+    num = _opt_float(value)
+    if num is not None and num <= 0:
+        raise ValueError("Expected a positive finite number.")
+    return num
 
 
 def _safe_basename(value: object, *, default: str) -> str:
@@ -116,7 +127,7 @@ def _safe_basename(value: object, *, default: str) -> str:
 
 
 _StrictOptInt = Annotated[int | None, BeforeValidator(_opt_int)]
-_StrictOptFloat = Annotated[float | None, BeforeValidator(_opt_float)]
+_StrictOptPosFloat = Annotated[float | None, BeforeValidator(_opt_pos_float)]
 _ArchiveName = Annotated[str, BeforeValidator(lambda v: _safe_basename(v, default="input.zip"))]
 _ResumeName = Annotated[str, BeforeValidator(lambda v: _safe_basename(v, default="checkpoint_latest.pt"))]
 
@@ -130,11 +141,11 @@ class _ClaimWorkerAssignment(BaseModel):
 class _ClaimJobConfiguration(BaseModel):
     model_config = ConfigDict(extra="ignore")
     min_vram_mb: _StrictOptInt = 0
-    timeout_seconds: _StrictOptFloat = None
+    timeout_seconds: _StrictOptPosFloat = None
 
 
 class _ClaimJobInner(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
     job_id: str = Field(min_length=1)
     entry_file: str = Field(min_length=1)
     requirements_file: str | None = None
@@ -157,7 +168,7 @@ class _ClaimJobInner(BaseModel):
 
 
 class _ClaimPayload(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
     job: _ClaimJobInner
     input_download_url: str = Field(min_length=1)
     input_sha256: str = Field(min_length=1)
@@ -499,6 +510,7 @@ class WorkerControlPlaneClient:
         force_gpu_busy: bool = False,
         advertised_host: str | None = None,
         ddp_interface: str | None = None,
+        active_job_id: str | None = None,
     ) -> HeartbeatResult:
         device_payloads: list[dict[str, object]] = []
         for idx, gpu in enumerate(probe.gpus):
@@ -514,6 +526,7 @@ class WorkerControlPlaneClient:
             "gpu_devices": device_payloads,
             "status": worker_status,
             "ddp_interface": ddp_interface,
+            "active_job_id": active_job_id,
         }
         if probe.driver_version is not None:
             hb_payload["driver_version"] = probe.driver_version

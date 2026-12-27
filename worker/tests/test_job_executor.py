@@ -322,3 +322,70 @@ def test_event_stream_flush_once_serializes_and_tracks_dropped_front() -> None:
     assert posted_batches[0][-1] == "ev-199"
     # Second flush starts right at ev-200 (zero dropped unsent events, zero duplicates).
     assert posted_batches[1][0] == "ev-200"
+
+
+def test_executor_cleans_up_when_execution_and_event_drain_raise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    drain_calls: list[bool] = []
+    client_open = {"value": False}
+    removed_paths: list[object] = []
+
+    class FakeApi:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def __enter__(self) -> "FakeApi":
+            client_open["value"] = True
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            client_open["value"] = False
+
+        def complete_job(self, *_args: object, **_kwargs: object) -> None:
+            assert client_open["value"] is True
+
+    class RaisingEventStream:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def enqueue(self, *_args: object) -> None:
+            pass
+
+        def stop_and_drain(self, *_args: object, **_kwargs: object) -> None:
+            drain_calls.append(client_open["value"])
+            raise RuntimeError("drain boom")
+
+    def boom_download(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("unexpected execution boom")
+
+    monkeypatch.setattr(job_executor, "WorkerControlPlaneClient", FakeApi)
+    monkeypatch.setattr(job_executor, "JobEventStream", RaisingEventStream)
+    monkeypatch.setattr(job_executor, "download_and_verify_archive", boom_download)
+    monkeypatch.setattr(
+        job_executor,
+        "remove_tree_safe",
+        lambda path, **_kw: removed_paths.append(path),
+    )
+
+    controller = job_executor.ActiveJobController()
+    controller.begin_job("job-drain-boom")
+    job_executor.execute_claimed_job(
+        job_executor.TokenManager(access_token="tok"),
+        "worker-1",
+        _sample_claimed("job-drain-boom", "a" * 64),
+        controller,
+        threading.Event(),
+        api_url="http://127.0.0.1:8000",
+        event_flush_interval_seconds=0.6,
+        runner_config=RunnerConfig(),
+        gpu_probe=_fake_probe,
+    )
+
+    assert drain_calls and all(is_open is True for is_open in drain_calls)
+    assert controller.busy_event.is_set() is False
+    assert controller.active_identifiers() == (None, None)
+    assert len(removed_paths) == 1 and removed_paths[0] is not None

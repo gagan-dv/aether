@@ -156,6 +156,7 @@ function parseErrorPayload(
 export async function requestJson<T>(
   path: string,
   options: RequestInit = {},
+  baseUrlOverride?: string,
 ): Promise<T> {
   const headers = new Headers(options.headers);
   if (options.body && !headers.has('Content-Type')) {
@@ -164,7 +165,7 @@ export async function requestJson<T>(
 
   let response: Response;
   try {
-    response = await fetch(`${getApiBaseUrl()}${path}`, {
+    response = await fetch(`${baseUrlOverride ?? getApiBaseUrl()}${path}`, {
       ...options,
       headers,
     });

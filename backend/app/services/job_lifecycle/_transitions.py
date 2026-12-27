@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 from sqlalchemy import and_, or_, select
@@ -63,6 +63,7 @@ from app.services.job_lifecycle._validation import (
     JobServiceError,
     draining_job_predicate,
     extract_min_vram_mb,
+    extract_timeout_seconds,
     resolve_target_worker_ids,
     validate_archive_filename,
     validate_relative_path,
@@ -266,6 +267,47 @@ class JobTransitionContext:
                 )
             )
 
+    async def reconcile_orphaned_claims(
+        self,
+        worker: Worker,
+        *,
+        active_job_id: UUID | None,
+        now: datetime,
+        grace_seconds: int = 30,
+    ) -> None:
+        cutoff = now - timedelta(seconds=grace_seconds)
+        conditions = [
+            JobWorker.worker_id == worker.worker_id,
+            JobWorker.status == "running",
+            JobWorker.finished_at.is_(None),
+            JobWorker.started_at.is_not(None),
+            JobWorker.started_at <= cutoff,
+            Job.status == "running",
+        ]
+        if active_job_id is not None:
+            conditions.append(Job.job_id != active_job_id)
+        orphan_jobs = list(
+            (
+                await self._db.scalars(
+                    select(Job)
+                    .join(JobWorker, JobWorker.job_id == Job.job_id)
+                    .where(*conditions)
+                    .order_by(Job.job_id.asc())
+                    .with_for_update(of=(Job,))
+                )
+            ).all()
+        )
+        for job in orphan_jobs:
+            self._prefixes.extend(
+                await reconcile_job_for_lost_worker(
+                    self._db,
+                    job,
+                    worker_id=worker.worker_id,
+                    now=now,
+                    failed_reason="Worker heartbeat reported no matching active job past claim grace window.",
+                )
+            )
+
     async def cancel_unclaimed_jobs_between_users(self, user_a: UUID, user_b: UUID) -> None:
         affected_job_ids = await _find_job_ids_between_users(self._db, user_a, user_b)
         if not affected_job_ids:
@@ -350,6 +392,7 @@ async def create_job(
     archive_sha256 = validate_sha256(payload.archive_sha256, "archive_sha256")
     target_worker_ids, target_field = resolve_target_worker_ids(payload)
     min_vram_mb = extract_min_vram_mb(payload.configuration)
+    extract_timeout_seconds(payload.configuration)
     resume_meta = await resolve_resume_checkpoint(
         db,
         sender_user_id,

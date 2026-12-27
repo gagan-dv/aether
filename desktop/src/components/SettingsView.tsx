@@ -21,9 +21,11 @@ import type { LocalWorkerSummary, User } from '../types/aether';
 import type { ManagedWorkerStatus } from '../vite-env';
 import { buildHardwarePills } from '../utils/format';
 import {
+  describeDdpHostKind,
   formatHostDisplay,
   isLoopbackHost,
   isNonLoopbackUrlHost,
+  type DdpHostKind,
 } from '../utils/serverUrl';
 import { CopyIdControl } from './CopyIdControl';
 import { ModalDialog } from './ModalDialog';
@@ -41,6 +43,14 @@ interface SettingsViewProps {
   onUserUpdated?: (user: User) => void;
   onClose: () => void;
 }
+
+const DDP_HOST_KIND_LABEL: Record<DdpHostKind, string> = {
+  lan: 'LAN IP',
+  mesh: 'Mesh IP',
+  loopback: 'Loopback',
+  remote: 'Remote',
+  auto: 'auto',
+};
 
 export function SettingsView({
   user,
@@ -387,7 +397,7 @@ export function SettingsView({
               {localWorker
                 ? `Registered as ${localWorker.worker_name} · DDP IP ${
                     localWorker.advertised_host ?? 'auto'
-                  }`
+                  } (${DDP_HOST_KIND_LABEL[describeDdpHostKind(localWorker.advertised_host)]})`
                 : canLaunchLocally
                   ? 'Start the background GPU daemon using your signed-in session.'
                   : 'Run worker/agent.py manually on headless Linux GPU hosts.'}

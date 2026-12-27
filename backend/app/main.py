@@ -128,7 +128,8 @@ def create_app() -> FastAPI:
     @app.middleware("http")
     async def bind_request_s3_origin(request: Request, call_next):
         forwarded_host = request.headers.get("x-forwarded-host") or request.headers.get("host")
-        token = set_request_s3_origin(request.url.scheme, forwarded_host)
+        forwarded_proto = (request.headers.get("x-forwarded-proto") or request.url.scheme).split(",")[0].strip().lower()
+        token = set_request_s3_origin(forwarded_proto, forwarded_host)
         try:
             return await call_next(request)
         finally:

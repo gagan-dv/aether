@@ -18,8 +18,10 @@ import {
 } from '../sync/serverConnectionStore';
 import { getErrorMessage } from '../utils/errors';
 import {
+  inferConnectionMode,
   normalizeApiBaseUrl,
   tryNormalizeApiBaseUrl,
+  type ConnectionMode,
 } from '../utils/serverUrl';
 import type { LanDiscoveredServer } from '../vite-env';
 
@@ -42,6 +44,9 @@ export function ServerUrlControl({
   onSwitchServerUrl,
 }: ServerUrlControlProps) {
   const { savedUrl, healthResult, discoveredServers } = useServerConnection();
+  const [connectionMode, setConnectionMode] = useState<ConnectionMode>(() =>
+    inferConnectionMode(savedUrl),
+  );
   const [serverInput, setServerInput] = useState(savedUrl);
   const [urlError, setUrlError] = useState<string | null>(null);
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
@@ -104,9 +109,19 @@ export function ServerUrlControl({
   }, []);
 
   useEffect(() => {
-    if (!hasLanDiscovery) return;
+    if (!hasLanDiscovery || connectionMode !== 'lan') return;
     void runLanScan();
+    // Triggered on mount when defaulting to LAN; manual mode switches invoke runLanScan directly.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasLanDiscovery, runLanScan]);
+
+  function handleSelectMode(nextMode: ConnectionMode) {
+    if (nextMode === connectionMode) return;
+    setConnectionMode(nextMode);
+    if (nextMode === 'lan' && hasLanDiscovery) {
+      void runLanScan();
+    }
+  }
 
   async function handleSelectLanServer(item: LanDiscoveredServer) {
     if (controlsDisabled) return;
@@ -117,22 +132,45 @@ export function ServerUrlControl({
     setServerInput(item.url);
 
     setIsTesting(true);
+    let ok = false;
     try {
       const result = await testServerHealth(item.url);
       if (!mountedRef.current || seq !== probeSeqRef.current) return;
       setServerHealthResult(result);
-      if (!onSwitchServerUrl && result.ok) {
-        try {
-          saveServerUrl(item.url);
-          setSaveFeedback('Connected');
-        } catch {
-          // Keep selected input even if storage is unavailable.
-        }
-      }
+      ok = result.ok;
     } finally {
       if (mountedRef.current && seq === probeSeqRef.current) {
         setIsTesting(false);
       }
+    }
+
+    if (!ok || !mountedRef.current || seq !== probeSeqRef.current) {
+      return;
+    }
+
+    if (onSwitchServerUrl) {
+      if (item.url !== savedUrl) {
+        setIsSaving(true);
+        try {
+          await onSwitchServerUrl(item.url);
+        } catch (error) {
+          if (mountedRef.current) {
+            setUrlError(getErrorMessage(error, 'Unable to switch server URL.'));
+          }
+        } finally {
+          if (mountedRef.current) {
+            setIsSaving(false);
+          }
+        }
+      }
+      return;
+    }
+
+    try {
+      saveServerUrl(item.url);
+      setSaveFeedback('Connected');
+    } catch {
+      // Keep selected input even if storage is unavailable.
     }
   }
 
@@ -244,11 +282,52 @@ export function ServerUrlControl({
     </span>
   ) : null;
 
+  const modeToggle = (
+    <div
+      className="mode-segmented-toggle connection-mode-toggle"
+      role="tablist"
+      aria-label="Connection mode"
+    >
+      <button
+        type="button"
+        role="tab"
+        aria-selected={connectionMode === 'lan'}
+        className={`mode-segment-btn${connectionMode === 'lan' ? ' is-active' : ''}`}
+        disabled={controlsDisabled}
+        onClick={() => handleSelectMode('lan')}
+      >
+        Same Wi-Fi / LAN
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={connectionMode === 'remote'}
+        className={`mode-segment-btn${connectionMode === 'remote' ? ' is-active' : ''}`}
+        disabled={controlsDisabled}
+        onClick={() => handleSelectMode('remote')}
+      >
+        Different Wi-Fi / Remote
+      </button>
+    </div>
+  );
+
+  const modeHint = (
+    <p className="connection-mode-hint">
+      {connectionMode === 'lan'
+        ? 'Allow ports 8000/9000/29500-29699 and avoid campus Wi-Fi client isolation.'
+        : 'Single-GPU jobs work over the Internet; multi-node DDP requires Tailscale/Headscale.'}
+    </p>
+  );
+
   const urlInput = (
     <input
       id={inputId}
       type="url"
-      placeholder="http://100.x.y.z:8000"
+      placeholder={
+        connectionMode === 'lan'
+          ? 'http://192.168.1.x:8000'
+          : 'https://api.example.com or http://100.x.y.z:8000'
+      }
       value={serverInput}
       disabled={controlsDisabled}
       onChange={(e) => {
@@ -263,7 +342,7 @@ export function ServerUrlControl({
   );
 
   const discoveryRow =
-    hasLanDiscovery || discoveredServers.length > 0 ? (
+    connectionMode === 'lan' && (hasLanDiscovery || discoveredServers.length > 0) ? (
       <div className="lan-discovery-row">
         {discoveredServers.map((item) => (
           <button
@@ -308,8 +387,10 @@ export function ServerUrlControl({
           {statusPill}
         </div>
 
+        {modeToggle}
         {urlInput}
         {discoveryRow}
+        {modeHint}
 
         {urlError ? (
           <div className="field-error" role="alert">
@@ -373,6 +454,8 @@ export function ServerUrlControl({
         onSubmit={(e) => void handleSave(e)}
         noValidate
       >
+        {modeToggle}
+
         <div className="field-group">
           <label className="field-label" htmlFor={inputId}>
             Server URL
@@ -381,6 +464,7 @@ export function ServerUrlControl({
         </div>
 
         {discoveryRow}
+        {modeHint}
 
         {urlError ? (
           <div className="form-alert" role="alert">

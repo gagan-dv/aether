@@ -2183,3 +2183,94 @@ async def test_sweeper_rechecks_staleness_and_kill_switch_finalizes_unstarted_si
         from app.services.storage_service import StorageService
 
         StorageService.from_settings().delete_prefix(f"jobs/{job_id}/")
+
+
+@pytest.mark.asyncio
+async def test_timeout_seconds_validation_and_heartbeat_orphan_claim_grace(
+    client: httpx.AsyncClient,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    import json
+    from sqlalchemy import select
+    from app.models.job_worker import JobWorker
+    from app.services.storage_service import StorageService
+
+    sender = await register_user(client, "Sender Timeout", "sender-to@aether.dev")
+    provider = await register_user(client, "Provider Timeout", "prov-to@aether.dev")
+    sender_h = auth_headers(sender["token"])
+    prov_h = auth_headers(provider["token"])
+    wid = await _register_worker(client, prov_h, worker_name="prov-to-gpu")
+    await _become_friends(client, sender_h, provider["aether_id"], prov_h)
+
+    zip_bytes, zip_sha = _build_zip_bytes({"train.py": "print('ok')\n"})
+    base_payload = {
+        "job_name": "timeout-check",
+        "target_worker_id": wid,
+        "training_mode": "single",
+        "entry_file": "train.py",
+        "archive_filename": "to.zip",
+        "archive_sha256": zip_sha,
+        "archive_size_bytes": len(zip_bytes),
+    }
+
+    for bad_timeout in ("60", True, 0, -1):
+        resp = await client.post(
+            "/api/v1/jobs",
+            json={**base_payload, "configuration": {"timeout_seconds": bad_timeout}},
+            headers=sender_h,
+        )
+        assert resp.status_code == 422, f"Expected 422 for {bad_timeout!r}, got {resp.status_code}: {resp.text}"
+
+    for raw_token in ("NaN", "Infinity"):
+        raw_body = json.dumps(base_payload)[:-1] + f', "configuration": {{"timeout_seconds": {raw_token}}}}}'
+        resp = await client.post(
+            "/api/v1/jobs",
+            content=raw_body,
+            headers={**sender_h, "Content-Type": "application/json"},
+        )
+        assert resp.status_code == 422, f"Expected 422 for {raw_token}, got {resp.status_code}: {resp.text}"
+
+    created = (
+        await client.post(
+            "/api/v1/jobs",
+            json={**base_payload, "configuration": {"timeout_seconds": 30}},
+            headers=sender_h,
+        )
+    ).json()
+    job_id = created["job"]["job_id"]
+    try:
+        assert httpx.put(created["upload_url"], content=zip_bytes, timeout=10.0).status_code in {200, 204}
+        assert (await client.post(f"/api/v1/jobs/{job_id}/upload-complete", headers=sender_h)).status_code == 200
+        assert (await client.post(f"/api/v1/jobs/{job_id}/respond", json={"decision": "approved"}, headers=prov_h)).status_code == 200
+        assert (await client.post(f"/api/v1/workers/{wid}/jobs/claim", headers=prov_h)).json()["job"]["status"] == "running"
+
+        # Inside 30s grace window: heartbeat reporting active_job_id=None MUST NOT reconcile freshly claimed job.
+        hb_fresh = await client.post(
+            f"/api/v1/workers/{wid}/heartbeat",
+            json={"gpu_devices": [], "status": "online", "active_job_id": None},
+            headers=prov_h,
+        )
+        assert hb_fresh.status_code == 200
+        assert (await client.get(f"/api/v1/jobs/{job_id}", headers=sender_h)).json()["status"] == "running"
+
+        # Past 30s grace window: heartbeat reporting active_job_id=None reconciles orphaned running claim.
+        async with db_session_factory() as db:
+            jw = await db.scalar(
+                select(JobWorker).where(
+                    JobWorker.job_id == UUID(job_id),
+                    JobWorker.worker_id == UUID(wid),
+                )
+            )
+            assert jw is not None
+            jw.started_at = datetime.now(UTC) - timedelta(seconds=60)
+            await db.commit()
+
+        hb_stale = await client.post(
+            f"/api/v1/workers/{wid}/heartbeat",
+            json={"gpu_devices": [], "status": "online", "active_job_id": None},
+            headers=prov_h,
+        )
+        assert hb_stale.status_code == 200
+        assert (await client.get(f"/api/v1/jobs/{job_id}", headers=sender_h)).json()["status"] == "failed"
+    finally:
+        StorageService.from_settings().delete_prefix(f"jobs/{job_id}/")

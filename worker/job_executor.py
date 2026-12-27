@@ -384,12 +384,11 @@ def execute_claimed_job(
     """Download input archive, run ContainerJobRunner (single owner for extract/scan/cleanup), upload outputs."""
     job_id = claimed.job_id
     stage_root: Path | None = None
-    events: JobEventStream | None = None
-    active_api: WorkerControlPlaneClient | None = None
     state = _ExecutionState()
 
     def _finalize(
         api: WorkerControlPlaneClient,
+        events: JobEventStream,
         *,
         status: str,
         error_message: str | None,
@@ -400,8 +399,10 @@ def execute_claimed_job(
         if state.completed_reported:
             return
         state.completed_reported = True
-        if events is not None:
+        try:
             events.stop_and_drain(api, join_timeout=join_timeout)
+        except Exception as drain_exc:  # noqa: BLE001
+            logger.warning("Event drain failed during finalize for job %s: %s", job_id, drain_exc)
         api.complete_job(
             job_id,
             worker_id=worker_id,
@@ -434,178 +435,184 @@ def execute_claimed_job(
             WorkerControlPlaneClient(api_url=api_url, token_mgr=token_mgr, timeout=30.0) as api,
             httpx.Client(timeout=120.0, follow_redirects=True) as s3_client,
         ):
-            active_api = api
             events.start()
-            dl_status, state.t_download, dl_err = _download_verified_stage_file(
-                claimed.input_download_url,
-                claimed.input_sha256,
-                archive_path,
-                label="Input archive",
-                controller=controller,
-                shutdown_event=shutdown_event,
-                events=events,
-                s3_client=s3_client,
-            )
-            if dl_status != "ok":
-                _finalize(api, status="stopped" if dl_status == "cancelled" else "failed", error_message=dl_err)
-                return
-
-            if controller.remote_stop_event.is_set() or shutdown_event.is_set():
-                _finalize(api, status="stopped", error_message="Job stopped before container execution.")
-                return
-
-            resume_path: Path | None = None
-            if claimed.resume_download_url and claimed.resume_sha256:
-                resume_dir = stage_root / "resume"
-                resume_dir.mkdir(parents=True, exist_ok=True)
-                resume_path = resume_dir / claimed.resume_filename
-                resume_status, _resume_elapsed, resume_err = _download_verified_stage_file(
-                    claimed.resume_download_url,
-                    claimed.resume_sha256,
-                    resume_path,
-                    label="Resume checkpoint",
+            try:
+                dl_status, state.t_download, dl_err = _download_verified_stage_file(
+                    claimed.input_download_url,
+                    claimed.input_sha256,
+                    archive_path,
+                    label="Input archive",
                     controller=controller,
                     shutdown_event=shutdown_event,
                     events=events,
                     s3_client=s3_client,
                 )
-                if resume_status != "ok":
-                    _finalize(
-                        api,
-                        status="stopped" if resume_status == "cancelled" else "failed",
-                        error_message=resume_err,
-                    )
+                if dl_status != "ok":
+                    _finalize(api, events, status="stopped" if dl_status == "cancelled" else "failed", error_message=dl_err)
                     return
-                os.chmod(resume_path, 0o644)
-                events.enqueue("setup", f"Downloaded resume checkpoint '{claimed.resume_filename}'.")
 
-            try:
-                runner = ContainerJobRunner(config=runner_config, gpu_probe=gpu_probe)
-                controller.set_runner(runner, job_id=job_id)
                 if controller.remote_stop_event.is_set() or shutdown_event.is_set():
-                    _finalize(api, status="stopped", error_message="Job stopped before container execution.")
+                    _finalize(api, events, status="stopped", error_message="Job stopped before container execution.")
                     return
-                run_result = runner.run(
-                    JobRunConfig(
-                        job_id=job_id,
-                        entry_file=claimed.entry_file,
-                        archive_path=archive_path,
-                        output_dir=output_dir,
-                        min_vram_mb=claimed.min_vram_mb,
-                        timeout_seconds=claimed.timeout_seconds,
-                        run_safety_scan=True,
-                        worker_id=worker_id,
-                        requirements_file=claimed.requirements_file,
-                        training_mode=claimed.training_mode,
-                        worker_rank=claimed.worker_rank,
-                        world_size=claimed.world_size,
-                        master_addr=claimed.master_addr,
-                        master_port=claimed.master_port,
-                        ddp_backend=claimed.ddp_backend,
-                        ddp_interface=ddp_interface,
-                        advertise_host=advertised_host,
-                        resume_file=resume_path,
-                    ),
-                    on_log=lambda line: events.enqueue("log", line),
-                    on_setup_log=lambda line: events.enqueue("setup", line),
-                    stop_event=controller.remote_stop_event,
-                )
-            except SafetyViolationError as exc:
-                for violation in exc.scan_result.violations[:25]:
-                    events.enqueue(
-                        "preflight_failed",
-                        f"{violation.file_path}:{violation.line} [{violation.rule}] {violation.message}",
-                    )
-                _finalize(
-                    api,
-                    status="failed",
-                    error_message=f"Pre-flight AST check flagged {len(exc.scan_result.violations)} violation(s).",
-                )
-                return
-            except RequirementsValidationError as exc:
-                events.enqueue("preflight_failed", f"Invalid requirements file rejected: {exc}")
-                _finalize(api, status="stopped" if controller.remote_stop_event.is_set() else "failed", error_message=str(exc))
-                return
-            except (
-                UnsafeArchiveError,
-                zipfile.BadZipFile,
-                tarfile.TarError,
-                EOFError,
-                zlib.error,
-                RecursionError,
-            ) as exc:
-                events.enqueue("preflight_failed", f"Invalid or unsafe archive rejected: {exc}")
-                _finalize(api, status="stopped" if controller.remote_stop_event.is_set() else "failed", error_message=str(exc))
-                return
-            except (RunnerError, InsufficientVramError, GpuProbeError, DockerException, OSError) as exc:
-                events.enqueue("runner_error", str(exc))
-                _finalize(api, status="stopped" if controller.remote_stop_event.is_set() else "failed", error_message=str(exc))
-                return
-            finally:
-                controller.set_runner(None, job_id=job_id)
 
-            state.t_setup = run_result.timings.t_setup
-            state.t_train = run_result.timings.t_train
-            is_rank0_uploader = (claimed.training_mode != "distributed") or (claimed.worker_rank == 0)
-
-            if controller.remote_stop_event.is_set() or run_result.status == "cancelled":
-                final_status, final_error = "stopped", "Job cancelled by kill-switch."
-            elif run_result.status == "completed":
-                if not is_rank0_uploader:
-                    final_status, final_error = "completed", None
-                else:
-                    state.uploaded_artifacts, state.t_upload, upload_err = _upload_completed_outputs(
-                        api,
-                        s3_client,
-                        run_result.artifacts,
-                        job_id=job_id,
-                        worker_id=worker_id,
-                        output_dir=output_dir,
+                resume_path: Path | None = None
+                if claimed.resume_download_url and claimed.resume_sha256:
+                    resume_dir = stage_root / "resume"
+                    resume_dir.mkdir(parents=True, exist_ok=True)
+                    resume_path = resume_dir / claimed.resume_filename
+                    resume_status, _resume_elapsed, resume_err = _download_verified_stage_file(
+                        claimed.resume_download_url,
+                        claimed.resume_sha256,
+                        resume_path,
+                        label="Resume checkpoint",
                         controller=controller,
                         shutdown_event=shutdown_event,
                         events=events,
+                        s3_client=s3_client,
                     )
-                    if upload_err is not None:
-                        final_status, final_error = "failed", upload_err
-                    elif controller.remote_stop_event.is_set() or shutdown_event.is_set():
-                        final_status, final_error = "stopped", "Job cancelled during output upload."
-                    else:
-                        final_status, final_error = "completed", None
-            else:
-                final_status, final_error = "failed", run_result.error_message
-                if is_rank0_uploader and run_result.checkpoint_artifacts:
-                    state.uploaded_artifacts, state.t_upload = _preserve_failure_checkpoints(
-                        api,
-                        s3_client,
-                        run_result.checkpoint_artifacts,
-                        job_id=job_id,
-                        worker_id=worker_id,
-                        output_dir=output_dir,
-                        events=events,
-                    )
+                    if resume_status != "ok":
+                        _finalize(
+                            api,
+                            events,
+                            status="stopped" if resume_status == "cancelled" else "failed",
+                            error_message=resume_err,
+                        )
+                        return
+                    os.chmod(resume_path, 0o644)
+                    events.enqueue("setup", f"Downloaded resume checkpoint '{claimed.resume_filename}'.")
 
-            uploaded_to_report = (
-                state.uploaded_artifacts
-                if final_status == "completed"
-                else [a for a in state.uploaded_artifacts if a["artifact_type"] == "checkpoint"]
-            )
-            _finalize(
-                api,
-                status=final_status,
-                error_message=final_error,
-                oom=run_result.cuda_oom_detected,
-                artifacts=uploaded_to_report,
-                join_timeout=5.0,
-            )
-            logger.info("Finished job %s with status=%s", job_id, final_status)
+                try:
+                    runner = ContainerJobRunner(config=runner_config, gpu_probe=gpu_probe)
+                    controller.set_runner(runner, job_id=job_id)
+                    if controller.remote_stop_event.is_set() or shutdown_event.is_set():
+                        _finalize(api, events, status="stopped", error_message="Job stopped before container execution.")
+                        return
+                    run_result = runner.run(
+                        JobRunConfig(
+                            job_id=job_id,
+                            entry_file=claimed.entry_file,
+                            archive_path=archive_path,
+                            output_dir=output_dir,
+                            min_vram_mb=claimed.min_vram_mb,
+                            timeout_seconds=claimed.timeout_seconds,
+                            run_safety_scan=True,
+                            worker_id=worker_id,
+                            requirements_file=claimed.requirements_file,
+                            training_mode=claimed.training_mode,
+                            worker_rank=claimed.worker_rank,
+                            world_size=claimed.world_size,
+                            master_addr=claimed.master_addr,
+                            master_port=claimed.master_port,
+                            ddp_backend=claimed.ddp_backend,
+                            ddp_interface=ddp_interface,
+                            advertise_host=advertised_host,
+                            resume_file=resume_path,
+                        ),
+                        on_log=lambda line: events.enqueue("log", line),
+                        on_setup_log=lambda line: events.enqueue("setup", line),
+                        stop_event=controller.remote_stop_event,
+                    )
+                except SafetyViolationError as exc:
+                    for violation in exc.scan_result.violations[:25]:
+                        events.enqueue(
+                            "preflight_failed",
+                            f"{violation.file_path}:{violation.line} [{violation.rule}] {violation.message}",
+                        )
+                    _finalize(
+                        api,
+                        events,
+                        status="failed",
+                        error_message=f"Pre-flight AST check flagged {len(exc.scan_result.violations)} violation(s).",
+                    )
+                    return
+                except RequirementsValidationError as exc:
+                    events.enqueue("preflight_failed", f"Invalid requirements file rejected: {exc}")
+                    _finalize(api, events, status="stopped" if controller.remote_stop_event.is_set() else "failed", error_message=str(exc))
+                    return
+                except (
+                    UnsafeArchiveError,
+                    zipfile.BadZipFile,
+                    tarfile.TarError,
+                    EOFError,
+                    zlib.error,
+                    RecursionError,
+                ) as exc:
+                    events.enqueue("preflight_failed", f"Invalid or unsafe archive rejected: {exc}")
+                    _finalize(api, events, status="stopped" if controller.remote_stop_event.is_set() else "failed", error_message=str(exc))
+                    return
+                except (RunnerError, InsufficientVramError, GpuProbeError, DockerException, OSError) as exc:
+                    events.enqueue("runner_error", str(exc))
+                    _finalize(api, events, status="stopped" if controller.remote_stop_event.is_set() else "failed", error_message=str(exc))
+                    return
+                finally:
+                    controller.set_runner(None, job_id=job_id)
+
+                state.t_setup = run_result.timings.t_setup
+                state.t_train = run_result.timings.t_train
+                is_rank0_uploader = (claimed.training_mode != "distributed") or (claimed.worker_rank == 0)
+
+                if controller.remote_stop_event.is_set() or run_result.status == "cancelled":
+                    final_status, final_error = "stopped", "Job cancelled by kill-switch."
+                elif run_result.status == "completed":
+                    if not is_rank0_uploader:
+                        final_status, final_error = "completed", None
+                    else:
+                        state.uploaded_artifacts, state.t_upload, upload_err = _upload_completed_outputs(
+                            api,
+                            s3_client,
+                            run_result.artifacts,
+                            job_id=job_id,
+                            worker_id=worker_id,
+                            output_dir=output_dir,
+                            controller=controller,
+                            shutdown_event=shutdown_event,
+                            events=events,
+                        )
+                        if upload_err is not None:
+                            final_status, final_error = "failed", upload_err
+                        elif controller.remote_stop_event.is_set() or shutdown_event.is_set():
+                            final_status, final_error = "stopped", "Job cancelled during output upload."
+                        else:
+                            final_status, final_error = "completed", None
+                else:
+                    final_status, final_error = "failed", run_result.error_message
+                    if is_rank0_uploader and run_result.checkpoint_artifacts:
+                        state.uploaded_artifacts, state.t_upload = _preserve_failure_checkpoints(
+                            api,
+                            s3_client,
+                            run_result.checkpoint_artifacts,
+                            job_id=job_id,
+                            worker_id=worker_id,
+                            output_dir=output_dir,
+                            events=events,
+                        )
+
+                uploaded_to_report = (
+                    state.uploaded_artifacts
+                    if final_status == "completed"
+                    else [a for a in state.uploaded_artifacts if a["artifact_type"] == "checkpoint"]
+                )
+                _finalize(
+                    api,
+                    events,
+                    status=final_status,
+                    error_message=final_error,
+                    oom=run_result.cuda_oom_detected,
+                    artifacts=uploaded_to_report,
+                    join_timeout=5.0,
+                )
+                logger.info("Finished job %s with status=%s", job_id, final_status)
+            except Exception as exc:
+                logger.exception("Unexpected error executing job %s: %s", job_id, exc)
+                events.enqueue("runner_error", f"Worker unexpected error: {exc}")
+                _finalize(api, events, status="stopped" if controller.remote_stop_event.is_set() else "failed", error_message=str(exc))
+            finally:
+                try:
+                    events.stop_and_drain(api, join_timeout=2.0)
+                except Exception as drain_exc:  # noqa: BLE001
+                    logger.warning("Event drain failed during cleanup for job %s: %s", job_id, drain_exc)
     except Exception as exc:
-        logger.exception("Unexpected error executing job %s: %s", job_id, exc)
-        if events is not None:
-            events.enqueue("runner_error", f"Worker unexpected error: {exc}")
-        if active_api is not None:
-            _finalize(active_api, status="stopped" if controller.remote_stop_event.is_set() else "failed", error_message=str(exc))
+        logger.exception("Unexpected error setting up execution for job %s: %s", job_id, exc)
     finally:
-        if events is not None and active_api is not None:
-            events.stop_and_drain(active_api, join_timeout=2.0)
         controller.finish_job(job_id)
         remove_tree_safe(stage_root, image=runner_config.image, user=runner_config.user)

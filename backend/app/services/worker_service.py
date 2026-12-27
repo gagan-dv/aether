@@ -336,6 +336,13 @@ async def record_worker_heartbeat(
                 now=now,
                 reason="Worker disconnected cleanly while job execution was incomplete.",
             )
+        elif payload.status == "online" and "active_job_id" in payload.model_fields_set:
+            await tx.reconcile_orphaned_claims(
+                worker,
+                active_job_id=payload.active_job_id,
+                now=now,
+                grace_seconds=30,
+            )
         cancelling_rows = list(
             (
                 await db.scalars(
