@@ -4,6 +4,11 @@ import { fileURLToPath } from 'node:url';
 import { app, BrowserWindow, ipcMain } from 'electron';
 import { scanLanControlPlanes } from './lanDiscovery.js';
 import {
+  WorkerSetupRunner,
+  createNodeSetupHostAdapter,
+  type SetupRunOptions,
+} from './setupRunner.js';
+import {
   ManagedWorkerController,
   createNodeWorkerHostAdapter,
   type WorkerStartOptions,
@@ -17,7 +22,16 @@ const workerController = new ManagedWorkerController(
     fallbackDir: __dirname,
   }),
 );
+const setupRunner = new WorkerSetupRunner(
+  createNodeSetupHostAdapter({
+    isPackaged: app.isPackaged,
+    getAppPath: () => app.getAppPath(),
+    resourcesPath: process.resourcesPath,
+    fallbackDir: __dirname,
+  }),
+);
 let isQuittingAfterCleanup = false;
+let setupUnsubscribe: (() => void) | null = null;
 
 function registerIpcHandlers(): void {
   ipcMain.handle('aether:worker:start', (_event, options: WorkerStartOptions) =>
@@ -26,6 +40,11 @@ function registerIpcHandlers(): void {
   ipcMain.handle('aether:worker:stop', () => workerController.stop());
   ipcMain.handle('aether:worker:status', () => workerController.getStatus());
   ipcMain.handle('aether:discovery:scan', () => scanLanControlPlanes());
+  ipcMain.handle('aether:setup:start', (_event, options?: SetupRunOptions) =>
+    setupRunner.start(options),
+  );
+  ipcMain.handle('aether:setup:cancel', () => setupRunner.cancel());
+  ipcMain.handle('aether:setup:status', () => setupRunner.getStatus());
 }
 
 function createMainWindow(): void {
@@ -55,7 +74,18 @@ function createMainWindow(): void {
 
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (event, targetUrl) => {
-    const devUrl = app.isPackaged ? undefined : process.env.VITE_DEV_SERVER_URL;
+    setupUnsubscribe?.();
+  setupUnsubscribe = setupRunner.onProgress((status) => {
+    if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+      win.webContents.send('aether:setup:progress', status);
+    }
+  });
+  win.on('closed', () => {
+    setupUnsubscribe?.();
+    setupUnsubscribe = null;
+  });
+
+  const devUrl = app.isPackaged ? undefined : process.env.VITE_DEV_SERVER_URL;
     const isDevTarget = devUrl ? targetUrl.startsWith(devUrl) : false;
     const isLocalFile = targetUrl.startsWith('file://');
     if (!isDevTarget && !isLocalFile) {
@@ -71,6 +101,17 @@ function createMainWindow(): void {
       item.setSavePath(path.join(downloadDirOverride, safeName));
     });
   }
+
+  setupUnsubscribe?.();
+  setupUnsubscribe = setupRunner.onProgress((status) => {
+    if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+      win.webContents.send('aether:setup:progress', status);
+    }
+  });
+  win.on('closed', () => {
+    setupUnsubscribe?.();
+    setupUnsubscribe = null;
+  });
 
   const devUrl = app.isPackaged ? undefined : process.env.VITE_DEV_SERVER_URL;
   if (devUrl) {
@@ -95,10 +136,16 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', (event) => {
-  if (!isQuittingAfterCleanup && workerController.hasActiveProcess()) {
+  if (
+    !isQuittingAfterCleanup &&
+    (workerController.hasActiveProcess() || setupRunner.hasActiveProcess())
+  ) {
     event.preventDefault();
     isQuittingAfterCleanup = true;
-    void workerController.stop().finally(() => {
+    void Promise.allSettled([
+      workerController.stop(),
+      setupRunner.cancel(),
+    ]).finally(() => {
       app.quit();
     });
   }

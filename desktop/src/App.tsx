@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { HomeView } from './components/HomeView';
 import { JobsView } from './components/JobsView';
 import { LoginView } from './components/LoginView';
@@ -10,7 +10,7 @@ import { setUnauthorizedHandler } from './services/apiClient';
 import { authAndPeersApi } from './services/authAndPeersApi';
 import { getApiBaseUrl } from './services/config';
 import type { ActiveNavId, AppScreen, AuthResponse, User } from './types/aether';
-import type { ManagedWorkerStatus } from './vite-env';
+import type { GpuSetupStatus, ManagedWorkerStatus } from './vite-env';
 
 const WORKER_STATUS_POLL_MS = 3000;
 
@@ -24,6 +24,10 @@ interface AuthenticatedShellProps {
   workerActionBusy: boolean;
   onStartManagedWorker?: () => Promise<void>;
   onStopManagedWorker?: () => Promise<void>;
+  gpuSetupStatus: GpuSetupStatus | null;
+  gpuSetupBusy: boolean;
+  onRunGpuSetup?: () => Promise<void>;
+  onCancelGpuSetup?: () => Promise<void>;
   requestedJobId: string | null;
   preselectedWorkerId: string | null;
   openSubmitOnMount: boolean;
@@ -43,6 +47,10 @@ function AuthenticatedShell({
   workerActionBusy,
   onStartManagedWorker,
   onStopManagedWorker,
+  gpuSetupStatus,
+  gpuSetupBusy,
+  onRunGpuSetup,
+  onCancelGpuSetup,
   requestedJobId,
   preselectedWorkerId,
   openSubmitOnMount,
@@ -99,6 +107,10 @@ function AuthenticatedShell({
               workerActionBusy={workerActionBusy}
               onStartManagedWorker={onStartManagedWorker}
               onStopManagedWorker={handleStop}
+              gpuSetupStatus={gpuSetupStatus}
+              gpuSetupBusy={gpuSetupBusy}
+              onRunGpuSetup={onRunGpuSetup}
+              onCancelGpuSetup={onCancelGpuSetup}
               onSelectJob={onOpenJob}
               onNewJob={() => onOpenNewJob(null)}
               onSubmitJobToWorker={(workerId) => onOpenNewJob(workerId)}
@@ -118,6 +130,9 @@ export function App() {
   const [managedWorkerStatus, setManagedWorkerStatus] =
     useState<ManagedWorkerStatus | null>(null);
   const [workerActionBusy, setWorkerActionBusy] = useState(false);
+  const [gpuSetupStatus, setGpuSetupStatus] = useState<GpuSetupStatus | null>(null);
+  const [gpuSetupBusy, setGpuSetupBusy] = useState(false);
+  const lastSetupStateRef = useRef<GpuSetupStatus['state']>('idle');
   const [isHydrating, setIsHydrating] = useState(true);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
   const [requestedJobId, setRequestedJobId] = useState<string | null>(null);
@@ -183,6 +198,56 @@ export function App() {
   );
   const hasDesktopWorkerBridge =
     typeof window !== 'undefined' && Boolean(window.aetherWorker);
+  const hasDesktopSetupBridge =
+    typeof window !== 'undefined' && Boolean(window.aetherSetup);
+
+  const handleRunGpuSetup = useCallback(async () => {
+    const startSetup = window.aetherSetup?.start;
+    if (!startSetup || gpuSetupBusy) {
+      return;
+    }
+    setGpuSetupBusy(true);
+    try {
+      const next = await startSetup({ checkOnly: false });
+      setGpuSetupStatus(next);
+    } finally {
+      setGpuSetupBusy(false);
+    }
+  }, [gpuSetupBusy]);
+
+  const handleCancelGpuSetup = useCallback(async () => {
+    const cancelSetup = window.aetherSetup?.cancel;
+    if (!cancelSetup) {
+      return;
+    }
+    const next = await cancelSetup();
+    setGpuSetupStatus(next);
+  }, []);
+
+  useEffect(() => {
+    const setupBridge = window.aetherSetup;
+    if (!setupBridge) {
+      return;
+    }
+    void setupBridge.status().then((initial) => {
+      lastSetupStateRef.current = initial.state;
+      setGpuSetupStatus(initial);
+    }).catch(() => undefined);
+
+    return setupBridge.onProgress((next) => {
+      const prev = lastSetupStateRef.current;
+      lastSetupStateRef.current = next.state;
+      setGpuSetupStatus(next);
+      if (
+        prev === 'running' &&
+        next.state === 'completed' &&
+        !next.checkOnly &&
+        !next.noGpuDetected
+      ) {
+        void handleStartManagedWorker();
+      }
+    });
+  }, [handleStartManagedWorker]);
 
   useEffect(() => {
     void syncManagedWorkerStatus();
@@ -295,6 +360,12 @@ export function App() {
           }
           onStopManagedWorker={
             hasDesktopWorkerBridge ? handleStopManagedWorker : undefined
+          }
+          gpuSetupStatus={gpuSetupStatus}
+          gpuSetupBusy={gpuSetupBusy}
+          onRunGpuSetup={hasDesktopSetupBridge ? handleRunGpuSetup : undefined}
+          onCancelGpuSetup={
+            hasDesktopSetupBridge ? handleCancelGpuSetup : undefined
           }
           requestedJobId={requestedJobId}
           preselectedWorkerId={preselectedWorkerId}

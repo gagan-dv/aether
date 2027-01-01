@@ -1,4 +1,4 @@
-import { Loader2, Play, Plus, Square } from 'lucide-react';
+import { Loader2, Play, Plus, ShieldCheck, Square } from 'lucide-react';
 import type { LocalGpuTelemetry } from '../types/aether';
 import { deriveLocalGpuMetrics } from '../utils/format';
 import { trackCardSpotlight } from '../utils/spotlight';
@@ -12,6 +12,9 @@ interface LocalNodeStripProps {
   workerActionBusy: boolean;
   onStartManagedWorker?: () => Promise<void>;
   onStopManagedWorker?: () => Promise<void>;
+  canSetupGpu?: boolean;
+  setupBusy?: boolean;
+  onEnableGpuSetup?: () => void;
   onNewJob: () => void;
 }
 
@@ -27,10 +30,17 @@ export function LocalNodeStrip({
   workerActionBusy,
   onStartManagedWorker,
   onStopManagedWorker,
+  canSetupGpu = false,
+  setupBusy = false,
+  onEnableGpuSetup,
   onNewJob,
 }: LocalNodeStripProps) {
   const metrics = deriveLocalGpuMetrics(telemetry);
-  const actionLabel = metrics.isSharingEnabled ? 'Disable GPU Sharing' : 'Enable GPU Sharing';
+  const actionLabel = metrics.hasWorker
+    ? metrics.isSharingEnabled
+      ? 'Disable GPU Sharing'
+      : 'Enable GPU Sharing'
+    : 'GPU sharing toggle (worker required)';
   const sharingText = metrics.isSharingEnabled ? 'Enabled' : 'Paused';
   const accessibleSharingState =
     metrics.isOffline && metrics.hasWorker
@@ -98,6 +108,22 @@ export function LocalNodeStrip({
       </div>
 
       <div className="local-node-actions">
+        {canSetupGpu && !isManagedRunning && !metrics.hasWorker ? (
+          <button
+            type="button"
+            className="btn-secondary strip-worker-btn"
+            disabled={setupBusy || workerActionBusy}
+            onClick={onEnableGpuSetup}
+          >
+            {setupBusy ? (
+              <Loader2 size={13} className="spin" aria-hidden="true" />
+            ) : (
+              <ShieldCheck size={13} strokeWidth={2} aria-hidden="true" />
+            )}
+            <span>Enable GPU Sharing</span>
+          </button>
+        ) : null}
+
         {canControlManagedWorker ? (
           isManagedRunning ? (
             <button

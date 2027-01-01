@@ -19,6 +19,8 @@ import pytest
 import websockets
 
 from agent import WorkerConfig, parse_args, resolve_outbound_ipv4, run_agent
+from config import DEFAULT_LOCAL_TRAINER_IMAGE
+from runner import RunnerConfig
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_DIR = REPO_ROOT / "backend"
@@ -167,6 +169,7 @@ def _setup_friends_and_worker(client: httpx.Client, api_url: str) -> tuple[dict[
         once=False,
         enable_job_execution=True,
         event_flush_interval_seconds=0.25,
+        runner_config=RunnerConfig(image=DEFAULT_LOCAL_TRAINER_IMAGE),
     )
     agent_thread = threading.Thread(target=run_agent, args=(cfg,), kwargs={"external_stop_event": stop_event}, daemon=True)
     agent_thread.start()
@@ -575,6 +578,8 @@ def test_agent_two_worker_ddp_gloo_e2e() -> None:
                 "0.4",
                 "--advertise-host",
                 "127.0.0.1",
+                "--trainer-image",
+                "local",
             ]
         )
         cfg_0.event_flush_interval_seconds = 0.25
@@ -595,6 +600,8 @@ def test_agent_two_worker_ddp_gloo_e2e() -> None:
                 "0.4",
                 "--advertise-host",
                 "127.0.0.1",
+                "--trainer-image",
+                "local",
             ]
         )
         cfg_1.event_flush_interval_seconds = 0.25

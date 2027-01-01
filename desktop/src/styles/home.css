@@ -120,6 +120,120 @@
   flex-shrink: 0;
 }
 
+.gpu-setup-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 16px;
+  flex-shrink: 0;
+}
+
+.gpu-setup-banner.is-error {
+  border-color: var(--signal-crimson-border);
+}
+
+.gpu-setup-banner.is-warn {
+  border-color: var(--signal-amber-border);
+}
+
+.gpu-setup-banner.is-done {
+  border-color: var(--signal-sage-border);
+}
+
+.gpu-setup-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.gpu-setup-heading-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--text-primary);
+}
+
+.gpu-setup-banner.is-error .gpu-setup-heading-group svg {
+  color: var(--signal-crimson-ink);
+}
+
+.gpu-setup-banner.is-warn .gpu-setup-heading-group svg {
+  color: var(--signal-amber-bright);
+}
+
+.gpu-setup-banner.is-done .gpu-setup-heading-group svg {
+  color: var(--signal-sage-bright);
+}
+
+.gpu-setup-heading {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.gpu-setup-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.gpu-setup-pct {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.gpu-setup-action-btn {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+  gap: 5px;
+}
+
+.gpu-setup-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg-recessed);
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+}
+
+.gpu-setup-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--signal-indigo);
+  transition: width 180ms var(--ease-out);
+}
+
+.gpu-setup-fill.is-done {
+  background: var(--signal-sage);
+}
+
+.gpu-setup-fill.is-warn {
+  background: var(--signal-amber);
+}
+
+.gpu-setup-fill.is-error {
+  background: var(--signal-crimson);
+}
+
+.gpu-setup-detail {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
+
+.gpu-setup-banner.is-error .gpu-setup-detail {
+  color: var(--signal-crimson-ink);
+}
+
 .strip-worker-btn,
 .strip-new-job-btn {
   height: 34px;

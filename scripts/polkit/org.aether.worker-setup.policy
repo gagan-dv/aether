@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!--
+  Reference Polkit policy for Aether's Linux GPU worker bootstrap script.
+  Install (optional, for nicer desktop auth prompt wording):
+    sudo install -m 0644 scripts/polkit/org.aether.worker-setup.policy \
+      /usr/share/polkit-1/actions/org.aether.worker-setup.policy
+-->
+<policyconfig>
+  <vendor>Aether</vendor>
+  <vendor_url>https://github.com/gagan-v/Aether</vendor_url>
+
+  <action id="org.aether.worker-setup">
+    <description>Configure Aether GPU worker prerequisites</description>
+    <message>Authentication is required to install Docker, NVIDIA Container Toolkit, and Tailscale prerequisites for Aether GPU sharing.</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/opt/Aether/scripts/setup-worker.sh</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
+  </action>
+</policyconfig>

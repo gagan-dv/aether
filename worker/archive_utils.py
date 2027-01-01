@@ -16,6 +16,8 @@ import docker
 from docker.errors import APIError, DockerException
 from requests.exceptions import RequestException
 
+from config import DEFAULT_TRAINER_IMAGE
+
 if find_spec("shared") is None:
     _repo_root = Path(__file__).resolve().parents[1]
     if (_repo_root / "shared" / "aether_policy.py").is_file() and str(_repo_root) not in sys.path:
@@ -194,7 +196,7 @@ def validate_entry_file(input_dir: Path, entry_file: str) -> str:
 def remove_tree_safe(
     target_dir: Path | None,
     *,
-    image: str = "aether-trainer:latest",
+    image: str = DEFAULT_TRAINER_IMAGE,
     user: str = "10001:10001",
     docker_client: docker.DockerClient | None = None,
 ) -> None:

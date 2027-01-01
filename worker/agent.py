@@ -18,6 +18,7 @@ import httpx
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from api_client import TokenManager, WorkerControlPlaneClient
+from config import DEFAULT_TRAINER_IMAGE, resolve_trainer_image
 from docker_launcher import resolve_interface_for_host
 from gpu_probe import GpuProbeError, GpuProbeResult, probe_gpus
 from job_executor import ActiveJobController, execute_claimed_job
@@ -58,6 +59,7 @@ class WorkerSettings(BaseSettings):
     ddp_interface: str | None = None
     mesh_bin_dir: str | None = None
     mesh_tun: str | None = None
+    trainer_image: str = DEFAULT_TRAINER_IMAGE
     heartbeat_interval_seconds: float = 5.0
 
 
@@ -132,6 +134,11 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
         help="Optional network interface (e.g. tailscale0, wlan0, eth0) for DDP sockets",
     )
     parser.add_argument(
+        "--trainer-image",
+        default=defaults.trainer_image,
+        help="Trainer container image (defaults to GHCR; pass 'local' for aether-trainer:latest)",
+    )
+    parser.add_argument(
         "--interval",
         type=float,
         default=defaults.heartbeat_interval_seconds,
@@ -159,6 +166,7 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
     if ddp_interface is None:
         ddp_interface = resolve_interface_for_host(advertised_host)
 
+    resolved_image = resolve_trainer_image(args.trainer_image)
     return WorkerConfig(
         api_url=normalized_api_url,
         access_token=args.token,
@@ -170,6 +178,7 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
         heartbeat_interval_seconds=max(0.25, float(args.interval)),
         once=bool(args.once),
         enable_job_execution=not bool(args.no_jobs),
+        runner_config=RunnerConfig(image=resolved_image),
         advertised_host=advertised_host,
         advertise_host_auto_detected=auto_detected,
         ddp_interface=ddp_interface,
@@ -450,9 +459,10 @@ def run_agent(
                 mesh_thread.start()
 
             logger.info(
-                "Registered worker=%s (%s) advertised_host=%s ddp_interface=%s with %d GPU(s); sharing_enabled=%s",
+                "Registered worker=%s (%s) trainer_image=%s advertised_host=%s ddp_interface=%s with %d GPU(s); sharing_enabled=%s",
                 config.worker_name,
                 worker_id,
+                config.runner_config.image,
                 active_advertised_host,
                 active_ddp_interface,
                 len(initial_probe.gpus),

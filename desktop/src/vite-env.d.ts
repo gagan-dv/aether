@@ -48,10 +48,47 @@ export interface AetherDiscoveryBridge {
   scan: () => Promise<LanDiscoveredServer[]>;
 }
 
+export interface GpuSetupRunOptions {
+  checkOnly?: boolean;
+  image?: string;
+}
+
+export type GpuSetupState =
+  | 'idle'
+  | 'running'
+  | 'completed'
+  | 'skipped_no_gpu'
+  | 'cancelled'
+  | 'error';
+
+export interface GpuSetupStatus {
+  supported: boolean;
+  running: boolean;
+  state: GpuSetupState;
+  step: number;
+  totalSteps: number;
+  percent: number;
+  label: string;
+  noGpuDetected: boolean;
+  missingItems: string[];
+  checkOnly: boolean;
+  exitCode: number | null;
+  error: string | null;
+  recentLogs: string[];
+}
+
+export interface AetherSetupBridge {
+  start: (options?: GpuSetupRunOptions) => Promise<GpuSetupStatus>;
+  cancel: () => Promise<GpuSetupStatus>;
+  status: () => Promise<GpuSetupStatus>;
+  onProgress: (listener: (status: GpuSetupStatus) => void) => () => void;
+}
+
 declare global {
   interface Window {
     aetherDesktop?: AetherDesktopBridge;
     aetherWorker?: AetherWorkerBridge;
     aetherDiscovery?: AetherDiscoveryBridge;
+    aetherSetup?: AetherSetupBridge;
   }
 }

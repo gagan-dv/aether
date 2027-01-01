@@ -17,13 +17,15 @@ from typing import Any, Literal
 from uuid import uuid4
 
 import docker
-from docker.errors import APIError, DockerException, NotFound
+from docker.errors import APIError, DockerException, ImageNotFound, NotFound
 from docker.models.containers import Container
 from docker.types import DeviceRequest
 from requests.exceptions import RequestException
 
+from config import DEFAULT_TRAINER_IMAGE, pull_image_if_allowed
+
 logger = logging.getLogger("aether.docker_launcher")
-DEFAULT_IMAGE = "aether-trainer:latest"
+DEFAULT_IMAGE = DEFAULT_TRAINER_IMAGE
 MAX_RETAINED_LOGS = 5_000
 _OOM_PATTERN = re.compile(
     r"(?:cuda\s+out\s+of\s+memory|outofmemoryerror|cublas_status_alloc_failed)",
@@ -528,6 +530,13 @@ class DockerContainerExecutor:
         try:
             try:
                 container = self.client.containers.create(**create_kwargs)
+            except ImageNotFound:
+                image_name = str(create_kwargs.get("image") or DEFAULT_IMAGE)
+                pull_image_if_allowed(self.client, image_name, error_factory=RunnerError)
+                try:
+                    container = self.client.containers.create(**create_kwargs)
+                except (DockerException, RequestException, OSError) as exc:
+                    raise RunnerError(f"Failed to create Docker {stage_label} container: {exc}") from exc
             except (DockerException, RequestException, OSError) as exc:
                 raise RunnerError(f"Failed to create Docker {stage_label} container: {exc}") from exc
 

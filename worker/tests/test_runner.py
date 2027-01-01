@@ -13,6 +13,7 @@ import docker
 from docker.errors import APIError, NotFound
 import pytest
 
+from config import DEFAULT_LOCAL_TRAINER_IMAGE
 from deps_staging import DepsContainerSpec, build_deps_container_spec, ensure_pip_wheel_cache_dir
 import docker_launcher
 from docker_launcher import (
@@ -180,7 +181,7 @@ print("CUDA_TRAIN_DONE")
     )
 
     streamed_lines: list[str] = []
-    runner = ContainerJobRunner()
+    runner = ContainerJobRunner(config=RunnerConfig(image=DEFAULT_LOCAL_TRAINER_IMAGE))
     before_tmp = {p.name for p in Path(tempfile.gettempdir()).glob("aether-job-*")}
     result = runner.run(
         JobRunConfig(
@@ -243,7 +244,7 @@ except OSError:
         encoding="utf-8",
     )
 
-    runner = ContainerJobRunner()
+    runner = ContainerJobRunner(config=RunnerConfig(image=DEFAULT_LOCAL_TRAINER_IMAGE))
     result = runner.run(
         JobRunConfig(job_id="fs-iso-01", entry_file="probe_fs.py", source_dir=src, timeout_seconds=30.0)
     )
@@ -277,7 +278,7 @@ except OSError as exc:
         encoding="utf-8",
     )
 
-    runner = ContainerJobRunner()
+    runner = ContainerJobRunner(config=RunnerConfig(image=DEFAULT_LOCAL_TRAINER_IMAGE))
     # Explicitly disable static pre-filter so Docker's network_mode='none' boundary is tested directly.
     result = runner.run(
         JobRunConfig(
@@ -311,7 +312,7 @@ print("UNEXPECTED_NO_PID_LIMIT")
         encoding="utf-8",
     )
 
-    pid_runner = ContainerJobRunner()
+    pid_runner = ContainerJobRunner(config=RunnerConfig(image=DEFAULT_LOCAL_TRAINER_IMAGE))
     pid_result = pid_runner.run(
         JobRunConfig(
             job_id="pids-limit-01",
@@ -333,7 +334,7 @@ print("UNEXPECTED_NO_PID_LIMIT")
         "import time\nprint('HANG_STARTED')\nwhile True:\n    time.sleep(0.2)\n",
         encoding="utf-8",
     )
-    timeout_runner = ContainerJobRunner()
+    timeout_runner = ContainerJobRunner(config=RunnerConfig(image=DEFAULT_LOCAL_TRAINER_IMAGE))
     timeout_result = timeout_runner.run(
         JobRunConfig(
             job_id="timeout-01",
@@ -368,7 +369,7 @@ for _ in range(200):
 
     started_event = threading.Event()
     result_holder: dict[str, object] = {}
-    runner = ContainerJobRunner()
+    runner = ContainerJobRunner(config=RunnerConfig(image=DEFAULT_LOCAL_TRAINER_IMAGE))
 
     def _on_log(line: str) -> None:
         if "TRAINING_LOOP_STARTED" in line:
@@ -419,7 +420,7 @@ _ = torch.empty((1024, 1024, 2048), dtype=torch.float32, device="cuda")
         encoding="utf-8",
     )
 
-    runner = ContainerJobRunner()
+    runner = ContainerJobRunner(config=RunnerConfig(image=DEFAULT_LOCAL_TRAINER_IMAGE))
     result = runner.run(
         JobRunConfig(
             job_id="oom-01",
@@ -449,7 +450,7 @@ sub.mkdir(parents=True, exist_ok=True)
         encoding="utf-8",
     )
 
-    runner = ContainerJobRunner()
+    runner = ContainerJobRunner(config=RunnerConfig(image=DEFAULT_LOCAL_TRAINER_IMAGE))
     res = runner.run(
         JobRunConfig(
             job_id="nested-uid-cleanup",
@@ -463,7 +464,7 @@ sub.mkdir(parents=True, exist_ok=True)
     assert (out_dir / "checkpoints/epoch_1/model.pt").is_file()
 
     # Worker agent cleans up caller-owned stage_root even with UID 10001 read-only parent dirs.
-    ContainerJobRunner.remove_tree_safe(tmp_path / "stage_root")
+    ContainerJobRunner.remove_tree_safe(tmp_path / "stage_root", RunnerConfig(image=DEFAULT_LOCAL_TRAINER_IMAGE))
     assert not (tmp_path / "stage_root").exists()
 
 
@@ -643,7 +644,7 @@ print("TWO_STAGE_DEPS_OK")
     setup_logs: list[str] = []
     train_logs: list[str] = []
     before_tmp = {p.name for p in Path(tempfile.gettempdir()).glob("aether-job-*")}
-    runner = ContainerJobRunner()
+    runner = ContainerJobRunner(config=RunnerConfig(image=DEFAULT_LOCAL_TRAINER_IMAGE))
     result = runner.run(
         JobRunConfig(
             job_id="deps-two-stage-01",
@@ -907,7 +908,9 @@ def test_persistent_pip_wheel_cache_spec_and_offline_reuse(tmp_path: Path) -> No
     (src / "requirements.txt").write_text("einops==0.8.0\n", encoding="utf-8")
     (src / "train.py").write_text("import einops\nprint(f'EINOPS_OK={einops.__version__}')\n", encoding="utf-8")
 
-    runner = ContainerJobRunner(config=RunnerConfig(pip_cache_dir=cache_dir))
+    runner = ContainerJobRunner(
+        config=RunnerConfig(image=DEFAULT_LOCAL_TRAINER_IMAGE, pip_cache_dir=cache_dir)
+    )
     first_setup: list[str] = []
     res1 = runner.run(
         JobRunConfig(
@@ -943,7 +946,7 @@ def test_persistent_pip_wheel_cache_spec_and_offline_reuse(tmp_path: Path) -> No
     assert _list_aether_containers("wheel-cache-warm") == []
     assert _list_aether_containers("wheel-cache-hit") == []
     # Clean UID-10001 files created inside tmp_path cache dir so pytest tmp cleanup succeeds.
-    ContainerJobRunner.remove_tree_safe(cache_dir)
+    ContainerJobRunner.remove_tree_safe(cache_dir, RunnerConfig(image=DEFAULT_LOCAL_TRAINER_IMAGE))
 
 
 def test_prestart_cancel_during_create_does_not_deadlock(tmp_path: Path) -> None:

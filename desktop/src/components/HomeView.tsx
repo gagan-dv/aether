@@ -2,7 +2,7 @@ import { useEffect } from 'react';
 import { AlertCircle } from 'lucide-react';
 import { useClusterSync } from '../context/ClusterSyncContext';
 import type { User } from '../types/aether';
-import type { ManagedWorkerStatus } from '../vite-env';
+import type { ManagedWorkerStatus, GpuSetupStatus } from '../vite-env';
 import { deriveLocalGpuMetrics, summarizeJobCounts } from '../utils/format';
 import {
   indexFriendsByAetherId,
@@ -10,6 +10,7 @@ import {
 } from '../utils/peerStatus';
 import { trackCardSpotlight } from '../utils/spotlight';
 import { ClusterTopologyCard } from './ClusterTopologyCard';
+import { GpuSetupBanner } from './GpuSetupBanner';
 import { LocalNodeStrip } from './LocalNodeStrip';
 import { LocalVramMeter } from './LocalVramMeter';
 import { PeerGpusList } from './PeerGpusPanel';
@@ -21,6 +22,10 @@ interface HomeViewProps {
   workerActionBusy?: boolean;
   onStartManagedWorker?: () => Promise<void>;
   onStopManagedWorker?: () => Promise<void>;
+  gpuSetupStatus?: GpuSetupStatus | null;
+  gpuSetupBusy?: boolean;
+  onRunGpuSetup?: () => Promise<void>;
+  onCancelGpuSetup?: () => Promise<void>;
   onSelectJob: (jobId: string) => void;
   onNewJob: () => void;
   onSubmitJobToWorker: (workerId: string) => void;
@@ -33,6 +38,10 @@ export function HomeView({
   workerActionBusy = false,
   onStartManagedWorker,
   onStopManagedWorker,
+  gpuSetupStatus = null,
+  gpuSetupBusy = false,
+  onRunGpuSetup,
+  onCancelGpuSetup,
   onSelectJob,
   onNewJob,
   onSubmitJobToWorker,
@@ -82,6 +91,12 @@ export function HomeView({
   const jobCounts = summarizeJobCounts(allJobs);
   const loadError = workerError ?? jobsError;
 
+  const canSetupGpu =
+    Boolean(onRunGpuSetup) && gpuSetupStatus?.supported !== false;
+  const setupRunning = Boolean(
+    gpuSetupBusy || gpuSetupStatus?.running || gpuSetupStatus?.state === 'running',
+  );
+
   return (
     <main className="main-workspace home-workspace view-enter">
       <LocalNodeStrip
@@ -93,8 +108,20 @@ export function HomeView({
         workerActionBusy={workerActionBusy}
         onStartManagedWorker={onStartManagedWorker}
         onStopManagedWorker={onStopManagedWorker}
+        canSetupGpu={canSetupGpu}
+        setupBusy={setupRunning}
+        onEnableGpuSetup={() => void onRunGpuSetup?.()}
         onNewJob={onNewJob}
       />
+
+      {gpuSetupStatus ? (
+        <GpuSetupBanner
+          status={gpuSetupStatus}
+          busy={setupRunning}
+          onCancel={() => void onCancelGpuSetup?.()}
+          onRetry={() => void onRunGpuSetup?.()}
+        />
+      ) : null}
 
       {managedWorkerStatus?.error ? (
         <div className="form-alert" role="alert">
