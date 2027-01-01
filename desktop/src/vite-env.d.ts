@@ -51,8 +51,6 @@ export interface AetherDiscoveryBridge {
 export interface GpuSetupRunOptions {
   checkOnly?: boolean;
   image?: string;
-  meshLoginServer?: string;
-  meshAuthKey?: string;
 }
 
 export type GpuSetupState =

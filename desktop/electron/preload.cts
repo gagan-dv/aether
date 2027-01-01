@@ -8,8 +8,6 @@ interface WorkerStartOptions {
 interface SetupRunOptions {
   checkOnly?: boolean;
   image?: string;
-  meshLoginServer?: string;
-  meshAuthKey?: string;
 }
 
 contextBridge.exposeInMainWorld('aetherDesktop', {

@@ -43,6 +43,7 @@ from docker_launcher import (
     build_distributed_env,
     build_train_container_spec,
     cleanup_orphan_containers,
+    format_distributed_failure,
 )
 from gpu_probe import GpuProbeError, GpuProbeResult, probe_gpus
 from safety import SafetyScanResult, scan_directory
@@ -447,12 +448,26 @@ class ContainerJobRunner:
             )
             t_setup = round(time.monotonic() - setup_start, 4)
 
+            failure_formatter = (
+                (
+                    lambda exit_code, logs, oom: format_distributed_failure(
+                        exit_code,
+                        logs,
+                        oom,
+                        master_addr=job.master_addr,
+                        master_port=job.master_port,
+                    )
+                )
+                if job.training_mode == "distributed"
+                else None
+            )
             outcome = self._executor.run_container_lifecycle(
                 create_kwargs=train_create_kwargs,
                 container_name=container_name,
                 timeout_seconds=timeout_seconds,
                 stage_label="train",
                 on_log=on_log,
+                failure_formatter=failure_formatter,
             )
             t_train = outcome.elapsed_seconds
             if outcome.status == "cancelled" and not outcome.logs and setup_logs:

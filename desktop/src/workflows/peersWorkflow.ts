@@ -157,6 +157,47 @@ export async function executeFriendshipAction(
   }
 }
 
+export interface PeerReachabilityBadge {
+  label: string;
+  tone: 'ok' | 'info' | 'fail';
+  title: string;
+}
+
+/**
+ * Formats peer reachability without marking an online, telemetry-reporting peer as failed.
+ */
+export function formatPeerReachabilityBadge(
+  reachability: PeerReachabilityResult,
+  peerStatus: string,
+  networkLabel: string,
+): PeerReachabilityBadge {
+  if (reachability.reachable) {
+    const rttMs = reachability.latency_ms ?? reachability.control_plane_rtt_ms ?? 1;
+    const detail =
+      reachability.probe_mode === 'tcp_rst'
+        ? 'host responded; DDP port idle'
+        : 'TCP connected';
+    return {
+      label: `${rttMs} ms · ${networkLabel}`,
+      tone: 'ok',
+      title: `${reachability.advertised_host ?? 'peer'} (${detail})`,
+    };
+  }
+  if (peerStatus !== 'offline') {
+    return {
+      label: 'Control plane · Online',
+      tone: 'info',
+      title:
+        'Direct peer TCP (MASTER_ADDR/MASTER_PORT) is not reachable, but this peer is online via HTTPS control plane. Single-GPU jobs run normally; 2-node DDP requires direct TCP or port forwarding.',
+    };
+  }
+  return {
+    label: 'Offline · No heartbeat',
+    tone: 'fail',
+    title: 'Peer is not currently sending heartbeats to the control plane.',
+  };
+}
+
 /**
  * Runs a peer reachability probe and converts transient network errors into a structured unreachable result.
  */
@@ -171,7 +212,7 @@ export async function probePeerReachability(
       worker_id: workerId,
       advertised_host: null,
       listen_port: null,
-      network_class: 'lan',
+      network_class: 'wan',
       reachable: false,
       latency_ms: null,
       probe_mode: 'unreachable',

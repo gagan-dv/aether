@@ -31,6 +31,12 @@ _OOM_PATTERN = re.compile(
     r"(?:cuda\s+out\s+of\s+memory|outofmemoryerror|cublas_status_alloc_failed)",
     re.IGNORECASE,
 )
+_DDP_NETWORK_ERROR_PATTERN = re.compile(
+    r"(?:ddp_network_error|tcpstore|init_process_group|connect\s*timeout|"
+    r"connection\s+refused|econnrefused|ehostunreach|enetunreach|"
+    r"nccl.*(?:connect|socket|unhandled|timeout)|failed\s+to\s+connect\s+to\s+master)",
+    re.IGNORECASE,
+)
 _VIRTUAL_IFACE_PREFIXES = ("docker", "br-", "veth", "virbr", "cni", "flannel", "tunl")
 
 
@@ -161,6 +167,28 @@ def build_base_labels(job_id: str, worker_id: str | None = None) -> dict[str, st
     if worker_id:
         labels["aether.worker_id"] = worker_id
     return labels
+
+
+def format_distributed_failure(
+    exit_code: int,
+    logs: list[str],
+    oom_detected: bool,
+    *,
+    master_addr: str | None = None,
+    master_port: int | None = None,
+) -> str:
+    """Return an actionable diagnostic when 2-node DDP fails due to NAT/firewall blocking."""
+    if oom_detected:
+        return "CUDA out of memory inside trainer container."
+    if any(_DDP_NETWORK_ERROR_PATTERN.search(line) for line in logs):
+        addr = (master_addr or "MASTER_ADDR").strip() or "MASTER_ADDR"
+        port = str(master_port) if master_port is not None else "MASTER_PORT"
+        return (
+            f"Direct rank-to-rank TCP to {addr}:{port} appears blocked by NAT or firewall "
+            f"(exit code {exit_code}). Open or port-forward TCP {port} between peers for "
+            f"multi-node DDP; single-GPU jobs work over HTTPS without direct peer TCP."
+        )
+    return f"Container exited with status code {exit_code}."
 
 
 def build_distributed_env(

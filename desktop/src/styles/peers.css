@@ -521,6 +521,12 @@
   border-color: var(--signal-sage-border);
 }
 
+.reachability-pill.is-info {
+  color: var(--text-secondary);
+  background: rgba(99, 102, 241, 0.12);
+  border-color: rgba(129, 140, 248, 0.35);
+}
+
 .reachability-pill.is-fail {
   color: var(--signal-crimson-ink);
   background: var(--signal-crimson-dim);
@@ -536,6 +542,10 @@
 
 .reachability-dot.is-ok {
   background-color: var(--signal-sage);
+}
+
+.reachability-dot.is-info {
+  background-color: #818cf8;
 }
 
 .reachability-dot.is-fail {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import timedelta
 import json
 import os
 from pathlib import Path
@@ -95,12 +96,26 @@ def main() -> None:
     backend = _resolve_backend(has_cuda)
     device = torch.device("cuda:0" if has_cuda else "cpu")
 
+    init_timeout_seconds = max(5, int(os.environ.get("AETHER_DDP_INIT_TIMEOUT_SECONDS", "90")))
     print(
         f"[Rank {rank}/{world_size}] init_process_group backend={backend} "
-        f"device={device} master={master_addr}:{master_port}",
+        f"device={device} master={master_addr}:{master_port} timeout={init_timeout_seconds}s",
         flush=True,
     )
-    dist.init_process_group(backend=backend, init_method="env://")
+    try:
+        dist.init_process_group(
+            backend=backend,
+            init_method="env://",
+            timeout=timedelta(seconds=init_timeout_seconds),
+        )
+    except (RuntimeError, OSError, TimeoutError) as exc:
+        print(
+            f"[DDP_NETWORK_ERROR] Direct rank-to-rank TCP to MASTER_ADDR={master_addr}:{master_port} "
+            f"failed (world_size={world_size}, backend={backend}): {exc}. "
+            f"NAT or a firewall may be blocking inbound TCP {master_port} between nodes.",
+            flush=True,
+        )
+        raise
 
     try:
         # Distinct initial seeds verify DDP broadcasts Rank 0 parameters and syncs gradients.

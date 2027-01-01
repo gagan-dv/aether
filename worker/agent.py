@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Sequence
-from contextlib import ExitStack
 from dataclasses import dataclass, field
 import ipaddress
 import logging
@@ -23,9 +22,7 @@ from docker_launcher import resolve_interface_for_host
 from gpu_probe import GpuProbeError, GpuProbeResult, probe_gpus
 from job_executor import ActiveJobController, execute_claimed_job
 from mesh_manager import (
-    MeshManager,
     detect_active_tailscale_ipv4,
-    is_mesh_capable,
     is_tailscale_ipv4,
 )
 from runner import RunnerConfig, cleanup_orphan_containers
@@ -402,14 +399,8 @@ def run_agent(
             logger.error("Authentication failed: %s", exc)
             return 2
 
-        using_system_mesh = config.advertise_host_auto_detected and is_tailscale_ipv4(
-            config.advertised_host
-        )
-        mesh_capable = (
-            (not config.once)
-            and (not using_system_mesh)
-            and is_mesh_capable(config.mesh_bin_dir, config.mesh_tun)
-        )
+        # Workers communicate strictly over HTTPS to the control plane without automatic Headscale enrollment.
+        mesh_capable = False
         try:
             reg = api.register_worker_with_mesh(
                 worker_name=config.worker_name,
@@ -455,74 +446,34 @@ def run_agent(
         }
         endpoint_lock = threading.Lock()
         endpoint_updated_event = threading.Event()
-        mesh_thread: threading.Thread | None = None
 
-        with ExitStack() as stack:
-            if mesh_capable and reg.mesh_login_server and reg.mesh_auth_key:
-                mesh_mgr = stack.enter_context(
-                    MeshManager(bin_dir=config.mesh_bin_dir, tun=config.mesh_tun)
-                )
-                login_server = reg.mesh_login_server
-                auth_key = reg.mesh_auth_key
-
-                def _start_mesh_async() -> None:
-                    mesh_ip = mesh_mgr.start(
-                        worker_id=worker_id,
-                        login_server=login_server,
-                        auth_key=auth_key,
-                    )
-                    if stop_event.is_set():
-                        return
-                    next_host, next_iface, mesh_updated = _resolve_mesh_endpoint(
-                        mesh_ip=mesh_ip,
-                        fallback_host=config.advertised_host,
-                        fallback_interface=config.ddp_interface,
-                    )
-                    if mesh_updated:
-                        with endpoint_lock:
-                            endpoint_state["host"] = next_host
-                            endpoint_state["iface"] = next_iface
-                        endpoint_updated_event.set()
-                        logger.info(
-                            "Mesh connected asynchronously; updated advertised_host=%s ddp_interface=%s",
-                            next_host,
-                            next_iface,
-                        )
-
-                mesh_thread = threading.Thread(target=_start_mesh_async, daemon=True)
-                mesh_thread.start()
-
-            logger.info(
-                "Registered worker=%s (%s) trainer_image=%s advertised_host=%s ddp_interface=%s with %d GPU(s); sharing_enabled=%s",
-                config.worker_name,
-                worker_id,
-                config.runner_config.image,
-                active_advertised_host,
-                active_ddp_interface,
-                len(initial_probe.gpus),
-                sharing_enabled,
-            )
-            try:
-                _run_heartbeat_loop(
-                    config,
-                    api,
-                    token_mgr,
-                    controller,
-                    stop_event,
-                    worker_id=worker_id,
-                    sharing_enabled=sharing_enabled,
-                    gpu_ids=gpu_ids,
-                    initial_probe=initial_probe,
-                    active_advertised_host=active_advertised_host,
-                    active_ddp_interface=active_ddp_interface,
-                    endpoint_state=endpoint_state,
-                    endpoint_lock=endpoint_lock,
-                    endpoint_updated_event=endpoint_updated_event,
-                    gpu_probe=gpu_probe,
-                )
-            finally:
-                if mesh_thread is not None and mesh_thread.is_alive():
-                    mesh_thread.join(timeout=2.0)
+        logger.info(
+            "Registered worker=%s (%s) trainer_image=%s advertised_host=%s ddp_interface=%s with %d GPU(s); sharing_enabled=%s",
+            config.worker_name,
+            worker_id,
+            config.runner_config.image,
+            active_advertised_host,
+            active_ddp_interface,
+            len(initial_probe.gpus),
+            sharing_enabled,
+        )
+        _run_heartbeat_loop(
+            config,
+            api,
+            token_mgr,
+            controller,
+            stop_event,
+            worker_id=worker_id,
+            sharing_enabled=sharing_enabled,
+            gpu_ids=gpu_ids,
+            initial_probe=initial_probe,
+            active_advertised_host=active_advertised_host,
+            active_ddp_interface=active_ddp_interface,
+            endpoint_state=endpoint_state,
+            endpoint_lock=endpoint_lock,
+            endpoint_updated_event=endpoint_updated_event,
+            gpu_probe=gpu_probe,
+        )
 
     return 0
 

@@ -103,6 +103,9 @@ describe('ManagedWorkerController with injected WorkerHostAdapter', () => {
     expect(running.apiUrl).toBe('http://192.168.1.10:8000');
     expect(running.recentLogs).toEqual(['booting with token [REDACTED]']);
     expect(spawnProcess).toHaveBeenCalledTimes(1);
+    const spawnEnv = (spawnProcess.mock.calls[0] as unknown[])[2] as { env: Record<string, string | undefined> };
+    expect(spawnEnv.env.AETHER_MESH_AUTHKEY).toBeUndefined();
+    expect(spawnEnv.env.AETHER_MESH_LOGIN_SERVER).toBeUndefined();
 
     // Same URL reuses existing running process instead of spawning a second worker.
     const reused = await controller.start({

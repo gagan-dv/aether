@@ -18,6 +18,7 @@ import {
 } from '../workflows/jobSubmission';
 import {
   createPeerLookupController,
+  formatPeerReachabilityBadge,
   probePeerReachability,
 } from '../workflows/peersWorkflow';
 
@@ -253,15 +254,25 @@ describe('peersWorkflow', () => {
     }
   });
 
-  it('converts reachability probe failures to unreachable result', async () => {
+  it('converts reachability probe failures to wan unreachable result and formats control-plane status', async () => {
     const failed = await probePeerReachability(
       { checkPeerReachability: vi.fn().mockRejectedValue(new Error('timeout')) },
       'w-99',
     );
     expect(failed).toMatchObject({
       worker_id: 'w-99',
+      network_class: 'wan',
       reachable: false,
       probe_mode: 'unreachable',
+    });
+
+    expect(formatPeerReachabilityBadge(failed, 'ready', 'Direct')).toMatchObject({
+      label: 'Control plane · Online',
+      tone: 'info',
+    });
+    expect(formatPeerReachabilityBadge(failed, 'offline', 'Direct')).toMatchObject({
+      label: 'Offline · No heartbeat',
+      tone: 'fail',
     });
   });
 });

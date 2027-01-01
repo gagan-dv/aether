@@ -9,7 +9,6 @@ import { ClusterSyncProvider, useClusterSync } from './context/ClusterSyncContex
 import { setUnauthorizedHandler } from './services/apiClient';
 import { authAndPeersApi } from './services/authAndPeersApi';
 import { getApiBaseUrl } from './services/config';
-import { workersApi } from './services/workersApi';
 import type { ActiveNavId, AppScreen, AuthResponse, User } from './types/aether';
 import type { GpuSetupStatus, ManagedWorkerStatus } from './vite-env';
 
@@ -209,20 +208,7 @@ export function App() {
     }
     setGpuSetupBusy(true);
     try {
-      let meshLoginServer: string | undefined;
-      let meshAuthKey: string | undefined;
-      try {
-        const meshCreds = await workersApi.requestMeshAuthKey();
-        meshLoginServer = meshCreds.login_server;
-        meshAuthKey = meshCreds.auth_key;
-      } catch {
-        // Proceed cleanly without mesh enrollment if Headscale is not configured (e.g. 503).
-      }
-      const next = await startSetup({
-        checkOnly: false,
-        meshLoginServer,
-        meshAuthKey,
-      });
+      const next = await startSetup({ checkOnly: false });
       setGpuSetupStatus(next);
     } finally {
       setGpuSetupBusy(false);

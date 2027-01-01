@@ -838,6 +838,23 @@ def test_resolve_interface_for_host_and_ddp_pinning(monkeypatch: pytest.MonkeyPa
     assert env["GLOO_SOCKET_IFNAME"] == "tailscale0"
     assert env["NCCL_IB_DISABLE"] == "1"
 
+    nat_msg = docker_launcher.format_distributed_failure(
+        1,
+        ["[DDP_NETWORK_ERROR] TCPStore connect timed out"],
+        False,
+        master_addr="203.0.113.10",
+        master_port=29500,
+    )
+    assert "203.0.113.10:29500" in nat_msg
+    assert "NAT or firewall" in nat_msg
+    assert "single-GPU jobs work over HTTPS" in nat_msg
+    assert docker_launcher.format_distributed_failure(1, ["plain error"], False) == (
+        "Container exited with status code 1."
+    )
+    assert docker_launcher.format_distributed_failure(1, ["boom"], True) == (
+        "CUDA out of memory inside trainer container."
+    )
+
     from agent import parse_args
 
     parsed_auto = parse_args(["--api-url", "http://100.64.0.1:8000", "--advertise-host", "100.64.0.10"])

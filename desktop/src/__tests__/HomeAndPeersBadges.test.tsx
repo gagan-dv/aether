@@ -271,6 +271,43 @@ describe('Unified peer status, Run Job actions, and Recent Jobs badge hierarchy'
     expect(reachSpy).toHaveBeenCalledWith('worker-rohan');
   });
 
+  it('keeps an online peer Ready with control-plane badge when direct TCP probe is unreachable', async () => {
+    const idleFriend = makeFriend({ has_active_job: false });
+    const gpu = makePeerGpu({ availability: 'available', advertised_host: '203.0.113.5' });
+
+    vi.spyOn(workersApi, 'checkPeerReachability').mockResolvedValue({
+      worker_id: 'worker-rohan',
+      advertised_host: '203.0.113.5',
+      listen_port: 8765,
+      network_class: 'wan',
+      reachable: false,
+      latency_ms: null,
+      probe_mode: 'unreachable',
+    });
+
+    const adapter = makeAdapter(
+      {
+        friends: [idleFriend],
+        incoming_requests: [],
+        outgoing_requests: [],
+      },
+      [gpu],
+    );
+
+    const { container } = render(
+      <ClusterSyncProvider user={makeUser()} adapter={adapter} pollIntervalMs={60_000}>
+        <PeersView user={makeUser()} onSubmitJobToWorker={vi.fn()} />
+      </ClusterSyncProvider>,
+    );
+
+    expect(await screen.findByText('Ready')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Test Reachability' }));
+    expect(await screen.findByText('Control plane · Online')).toBeTruthy();
+    expect(screen.queryByText(/Unreachable/)).toBeNull();
+    expect(container.querySelector('.reachability-pill.is-info')).not.toBeNull();
+    expect(screen.getByRole('button', { name: 'Run Job' })).toBeTruthy();
+  });
+
   it('keeps Add Peer compact without format chip, softens Unfriend, and shows GPU/fallback metadata for Busy and Offline peers', async () => {
     const busyFriend = makeFriend({
       friendship_id: 'fr-busy',

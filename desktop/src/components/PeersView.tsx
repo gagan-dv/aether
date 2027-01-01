@@ -24,6 +24,7 @@ import {
   createPeerLookupController,
   executeFriendshipAction,
   executeSendFriendRequest,
+  formatPeerReachabilityBadge,
   markLookupFriends,
   probePeerReachability,
   type PeerFriendshipAction,
@@ -417,30 +418,25 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
                               <span className="peer-host-label mono-data">
                                 Host: {friend.node_label}
                               </span>
-                              {reachability ? (
-                                <span
-                                  className={`reachability-pill mono-data ${
-                                    reachability.reachable ? 'is-ok' : 'is-fail'
-                                  }`}
-                                  title={
-                                    reachability.reachable
-                                      ? `${reachability.advertised_host ?? 'peer'} (${reachability.probe_mode === 'tcp_rst' ? 'host responded; DDP port idle' : 'TCP connected'})`
-                                      : 'Peer advertised host did not respond'
-                                  }
-                                >
+                              {reachability ? (() => {
+                                const badge = formatPeerReachabilityBadge(
+                                  reachability,
+                                  peerStatus,
+                                  NETWORK_CLASS_LABEL[reachability.network_class],
+                                );
+                                return (
                                   <span
-                                    className={`reachability-dot ${
-                                      reachability.reachable ? 'is-ok' : 'is-fail'
-                                    }`}
-                                    aria-hidden="true"
-                                  />
-                                  <span>
-                                    {reachability.reachable
-                                      ? `${reachability.latency_ms ?? reachability.control_plane_rtt_ms ?? 1} ms · ${NETWORK_CLASS_LABEL[reachability.network_class]}`
-                                      : `Unreachable · ${NETWORK_CLASS_LABEL[reachability.network_class]}`}
+                                    className={`reachability-pill mono-data is-${badge.tone}`}
+                                    title={badge.title}
+                                  >
+                                    <span
+                                      className={`reachability-dot is-${badge.tone}`}
+                                      aria-hidden="true"
+                                    />
+                                    <span>{badge.label}</span>
                                   </span>
-                                </span>
-                              ) : null}
+                                );
+                              })() : null}
                             </div>
                             <div className="peer-live-hardware mono-data">
                               {liveGpu ? (
