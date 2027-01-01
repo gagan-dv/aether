@@ -60,6 +60,7 @@ const DEFAULT_STARTUP_SETTLE_MS = 350;
 const DEFAULT_STOP_GRACE_MS = 4000;
 
 export interface NodeWorkerHostOptions {
+  isPackaged?: boolean;
   getAppPath: () => string;
   resourcesPath?: string;
   env?: NodeJS.ProcessEnv;
@@ -86,17 +87,24 @@ export function createNodeWorkerHostAdapter(
     spawnProcess: (command, args, spawnOptions) =>
       spawn(command, args, spawnOptions),
     resolveWorkerPaths: () => {
-      const appPath = options.getAppPath();
-      const cwd = getCwd();
-      const candidates = [
-        path.resolve(appPath, '..', 'worker'),
-        path.resolve(appPath, 'worker'),
-        path.resolve(fallbackDir, '../../worker'),
-        path.resolve(cwd, '..', 'worker'),
-        path.resolve(cwd, 'worker'),
-      ];
-      if (typeof options.resourcesPath === 'string' && options.resourcesPath) {
-        candidates.push(path.join(options.resourcesPath, 'worker'));
+      const candidates: string[] = [];
+      if (options.isPackaged) {
+        if (typeof options.resourcesPath === 'string' && options.resourcesPath) {
+          candidates.push(path.join(options.resourcesPath, 'worker'));
+        }
+      } else {
+        const appPath = options.getAppPath();
+        const cwd = getCwd();
+        candidates.push(
+          path.resolve(appPath, '..', 'worker'),
+          path.resolve(appPath, 'worker'),
+          path.resolve(fallbackDir, '../../worker'),
+          path.resolve(cwd, '..', 'worker'),
+          path.resolve(cwd, 'worker'),
+        );
+        if (typeof options.resourcesPath === 'string' && options.resourcesPath) {
+          candidates.push(path.join(options.resourcesPath, 'worker'));
+        }
       }
 
       for (const dir of candidates) {

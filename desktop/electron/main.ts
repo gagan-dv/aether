@@ -17,6 +17,7 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const workerController = new ManagedWorkerController(
   createNodeWorkerHostAdapter({
+    isPackaged: app.isPackaged,
     getAppPath: () => app.getAppPath(),
     resourcesPath: process.resourcesPath,
     fallbackDir: __dirname,

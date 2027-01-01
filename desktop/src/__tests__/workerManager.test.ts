@@ -1,7 +1,11 @@
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ManagedWorkerController,
+  createNodeWorkerHostAdapter,
   type ChildProcessLike,
   type WorkerHostAdapter,
   type WorkerRuntimePaths,
@@ -213,5 +217,36 @@ describe('ManagedWorkerController with injected WorkerHostAdapter', () => {
     expect(s2.apiUrl).toBe('http://192.168.1.20:8000');
     expect(controller.getStatus().apiUrl).toBe('http://192.168.1.20:8000');
     expect(controller.isRunning()).toBe(true);
+  });
+
+  it('resolves worker/agent.py strictly from resourcesPath in packaged mode', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-worker-pack-'));
+    try {
+      const resourcesDir = path.join(tmpRoot, 'resources');
+      const packagedWorkerDir = path.join(resourcesDir, 'worker');
+      const decoyCwdWorkerDir = path.join(tmpRoot, 'cwd', 'worker');
+      fs.mkdirSync(packagedWorkerDir, { recursive: true });
+      fs.mkdirSync(decoyCwdWorkerDir, { recursive: true });
+      fs.writeFileSync(path.join(packagedWorkerDir, 'agent.py'), '# packaged');
+      fs.writeFileSync(path.join(decoyCwdWorkerDir, 'agent.py'), '# decoy');
+
+      const adapter = createNodeWorkerHostAdapter({
+        isPackaged: true,
+        getAppPath: () => path.join(resourcesDir, 'app.asar'),
+        resourcesPath: resourcesDir,
+        cwd: () => path.join(tmpRoot, 'cwd'),
+        platform: 'linux',
+        env: {},
+      });
+
+      const resolved = adapter.resolveWorkerPaths();
+      expect(resolved).toEqual({
+        workerDir: packagedWorkerDir,
+        agentScript: path.join(packagedWorkerDir, 'agent.py'),
+        pythonBin: 'python3',
+      });
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

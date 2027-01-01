@@ -65,6 +65,29 @@
       {
         "from": "../scripts/polkit/org.aether.worker-setup.policy",
         "to": "scripts/polkit/org.aether.worker-setup.policy"
+      },
+      {
+        "from": "../worker",
+        "to": "worker",
+        "filter": [
+          "**/*",
+          "!tests/**",
+          "!__pycache__/**",
+          "!**/*.pyc",
+          "!.pytest_cache/**",
+          "!.venv/**",
+          "!.env"
+        ]
+      },
+      {
+        "from": "../shared",
+        "to": "shared",
+        "filter": [
+          "**/*",
+          "!__pycache__/**",
+          "!**/*.pyc",
+          "!.pytest_cache/**"
+        ]
       }
     ],
     "linux": {
