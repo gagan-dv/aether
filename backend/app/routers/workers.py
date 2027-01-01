@@ -59,6 +59,7 @@ async def register_local_worker(
         mesh_server, mesh_key = await mint_headscale_preauth_key(
             headscale_url=settings.headscale_url,
             headscale_api_key=settings.headscale_api_key,
+            headscale_user_id=settings.headscale_user_id,
             headscale_user=settings.headscale_user,
         )
     return WorkerRegisterResponse(

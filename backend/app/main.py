@@ -15,6 +15,7 @@ from app.core.exceptions import AppServiceError
 from app.routers.auth import router as auth_router
 from app.routers.friends import router as friends_router
 from app.routers.jobs import router as jobs_router
+from app.routers.mesh import router as mesh_router
 from app.routers.workers import gpus_router, workers_router
 from app.schemas.auth import HealthResponse
 from app.services.friend_service import expire_stale_friend_requests
@@ -201,6 +202,7 @@ def create_app() -> FastAPI:
 
     app.include_router(auth_router)
     app.include_router(friends_router)
+    app.include_router(mesh_router)
     app.include_router(workers_router)
     app.include_router(gpus_router)
     app.include_router(jobs_router)

@@ -46,6 +46,7 @@ class Settings(BaseSettings):
     s3_region: str = "us-east-1"
     headscale_url: str | None = None
     headscale_api_key: str | None = None
+    headscale_user_id: str | None = None
     headscale_user: str = "aether-peers"
     cors_origins: Annotated[list[str], NoDecode] = [
         "http://localhost:5173",

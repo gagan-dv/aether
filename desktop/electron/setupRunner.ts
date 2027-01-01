@@ -5,6 +5,8 @@ import path from 'node:path';
 export interface SetupRunOptions {
   checkOnly?: boolean;
   image?: string;
+  meshLoginServer?: string;
+  meshAuthKey?: string;
 }
 
 export type SetupRunState =
@@ -69,6 +71,7 @@ export interface NodeSetupHostOptions {
 const MAX_LOG_LINES = 40;
 const DEFAULT_STOP_GRACE_MS = 4000;
 const IMAGE_REF_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,255}$/;
+const MESH_AUTHKEY_PATTERN = /^[a-zA-Z0-9._-]{8,256}$/;
 const STEP_LINE_PATTERN = /^\[STEP\s+(\d+)\/(\d+)\]\s*(.+)$/;
 const PROGRESS_LINE_PATTERN = /^\[PROGRESS\s+(\d+)%\]\s*(.+)$/;
 const NO_GPU_LINE_PATTERN = /^\[NO_GPU\]\s*(.+)$/;
@@ -138,12 +141,57 @@ export function parseSetupProgressLine(rawLine: string): ParsedSetupLine {
   return {};
 }
 
+function validateMeshLoginServer(rawValue: unknown): string | undefined {
+  if (rawValue === undefined || rawValue === null || rawValue === '') {
+    return undefined;
+  }
+  if (typeof rawValue !== 'string') {
+    throw new Error('Mesh login server must be a string.');
+  }
+  const cleaned = rawValue.trim().replace(/\/+$/, '');
+  if (!cleaned) {
+    return undefined;
+  }
+  if (/\s/.test(cleaned)) {
+    throw new Error('Invalid mesh login server URL.');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    throw new Error('Invalid mesh login server URL.');
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.host) {
+    throw new Error('Invalid mesh login server URL.');
+  }
+  return cleaned;
+}
+
+function validateMeshAuthKey(rawValue: unknown): string | undefined {
+  if (rawValue === undefined || rawValue === null || rawValue === '') {
+    return undefined;
+  }
+  if (typeof rawValue !== 'string') {
+    throw new Error('Mesh auth key must be a string.');
+  }
+  const cleaned = rawValue.trim();
+  if (!cleaned) {
+    return undefined;
+  }
+  if (!MESH_AUTHKEY_PATTERN.test(cleaned)) {
+    throw new Error('Invalid mesh auth key.');
+  }
+  return cleaned;
+}
+
 /**
  * Validates IPC options strictly to prevent flag injection or invalid image references.
  */
 export function validateSetupOptions(options?: SetupRunOptions): {
   checkOnly: boolean;
   image?: string;
+  meshLoginServer?: string;
+  meshAuthKey?: string;
 } {
   if (options === undefined || options === null) {
     return { checkOnly: false };
@@ -152,20 +200,25 @@ export function validateSetupOptions(options?: SetupRunOptions): {
     throw new Error('Invalid setup options payload.');
   }
   const checkOnly = Boolean(options.checkOnly);
+  const meshLoginServer = validateMeshLoginServer(options.meshLoginServer);
+  const meshAuthKey = validateMeshAuthKey(options.meshAuthKey);
+  if ((meshLoginServer && !meshAuthKey) || (!meshLoginServer && meshAuthKey)) {
+    throw new Error('Both mesh login server and auth key are required together.');
+  }
   if (options.image === undefined || options.image === null || options.image === '') {
-    return { checkOnly };
+    return { checkOnly, meshLoginServer, meshAuthKey };
   }
   if (typeof options.image !== 'string') {
     throw new Error('Trainer image must be a string.');
   }
   const cleaned = options.image.trim();
   if (!cleaned) {
-    return { checkOnly };
+    return { checkOnly, meshLoginServer, meshAuthKey };
   }
   if (!IMAGE_REF_PATTERN.test(cleaned)) {
     throw new Error('Invalid trainer image reference.');
   }
-  return { checkOnly, image: cleaned };
+  return { checkOnly, image: cleaned, meshLoginServer, meshAuthKey };
 }
 
 /**
@@ -244,6 +297,7 @@ export class WorkerSetupRunner {
   private child: SetupChildProcessLike | null = null;
   private status: SetupProgressStatus;
   private lastErrorLine: string | null = null;
+  private activeRedactedSecret: string | null = null;
   private cancelRequested = false;
   private stopPromise: Promise<SetupProgressStatus> | null = null;
   private listeners = new Set<(status: SetupProgressStatus) => void>();
@@ -282,8 +336,17 @@ export class WorkerSetupRunner {
     }
   }
 
-  private applyLine(rawLine: string): void {
+  private sanitizeLine(rawLine: string): string {
     const trimmed = rawLine.trimEnd();
+    if (!trimmed) return '';
+    if (this.activeRedactedSecret && trimmed.includes(this.activeRedactedSecret)) {
+      return trimmed.split(this.activeRedactedSecret).join('[REDACTED]');
+    }
+    return trimmed;
+  }
+
+  private applyLine(rawLine: string): void {
+    const trimmed = this.sanitizeLine(rawLine);
     if (!trimmed) return;
 
     const nextLogs = [...this.status.recentLogs, trimmed];
@@ -323,7 +386,7 @@ export class WorkerSetupRunner {
   }
 
   async start(rawOptions?: SetupRunOptions): Promise<SetupProgressStatus> {
-    const { checkOnly, image } = validateSetupOptions(rawOptions);
+    const { checkOnly, image, meshLoginServer, meshAuthKey } = validateSetupOptions(rawOptions);
     const scriptPath = this.host.resolveScriptPath();
     if (!scriptPath) {
       this.status = {
@@ -348,11 +411,22 @@ export class WorkerSetupRunner {
       scriptArgs.push('--image', image);
     }
 
+    const hasMeshCreds = Boolean(!checkOnly && meshLoginServer && meshAuthKey);
     const command = checkOnly ? 'bash' : 'pkexec';
-    const args = [scriptPath, ...scriptArgs];
+    // pkexec strips inherited env vars by default, so forward ephemeral mesh credentials via `env`.
+    const args = hasMeshCreds
+      ? [
+          'env',
+          `AETHER_MESH_LOGIN_SERVER=${meshLoginServer}`,
+          `AETHER_MESH_AUTHKEY=${meshAuthKey}`,
+          scriptPath,
+          ...scriptArgs,
+        ]
+      : [scriptPath, ...scriptArgs];
 
     this.cancelRequested = false;
     this.lastErrorLine = null;
+    this.activeRedactedSecret = hasMeshCreds ? meshAuthKey ?? null : null;
     this.status = {
       supported: true,
       running: true,
@@ -413,6 +487,7 @@ export class WorkerSetupRunner {
       if (this.child !== child) return;
       flushBuffers();
       this.child = null;
+      this.activeRedactedSecret = null;
       this.status.running = false;
       this.status.state = 'error';
       this.status.error =
@@ -426,6 +501,7 @@ export class WorkerSetupRunner {
       if (this.child !== child) return;
       flushBuffers();
       this.child = null;
+      this.activeRedactedSecret = null;
       this.status.running = false;
       this.status.exitCode = code;
 
@@ -488,6 +564,7 @@ export class WorkerSetupRunner {
         clearTimeout(forceTimer);
         if (this.child === child) {
           this.child = null;
+          this.activeRedactedSecret = null;
           this.status.running = false;
           this.status.state = 'cancelled';
           this.status.label = 'Setup cancelled.';

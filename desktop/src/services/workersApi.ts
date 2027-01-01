@@ -207,7 +207,22 @@ function fetchMyWorkersRaw(): Promise<BackendMyWorkersResponse> {
   });
 }
 
+export interface MeshAuthKeyResponse {
+  login_server: string;
+  auth_key: string;
+  expires_at: string;
+}
+
 export const workersApi = {
+  /**
+   * Requests a short-lived, single-use Headscale pre-auth key for silent mesh enrollment.
+   */
+  requestMeshAuthKey(): Promise<MeshAuthKeyResponse> {
+    return authorizedRequestJson<MeshAuthKeyResponse>('/api/v1/mesh/auth-key', {
+      method: 'POST',
+    });
+  },
+
   /**
    * Fetches the authenticated operator's active worker mapped to domain telemetry + summary.
    */

@@ -1,0 +1,13 @@
+# Caddy reverse proxy snippet for self-hosted Headscale at https://mesh.65.2.80.12.sslip.io
+# Caddy automatically provisions TLS certificates and handles /ts2021 HTTP upgrades.
+# If Caddy runs on the host (with headscale/docker-compose.headscale.yml), proxy to 127.0.0.1:8080.
+# If Caddy runs inside infra/docker-compose.prod.yml on the same Docker network, proxy to headscale:8080 instead.
+
+mesh.65.2.80.12.sslip.io {
+	reverse_proxy 127.0.0.1:8080 {
+		header_up Host {host}
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		flush_interval -1
+	}
+}

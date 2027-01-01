@@ -1,0 +1,28 @@
+services:
+  headscale:
+    image: docker.io/headscale/headscale:0.26.1
+    container_name: aether-headscale
+    restart: unless-stopped
+    command: serve
+    read_only: true
+    tmpfs:
+      - /var/run/headscale
+    ports:
+      # Control plane HTTP/TS2021 endpoint (expose publicly only via Caddy/Nginx TLS)
+      - "127.0.0.1:8080:8080"
+      # Prometheus metrics endpoint (localhost only)
+      - "127.0.0.1:9090:9090"
+      # Embedded STUN server for NAT traversal across different Wi-Fi networks
+      - "3478:3478/udp"
+    volumes:
+      - ./config/config.yaml:/etc/headscale/config.yaml:ro
+      - headscale-lib:/var/lib/headscale
+    healthcheck:
+      test: ["CMD", "headscale", "health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  headscale-lib:

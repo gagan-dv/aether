@@ -199,8 +199,73 @@ ensure_tailscaled() {
   if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
     systemctl enable --now tailscaled
   fi
-  # Never invoke `tailscale up` automatically; Aether connects via self-hosted mesh auth keys if configured.
+  # Never invoke `tailscale up` to SaaS Tailscale automatically; join self-hosted Headscale via join_headscale_mesh().
   mark_ok "tailscaled"
+}
+
+join_headscale_mesh() {
+  local login_server="${AETHER_MESH_LOGIN_SERVER:-}"
+  local auth_key="${AETHER_MESH_AUTHKEY:-}"
+  # Immediately drop the raw auth key from the environment so child processes never inherit it.
+  unset AETHER_MESH_AUTHKEY
+
+  if [[ -z "$login_server" || -z "$auth_key" ]]; then
+    if command -v tailscale >/dev/null 2>&1 && tailscale status >/dev/null 2>&1; then
+      mark_ok "tailscale-mesh"
+    fi
+    unset auth_key
+    return 0
+  fi
+
+  login_server="${login_server%/}"
+  if [[ "$CHECK_ONLY" -eq 1 ]]; then
+    unset auth_key
+    if command -v tailscale >/dev/null 2>&1 && tailscale status >/dev/null 2>&1; then
+      mark_ok "tailscale-mesh"
+    else
+      mark_missing "tailscale-mesh"
+    fi
+    return 0
+  fi
+
+  if [[ ! "$login_server" =~ ^https?://[a-zA-Z0-9.:-]+(/.*)?$ ]]; then
+    unset auth_key
+    printf '[ERROR] Invalid AETHER_MESH_LOGIN_SERVER URL.\n' >&2
+    exit 1
+  fi
+
+  if ! command -v tailscale >/dev/null 2>&1; then
+    unset auth_key
+    printf '[ERROR] tailscale CLI is unavailable; cannot join mesh.\n' >&2
+    exit 1
+  fi
+
+  if tailscale status >/dev/null 2>&1; then
+    unset auth_key
+    mark_ok "tailscale-mesh"
+    return 0
+  fi
+
+  require_root_for_install
+  local short_host
+  short_host="$(hostname -s 2>/dev/null || echo node)"
+  log_progress 42 "Joining Aether private mesh..."
+  local up_output=""
+  if ! up_output="$(
+    tailscale up \
+      --login-server="$login_server" \
+      --authkey="$auth_key" \
+      --hostname="aether-${short_host}" \
+      --accept-dns=false \
+      --ssh=false 2>&1
+  )"; then
+    up_output="${up_output//$auth_key/[REDACTED]}"
+    unset auth_key
+    printf '[ERROR] Failed to join Headscale mesh: %s\n' "${up_output:-tailscale up failed}" >&2
+    exit 1
+  fi
+  unset auth_key
+  mark_ok "tailscale-mesh"
 }
 
 has_docker_nvidia_runtime() {
@@ -367,6 +432,7 @@ log_progress 15 "NVIDIA GPU detected."
 log_step "2/5" "Checking Docker Engine and tailscaled..."
 ensure_docker
 ensure_tailscaled
+join_headscale_mesh
 log_progress 45 "Docker Engine and tailscaled check complete."
 
 # Step 3: NVIDIA Container Toolkit

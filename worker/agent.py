@@ -22,7 +22,12 @@ from config import DEFAULT_TRAINER_IMAGE, resolve_trainer_image
 from docker_launcher import resolve_interface_for_host
 from gpu_probe import GpuProbeError, GpuProbeResult, probe_gpus
 from job_executor import ActiveJobController, execute_claimed_job
-from mesh_manager import MeshManager, is_mesh_capable
+from mesh_manager import (
+    MeshManager,
+    detect_active_tailscale_ipv4,
+    is_mesh_capable,
+    is_tailscale_ipv4,
+)
 from runner import RunnerConfig, cleanup_orphan_containers
 
 __all__ = [
@@ -32,6 +37,7 @@ __all__ = [
     "main",
     "parse_args",
     "resolve_outbound_ipv4",
+    "resolve_preferred_advertise_host",
     "run_agent",
 ]
 
@@ -109,6 +115,11 @@ def resolve_outbound_ipv4(api_url: str) -> str:
     return str(addr)
 
 
+def resolve_preferred_advertise_host(api_url: str) -> str:
+    """Prefer an active Tailscale/Headscale 100.x.y.z IP over LAN/outbound IPv4."""
+    return detect_active_tailscale_ipv4() or resolve_outbound_ipv4(api_url)
+
+
 def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
     """Merge pydantic-settings defaults with CLI flag overrides."""
     defaults = WorkerSettings()
@@ -160,7 +171,7 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
     raw_advertise = (args.advertise_host or "").strip()
     auto_detected = not raw_advertise or raw_advertise.lower() == "auto"
     advertised_host = (
-        resolve_outbound_ipv4(normalized_api_url) if auto_detected else raw_advertise
+        resolve_preferred_advertise_host(normalized_api_url) if auto_detected else raw_advertise
     )
     ddp_interface = (args.ddp_interface or "").strip() or None if args.ddp_interface else None
     if ddp_interface is None:
@@ -233,6 +244,22 @@ def _run_heartbeat_loop(
             with endpoint_lock:
                 active_advertised_host = str(endpoint_state.get("host") or active_advertised_host)
                 active_ddp_interface = endpoint_state.get("iface")
+
+        if config.advertise_host_auto_detected and not is_tailscale_ipv4(active_advertised_host):
+            detected_ts_ip = detect_active_tailscale_ipv4()
+            if detected_ts_ip is not None:
+                detected_ts_iface = resolve_interface_for_host(detected_ts_ip)
+                active_advertised_host = detected_ts_ip
+                active_ddp_interface = detected_ts_iface
+                if endpoint_state is not None and endpoint_lock is not None:
+                    with endpoint_lock:
+                        endpoint_state["host"] = detected_ts_ip
+                        endpoint_state["iface"] = detected_ts_iface
+                logger.info(
+                    "Detected active Tailscale mesh IP; promoted advertised_host=%s ddp_interface=%s",
+                    detected_ts_ip,
+                    detected_ts_iface,
+                )
 
         try:
             last_probe = gpu_probe()
@@ -375,7 +402,14 @@ def run_agent(
             logger.error("Authentication failed: %s", exc)
             return 2
 
-        mesh_capable = (not config.once) and is_mesh_capable(config.mesh_bin_dir, config.mesh_tun)
+        using_system_mesh = config.advertise_host_auto_detected and is_tailscale_ipv4(
+            config.advertised_host
+        )
+        mesh_capable = (
+            (not config.once)
+            and (not using_system_mesh)
+            and is_mesh_capable(config.mesh_bin_dir, config.mesh_tun)
+        )
         try:
             reg = api.register_worker_with_mesh(
                 worker_name=config.worker_name,

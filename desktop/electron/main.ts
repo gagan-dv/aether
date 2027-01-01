@@ -75,18 +75,7 @@ function createMainWindow(): void {
 
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (event, targetUrl) => {
-    setupUnsubscribe?.();
-  setupUnsubscribe = setupRunner.onProgress((status) => {
-    if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
-      win.webContents.send('aether:setup:progress', status);
-    }
-  });
-  win.on('closed', () => {
-    setupUnsubscribe?.();
-    setupUnsubscribe = null;
-  });
-
-  const devUrl = app.isPackaged ? undefined : process.env.VITE_DEV_SERVER_URL;
+    const devUrl = app.isPackaged ? undefined : process.env.VITE_DEV_SERVER_URL;
     const isDevTarget = devUrl ? targetUrl.startsWith(devUrl) : false;
     const isLocalFile = targetUrl.startsWith('file://');
     if (!isDevTarget && !isLocalFile) {

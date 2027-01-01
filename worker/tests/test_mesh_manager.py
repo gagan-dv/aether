@@ -285,3 +285,54 @@ def test_agent_resolve_mesh_endpoint_uses_kernel_tun_interface() -> None:
         resolve_iface=lambda _ip: None,
     )
     assert (host3, iface3, updated3) == ("100.64.0.99", None, True)
+
+
+def test_detect_active_tailscale_ipv4_and_preferred_advertise_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert mesh_manager.is_tailscale_ipv4("100.64.0.12") is True
+    assert mesh_manager.is_tailscale_ipv4("192.168.1.12") is False
+    assert mesh_manager.is_tailscale_ipv4("not-an-ip") is False
+
+    # Prefers `tailscale ip -4` when connected.
+    monkeypatch.setattr(mesh_manager.shutil, "which", lambda _name: "/usr/bin/tailscale")
+
+    def fake_ts_ip(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert cmd == ["/usr/bin/tailscale", "ip", "-4"]
+        return subprocess.CompletedProcess(cmd, 0, stdout="100.64.0.7\n", stderr="")
+
+    monkeypatch.setattr(mesh_manager.subprocess, "run", fake_ts_ip)
+    assert mesh_manager.detect_active_tailscale_ipv4() == "100.64.0.7"
+    monkeypatch.setattr(agent, "resolve_outbound_ipv4", lambda _url: "192.168.1.50")
+    assert agent.resolve_preferred_advertise_host("https://api.65.2.80.12.sslip.io") == "100.64.0.7"
+
+    # Falls back to `ip -j addr show` when `tailscale` CLI is absent or fails.
+    monkeypatch.setattr(mesh_manager.shutil, "which", lambda _name: None)
+
+    def fake_ip_addr(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert cmd == ["ip", "-j", "addr", "show"]
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=(
+                '[{"ifname":"wlp3s0","addr_info":[{"local":"192.168.1.50"}]},'
+                '{"ifname":"tailscale0","addr_info":[{"local":"100.64.1.25"}]}]'
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(mesh_manager.subprocess, "run", fake_ip_addr)
+    assert mesh_manager.detect_active_tailscale_ipv4() == "100.64.1.25"
+
+    # Falls back to outbound LAN IPv4 when no Tailscale interface exists.
+    def fake_no_ts(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout='[{"ifname":"wlp3s0","addr_info":[{"local":"192.168.1.50"}]}]',
+            stderr="",
+        )
+
+    monkeypatch.setattr(mesh_manager.subprocess, "run", fake_no_ts)
+    assert mesh_manager.detect_active_tailscale_ipv4() is None
+    assert agent.resolve_preferred_advertise_host("https://api.65.2.80.12.sslip.io") == "192.168.1.50"

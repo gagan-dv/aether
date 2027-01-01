@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from importlib.util import find_spec
 import ipaddress
+import json
 import logging
 import os
 from pathlib import Path
@@ -141,6 +142,73 @@ def parse_mesh_ipv4(stdout: str) -> str | None:
             continue
         if addr.version == 4 and addr in TAILSCALE_IPV4_NET:
             return str(addr)
+    return None
+
+
+def is_tailscale_ipv4(host: str | None) -> bool:
+    """Return True when host is a valid IPv4 address inside Tailscale's 100.64.0.0/10 range."""
+    raw = (host or "").strip()
+    if not raw:
+        return False
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return False
+    return addr.version == 4 and addr in TAILSCALE_IPV4_NET
+
+
+def detect_active_tailscale_ipv4() -> str | None:
+    """Return an active 100.64.0.0/10 IPv4 from system `tailscale ip -4` or a `tailscale*` interface."""
+    tailscale_bin = shutil.which("tailscale")
+    if tailscale_bin:
+        try:
+            proc = subprocess.run(
+                [tailscale_bin, "ip", "-4"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                parsed = parse_mesh_ipv4(proc.stdout)
+                if parsed is not None:
+                    return parsed
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    try:
+        ip_proc = subprocess.run(
+            ["ip", "-j", "addr", "show"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if ip_proc.returncode != 0 or not ip_proc.stdout:
+        return None
+    try:
+        payload = json.loads(ip_proc.stdout)
+    except ValueError:
+        return None
+    if not isinstance(payload, list):
+        return None
+    for entry in payload:
+        if not isinstance(entry, dict):
+            continue
+        ifname = str(entry.get("ifname") or "").strip().lower()
+        if not ifname.startswith("tailscale"):
+            continue
+        addr_info = entry.get("addr_info")
+        if not isinstance(addr_info, list):
+            continue
+        for item in addr_info:
+            if not isinstance(item, dict):
+                continue
+            local_ip = str(item.get("local") or "").strip()
+            if is_tailscale_ipv4(local_ip):
+                return local_ip
     return None
 
 
