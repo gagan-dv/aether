@@ -5,7 +5,7 @@
   "description": "Aether peer-to-peer GPU compute desktop client",
   "author": "Aether Contributors <dev@aether.local>",
   "license": "MIT",
-  "homepage": "https://github.com/gagan-v/Aether",
+  "homepage": "https://github.com/gagan-dv/aether",
   "desktopName": "aether-desktop",
   "type": "module",
   "main": "dist-electron/main.js",

@@ -13,10 +13,10 @@ import zipfile
 import pytest
 
 import archive_utils
+import ddp_network
 import deps_prep
 import deps_staging
 from deps_staging import RequirementsValidationError, ensure_pip_wheel_cache_dir
-import docker_launcher
 import gpu_probe
 import safety
 from shared import aether_policy
@@ -120,7 +120,7 @@ def test_deps_prep_miss_downloads_then_installs_and_reports_wheel_hint(
 
 def test_pip_wheel_cache_fail_closed_permissions_and_custom_parent(tmp_path: Path) -> None:
     # Refuses creating cache directly under shared /tmp root.
-    with pytest.raises(docker_launcher.RunnerError, match="shared directory"):
+    with pytest.raises(ddp_network.RunnerError, match="shared directory"):
         ensure_pip_wheel_cache_dir(Path("/tmp/aether-forbidden-direct-cache"), user="10001:10001")
 
     # Custom parent with open mode gets hardened to 0o700 and cache has zero world bits.
@@ -137,10 +137,10 @@ def test_pip_wheel_cache_fail_closed_permissions_and_custom_parent(tmp_path: Pat
 def test_virtual_interface_filter_and_deduplicated_resolution(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert docker_launcher._is_virtual_or_loopback_interface("lo")
-    assert docker_launcher._is_virtual_or_loopback_interface("docker0")
-    assert not docker_launcher._is_virtual_or_loopback_interface("local0")
-    assert not docker_launcher._is_virtual_or_loopback_interface("tailscale0")
+    assert ddp_network._is_virtual_or_loopback_interface("lo")
+    assert ddp_network._is_virtual_or_loopback_interface("docker0")
+    assert not ddp_network._is_virtual_or_loopback_interface("local0")
+    assert not ddp_network._is_virtual_or_loopback_interface("tailscale0")
 
     calls: list[str] = []
 
@@ -148,8 +148,8 @@ def test_virtual_interface_filter_and_deduplicated_resolution(
         calls.append(host or "")
         return None
 
-    monkeypatch.setattr(docker_launcher, "resolve_interface_for_host", fake_resolve)
-    env = docker_launcher.build_distributed_env(
+    monkeypatch.setattr(ddp_network, "resolve_interface_for_host", fake_resolve)
+    env = ddp_network.build_distributed_env(
         world_size=2,
         worker_rank=0,
         master_addr="100.64.0.10",

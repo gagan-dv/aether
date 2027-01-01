@@ -36,18 +36,6 @@ export interface AetherWorkerBridge {
   status: () => Promise<ManagedWorkerStatus>;
 }
 
-export interface LanDiscoveredServer {
-  ip: string;
-  port: number;
-  url: string;
-  hostname?: string;
-  source: 'udp' | 'mdns';
-}
-
-export interface AetherDiscoveryBridge {
-  scan: () => Promise<LanDiscoveredServer[]>;
-}
-
 export interface GpuSetupRunOptions {
   checkOnly?: boolean;
   image?: string;
@@ -88,7 +76,6 @@ declare global {
   interface Window {
     aetherDesktop?: AetherDesktopBridge;
     aetherWorker?: AetherWorkerBridge;
-    aetherDiscovery?: AetherDiscoveryBridge;
     aetherSetup?: AetherSetupBridge;
   }
 }

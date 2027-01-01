@@ -382,6 +382,13 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
                     const reachability = liveGpu
                       ? reachabilityByWorker[liveGpu.worker_id]
                       : undefined;
+                    const reachabilityBadge = reachability
+                      ? formatPeerReachabilityBadge(
+                          reachability,
+                          peerStatus,
+                          NETWORK_CLASS_LABEL[reachability.network_class],
+                        )
+                      : null;
                     const isProbing = Boolean(
                       liveGpu && probingWorkerIds[liveGpu.worker_id],
                     );
@@ -418,25 +425,18 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
                               <span className="peer-host-label mono-data">
                                 Host: {friend.node_label}
                               </span>
-                              {reachability ? (() => {
-                                const badge = formatPeerReachabilityBadge(
-                                  reachability,
-                                  peerStatus,
-                                  NETWORK_CLASS_LABEL[reachability.network_class],
-                                );
-                                return (
+                              {reachabilityBadge ? (
+                                <span
+                                  className={`reachability-pill mono-data is-${reachabilityBadge.tone}`}
+                                  title={reachabilityBadge.title}
+                                >
                                   <span
-                                    className={`reachability-pill mono-data is-${badge.tone}`}
-                                    title={badge.title}
-                                  >
-                                    <span
-                                      className={`reachability-dot is-${badge.tone}`}
-                                      aria-hidden="true"
-                                    />
-                                    <span>{badge.label}</span>
-                                  </span>
-                                );
-                              })() : null}
+                                    className={`reachability-dot is-${reachabilityBadge.tone}`}
+                                    aria-hidden="true"
+                                  />
+                                  <span>{reachabilityBadge.label}</span>
+                                </span>
+                              ) : null}
                             </div>
                             <div className="peer-live-hardware mono-data">
                               {liveGpu ? (

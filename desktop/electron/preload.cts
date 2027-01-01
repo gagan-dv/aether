@@ -22,10 +22,6 @@ contextBridge.exposeInMainWorld('aetherWorker', {
   status: () => ipcRenderer.invoke('aether:worker:status'),
 });
 
-contextBridge.exposeInMainWorld('aetherDiscovery', {
-  scan: () => ipcRenderer.invoke('aether:discovery:scan'),
-});
-
 contextBridge.exposeInMainWorld('aetherSetup', {
   start: (options?: SetupRunOptions) =>
     ipcRenderer.invoke('aether:setup:start', options),

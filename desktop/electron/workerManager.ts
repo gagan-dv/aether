@@ -1,7 +1,15 @@
-import { spawn, type SpawnOptions } from 'node:child_process';
+import { type SpawnOptions } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {
+  appendCappedLogLines,
+  buildHostResourceCandidates,
+  createProcessLineBuffer,
+  spawnDesktopSubprocess,
+  terminateManagedChild,
+  type ManagedChildProcessLike,
+} from './managedSubprocess.js';
 
 export interface WorkerStartOptions {
   apiUrl: string;
@@ -26,20 +34,10 @@ export interface WorkerRuntimePaths {
   pythonBin: string;
 }
 
-export interface ReadableStreamLike {
-  on(event: 'data', listener: (chunk: Buffer | string) => void): unknown;
-}
+export type { ManagedReadableStreamLike as ReadableStreamLike } from './managedSubprocess.js';
 
-export interface ChildProcessLike {
-  pid?: number;
-  exitCode: number | null;
+export interface ChildProcessLike extends ManagedChildProcessLike {
   killed: boolean;
-  stdout: ReadableStreamLike | null;
-  stderr: ReadableStreamLike | null;
-  once(event: 'error', listener: (err: Error) => void): unknown;
-  once(event: 'exit', listener: (code: number | null) => void): unknown;
-  on(event: 'exit', listener: (code: number | null) => void): unknown;
-  kill(signal?: NodeJS.Signals | number): boolean;
 }
 
 export interface WorkerHostAdapter {
@@ -78,35 +76,18 @@ export function createNodeWorkerHostAdapter(
 ): WorkerHostAdapter {
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
-  const getCwd = options.cwd ?? (() => process.cwd());
-  const fallbackDir = options.fallbackDir ?? getCwd();
 
   return {
     env,
     platform,
     now: () => new Date().toISOString(),
     spawnProcess: (command, args, spawnOptions) =>
-      spawn(command, args, spawnOptions),
+      spawnDesktopSubprocess(command, args, spawnOptions),
     resolveWorkerPaths: () => {
-      const candidates: string[] = [];
-      if (options.isPackaged) {
-        if (typeof options.resourcesPath === 'string' && options.resourcesPath) {
-          candidates.push(path.join(options.resourcesPath, 'worker'));
-        }
-      } else {
-        const appPath = options.getAppPath();
-        const cwd = getCwd();
-        candidates.push(
-          path.resolve(appPath, '..', 'worker'),
-          path.resolve(appPath, 'worker'),
-          path.resolve(fallbackDir, '../../worker'),
-          path.resolve(cwd, '..', 'worker'),
-          path.resolve(cwd, 'worker'),
-        );
-        if (typeof options.resourcesPath === 'string' && options.resourcesPath) {
-          candidates.push(path.join(options.resourcesPath, 'worker'));
-        }
-      }
+      const candidates = buildHostResourceCandidates(options, ['worker'], {
+        includeAppPathDirect: true,
+        includeResourcesInDev: true,
+      });
 
       for (const dir of candidates) {
         const agentScript = path.join(dir, 'agent.py');
@@ -224,22 +205,16 @@ export class ManagedWorkerController {
     };
   }
 
-  private pushLogLines(chunk: string, redactedTokens: ReadonlySet<string>): void {
-    let sanitized = chunk;
+  private pushLogLine(rawLine: string, redactedTokens: ReadonlySet<string>): void {
+    let sanitized = rawLine;
     for (const token of redactedTokens) {
       if (token) {
         sanitized = sanitized.split(token).join('[REDACTED]');
       }
     }
-    const lines = sanitized
-      .split(/\r?\n/)
-      .map((line) => line.trimEnd())
-      .filter((line) => line.length > 0);
-    if (lines.length === 0) return;
-    this.recentLogs.push(...lines);
-    if (this.recentLogs.length > MAX_LOG_LINES) {
-      this.recentLogs = this.recentLogs.slice(-MAX_LOG_LINES);
-    }
+    const cleaned = sanitized.trimEnd();
+    if (!cleaned) return;
+    this.recentLogs = appendCappedLogLines(this.recentLogs, [cleaned], MAX_LOG_LINES);
   }
 
   private clearActiveChildState(child: ChildProcessLike): void {
@@ -304,42 +279,11 @@ export class ManagedWorkerController {
     );
     this.child = child;
 
-    let stdoutBuffer = '';
-    let stderrBuffer = '';
-
-    const handleStreamChunk = (stream: 'stdout' | 'stderr', buf: Buffer | string) => {
-      if (this.child !== child) return;
-      const text = buf.toString('utf-8');
-      const combined = (stream === 'stdout' ? stdoutBuffer : stderrBuffer) + text;
-      const parts = combined.split(/\r?\n/);
-      const trailing = parts.pop() ?? '';
-      if (stream === 'stdout') {
-        stdoutBuffer = trailing;
-      } else {
-        stderrBuffer = trailing;
-      }
-      if (parts.length > 0) {
-        this.pushLogLines(parts.join('\n'), redactedTokens);
-      }
-    };
-
-    const flushStreamBuffers = () => {
-      if (stdoutBuffer) {
-        this.pushLogLines(stdoutBuffer, redactedTokens);
-        stdoutBuffer = '';
-      }
-      if (stderrBuffer) {
-        this.pushLogLines(stderrBuffer, redactedTokens);
-        stderrBuffer = '';
-      }
-    };
-
-    child.stdout?.on('data', (buf) => {
-      handleStreamChunk('stdout', buf);
+    const lineBuffer = createProcessLineBuffer({
+      isActive: () => this.child === child,
+      onLine: (line) => this.pushLogLine(line, redactedTokens),
     });
-    child.stderr?.on('data', (buf) => {
-      handleStreamChunk('stderr', buf);
-    });
+    lineBuffer.attach(child);
 
     await new Promise<void>((resolve) => {
       let settled = false;
@@ -363,7 +307,7 @@ export class ManagedWorkerController {
           done();
           return;
         }
-        flushStreamBuffers();
+        lineBuffer.flush();
         this.clearActiveChildState(child);
         this.state = 'error';
         this.error = `Unable to launch Python worker (${runtime.pythonBin}): ${err.message}`;
@@ -375,7 +319,7 @@ export class ManagedWorkerController {
           done();
           return;
         }
-        flushStreamBuffers();
+        lineBuffer.flush();
         const wasIntentional = this.stoppingIntentional;
         this.clearActiveChildState(child);
         this.exitCode = code;
@@ -414,12 +358,11 @@ export class ManagedWorkerController {
     }
 
     this.stoppingIntentional = true;
-    const stopTask = new Promise<ManagedWorkerStatus>((resolve) => {
-      let finished = false;
-      const finalize = () => {
-        if (finished) return;
-        finished = true;
-        clearTimeout(forceTimer);
+    const stopTask = terminateManagedChild({
+      child,
+      platform: this.host.platform,
+      graceMs: this.stopGraceMs,
+      onFinalize: () => {
         if (this.child === child) {
           this.clearActiveChildState(child);
           this.state = 'stopped';
@@ -428,31 +371,8 @@ export class ManagedWorkerController {
         if (this.stopPromise === stopTask) {
           this.stopPromise = null;
         }
-        resolve(this.getStatus());
-      };
-
-      child.once('exit', () => finalize());
-      try {
-        if (this.host.platform === 'win32') {
-          child.kill();
-        } else {
-          child.kill('SIGTERM');
-        }
-      } catch {
-        finalize();
-        return;
-      }
-
-      const forceTimer = setTimeout(() => {
-        if (child.exitCode === null) {
-          try {
-            child.kill('SIGKILL');
-          } catch {
-            // Process already gone.
-          }
-        }
-        finalize();
-      }, this.stopGraceMs);
+        return this.getStatus();
+      },
     });
     this.stopPromise = stopTask;
 

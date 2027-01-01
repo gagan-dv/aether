@@ -1,7 +1,11 @@
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   WorkerSetupRunner,
+  createNodeSetupHostAdapter,
   parseSetupProgressLine,
   validateSetupOptions,
   type SetupChildProcessLike,
@@ -23,7 +27,7 @@ class FakeSetupChild extends EventEmitter implements SetupChildProcessLike {
   }
 }
 
-function makeHost(scriptPath: string | null = '/opt/Aether/scripts/setup-worker.sh') {
+function makeHost(scriptPath: string | null = '/opt/Aether/resources/scripts/setup-worker.sh') {
   const children: FakeSetupChild[] = [];
   const spawnProcess = vi.fn(() => {
     const child = new FakeSetupChild();
@@ -49,9 +53,9 @@ afterEach(() => {
 
 describe('setupRunner progress parser, allowlist validation, and IPC runner', () => {
   it('parses step, progress, no-gpu, check, and error lines accurately', () => {
-    expect(parseSetupProgressLine('[STEP 2/4] Checking Docker Engine...')).toEqual({
+    expect(parseSetupProgressLine('[STEP 2/5] Checking Docker Engine...')).toEqual({
       step: 2,
-      totalSteps: 4,
+      totalSteps: 5,
       label: 'Checking Docker Engine...',
     });
     expect(parseSetupProgressLine('[PROGRESS 125%] Done')).toEqual({
@@ -93,12 +97,12 @@ describe('setupRunner progress parser, allowlist validation, and IPC runner', ()
     await runner.start({ checkOnly: false });
     expect(spawnProcess).toHaveBeenCalledWith(
       'pkexec',
-      ['/opt/Aether/scripts/setup-worker.sh'],
+      ['/opt/Aether/resources/scripts/setup-worker.sh'],
       expect.objectContaining({ shell: false }),
     );
 
     const child = children[0];
-    child.stdout.emit('data', '[STEP 1/4] Checking GPU\n[PROGR');
+    child.stdout.emit('data', '[STEP 1/5] Checking GPU\n[PROGR');
     child.stdout.emit('data', 'ESS 40%] Installing Docker\n');
     child.exitCode = 0;
     child.emit('exit', 0);
@@ -106,6 +110,7 @@ describe('setupRunner progress parser, allowlist validation, and IPC runner', ()
     const final = runner.getStatus();
     expect(final.state).toBe('completed');
     expect(final.step).toBe(1);
+    expect(final.totalSteps).toBe(5);
     expect(final.percent).toBe(100);
     expect(events).toContain(40);
     expect(final.error).toBeNull();
@@ -161,5 +166,33 @@ describe('setupRunner progress parser, allowlist validation, and IPC runner', ()
     expect(children[2].killSignals).toContain('SIGTERM');
     expect(cancelled.state).toBe('cancelled');
     expect(cancelled.running).toBe(false);
+  });
+
+  it('resolves setup-worker.sh from resourcesPath/scripts in packaged mode', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-setup-pack-'));
+    try {
+      const resourcesDir = path.join(tmpRoot, 'resources');
+      const scriptFile = path.join(resourcesDir, 'scripts', 'setup-worker.sh');
+      fs.mkdirSync(path.dirname(scriptFile), { recursive: true });
+      fs.writeFileSync(scriptFile, '#!/bin/sh\nexit 0\n');
+
+      const packaged = createNodeSetupHostAdapter({
+        isPackaged: true,
+        getAppPath: () => path.join(resourcesDir, 'app.asar'),
+        resourcesPath: resourcesDir,
+        platform: 'linux',
+      });
+      expect(packaged.resolveScriptPath()).toBe(fs.realpathSync(scriptFile));
+
+      const nonLinux = createNodeSetupHostAdapter({
+        isPackaged: true,
+        getAppPath: () => path.join(resourcesDir, 'app.asar'),
+        resourcesPath: resourcesDir,
+        platform: 'win32',
+      });
+      expect(nonLinux.resolveScriptPath()).toBeNull();
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

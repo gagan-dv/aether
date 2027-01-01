@@ -4,6 +4,7 @@ import type {
   PeerReachabilityResult,
 } from '../types/aether';
 import { AETHER_ID_REGEX } from '../utils/domainPolicy';
+import type { PeerDisplayStatus } from '../utils/peerStatus';
 
 export interface PeersWorkflowAdapter {
   lookupPeerByAetherId: (aetherId: string) => Promise<PeerLookupResult>;
@@ -168,7 +169,7 @@ export interface PeerReachabilityBadge {
  */
 export function formatPeerReachabilityBadge(
   reachability: PeerReachabilityResult,
-  peerStatus: string,
+  peerStatus: PeerDisplayStatus,
   networkLabel: string,
 ): PeerReachabilityBadge {
   if (reachability.reachable) {

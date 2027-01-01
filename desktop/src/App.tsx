@@ -193,6 +193,9 @@ export function App() {
     }
   }, [workerActionBusy]);
 
+  const handleStartManagedWorkerRef = useRef<() => Promise<void>>(async () => {});
+  handleStartManagedWorkerRef.current = handleStartManagedWorker;
+
   const isWorkerActive = Boolean(
     managedWorkerStatus?.running || managedWorkerStatus?.state === 'starting',
   );
@@ -244,10 +247,10 @@ export function App() {
         !next.checkOnly &&
         !next.noGpuDetected
       ) {
-        void handleStartManagedWorker();
+        void handleStartManagedWorkerRef.current();
       }
     });
-  }, [handleStartManagedWorker]);
+  }, []);
 
   useEffect(() => {
     void syncManagedWorkerStatus();

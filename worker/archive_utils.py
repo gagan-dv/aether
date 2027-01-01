@@ -13,7 +13,7 @@ import tarfile
 import zipfile
 
 import docker
-from docker.errors import APIError, DockerException
+from docker.errors import APIError, DockerException, ImageNotFound
 from requests.exceptions import RequestException
 
 from config import DEFAULT_TRAINER_IMAGE
@@ -220,24 +220,34 @@ def remove_tree_safe(
 
     if client is not None:
         try:
-            for candidate in cleanup_targets:
-                if not candidate.exists():
-                    continue
+            images_api = getattr(client, "images", None)
+            has_local_image = False
+            if images_api is not None:
                 try:
-                    client.containers.run(
-                        image=image,
-                        command=["sh", "-c", "rm -rf /cleanup/* /cleanup/.[!.]* 2>/dev/null || true"],
-                        user=user,
-                        network_mode="none",
-                        cap_drop=["ALL"],
-                        security_opt=["no-new-privileges:true"],
-                        read_only=True,
-                        labels={"aether.managed": "true"},
-                        volumes={str(candidate): {"bind": "/cleanup", "mode": "rw"}},
-                        remove=True,
-                    )
-                except (APIError, DockerException, RequestException, OSError):
-                    pass
+                    images_api.get(image)
+                    has_local_image = True
+                except (ImageNotFound, APIError, DockerException, RequestException, OSError):
+                    has_local_image = False
+
+            if has_local_image:
+                for candidate in cleanup_targets:
+                    if not candidate.exists():
+                        continue
+                    try:
+                        client.containers.run(
+                            image=image,
+                            command=["sh", "-c", "rm -rf /cleanup/* /cleanup/.[!.]* 2>/dev/null || true"],
+                            user=user,
+                            network_mode="none",
+                            cap_drop=["ALL"],
+                            security_opt=["no-new-privileges:true"],
+                            read_only=True,
+                            labels={"aether.managed": "true"},
+                            volumes={str(candidate): {"bind": "/cleanup", "mode": "rw"}},
+                            remove=True,
+                        )
+                    except (APIError, DockerException, RequestException, OSError):
+                        pass
         finally:
             if owns_client:
                 client.close()

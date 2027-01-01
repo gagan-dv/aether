@@ -31,6 +31,7 @@ from deps_staging import (
     stage_job_dependencies,
     validate_requirements_file,
 )
+from ddp_network import build_distributed_env, format_distributed_failure
 from docker_launcher import (
     DEFAULT_IMAGE,
     MAX_RETAINED_LOGS,
@@ -40,10 +41,8 @@ from docker_launcher import (
     TrainContainerSpec,
     build_base_labels,
     build_container_name,
-    build_distributed_env,
     build_train_container_spec,
     cleanup_orphan_containers,
-    format_distributed_failure,
 )
 from gpu_probe import GpuProbeError, GpuProbeResult, probe_gpus
 from safety import SafetyScanResult, scan_directory

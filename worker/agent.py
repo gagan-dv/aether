@@ -18,13 +18,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from api_client import TokenManager, WorkerControlPlaneClient
 from config import DEFAULT_TRAINER_IMAGE, resolve_trainer_image
-from docker_launcher import resolve_interface_for_host
+from ddp_network import resolve_interface_for_host
 from gpu_probe import GpuProbeError, GpuProbeResult, probe_gpus
 from job_executor import ActiveJobController, execute_claimed_job
-from mesh_manager import (
-    detect_active_tailscale_ipv4,
-    is_tailscale_ipv4,
-)
+from mesh_manager import detect_active_tailscale_ipv4
 from runner import RunnerConfig, cleanup_orphan_containers
 
 __all__ = [
@@ -60,8 +57,6 @@ class WorkerSettings(BaseSettings):
     listen_port: int = 8765
     advertise_host: str | None = None
     ddp_interface: str | None = None
-    mesh_bin_dir: str | None = None
-    mesh_tun: str | None = None
     trainer_image: str = DEFAULT_TRAINER_IMAGE
     heartbeat_interval_seconds: float = 5.0
 
@@ -86,8 +81,6 @@ class WorkerConfig:
     advertised_host: str = "127.0.0.1"
     advertise_host_auto_detected: bool = False
     ddp_interface: str | None = None
-    mesh_bin_dir: str | None = None
-    mesh_tun: str | None = None
 
 
 def resolve_outbound_ipv4(api_url: str) -> str:
@@ -190,23 +183,7 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
         advertised_host=advertised_host,
         advertise_host_auto_detected=auto_detected,
         ddp_interface=ddp_interface,
-        mesh_bin_dir=defaults.mesh_bin_dir,
-        mesh_tun=defaults.mesh_tun,
     )
-
-
-def _resolve_mesh_endpoint(
-    *,
-    mesh_ip: str | None,
-    fallback_host: str,
-    fallback_interface: str | None,
-    resolve_iface=resolve_interface_for_host,
-) -> tuple[str, str | None, bool]:
-    """Return `(advertised_host, ddp_interface, updated)` for a kernel-TUN mesh IP."""
-    if mesh_ip is None:
-        return fallback_host, fallback_interface, False
-    mesh_iface = resolve_iface(mesh_ip)
-    return mesh_ip, mesh_iface, True
 
 
 def _run_heartbeat_loop(
@@ -222,41 +199,13 @@ def _run_heartbeat_loop(
     initial_probe: GpuProbeResult,
     active_advertised_host: str,
     active_ddp_interface: str | None,
-    endpoint_state: dict[str, str | None] | None = None,
-    endpoint_lock: threading.Lock | None = None,
-    endpoint_updated_event: threading.Event | None = None,
     gpu_probe: Callable[[], GpuProbeResult] = probe_gpus,
 ) -> None:
     last_probe = initial_probe
     while not stop_event.is_set():
-        if endpoint_updated_event is not None:
-            endpoint_updated_event.wait(timeout=config.heartbeat_interval_seconds)
-            endpoint_updated_event.clear()
-        else:
-            stop_event.wait(timeout=config.heartbeat_interval_seconds)
+        stop_event.wait(timeout=config.heartbeat_interval_seconds)
         if stop_event.is_set():
             break
-
-        if endpoint_state is not None and endpoint_lock is not None:
-            with endpoint_lock:
-                active_advertised_host = str(endpoint_state.get("host") or active_advertised_host)
-                active_ddp_interface = endpoint_state.get("iface")
-
-        if config.advertise_host_auto_detected and not is_tailscale_ipv4(active_advertised_host):
-            detected_ts_ip = detect_active_tailscale_ipv4()
-            if detected_ts_ip is not None:
-                detected_ts_iface = resolve_interface_for_host(detected_ts_ip)
-                active_advertised_host = detected_ts_ip
-                active_ddp_interface = detected_ts_iface
-                if endpoint_state is not None and endpoint_lock is not None:
-                    with endpoint_lock:
-                        endpoint_state["host"] = detected_ts_ip
-                        endpoint_state["iface"] = detected_ts_iface
-                logger.info(
-                    "Detected active Tailscale mesh IP; promoted advertised_host=%s ddp_interface=%s",
-                    detected_ts_ip,
-                    detected_ts_iface,
-                )
 
         try:
             last_probe = gpu_probe()
@@ -440,12 +389,6 @@ def run_agent(
 
         active_advertised_host = config.advertised_host
         active_ddp_interface = config.ddp_interface
-        endpoint_state: dict[str, str | None] = {
-            "host": active_advertised_host,
-            "iface": active_ddp_interface,
-        }
-        endpoint_lock = threading.Lock()
-        endpoint_updated_event = threading.Event()
 
         logger.info(
             "Registered worker=%s (%s) trainer_image=%s advertised_host=%s ddp_interface=%s with %d GPU(s); sharing_enabled=%s",
@@ -469,9 +412,6 @@ def run_agent(
             initial_probe=initial_probe,
             active_advertised_host=active_advertised_host,
             active_ddp_interface=active_ddp_interface,
-            endpoint_state=endpoint_state,
-            endpoint_lock=endpoint_lock,
-            endpoint_updated_event=endpoint_updated_event,
             gpu_probe=gpu_probe,
         )
 

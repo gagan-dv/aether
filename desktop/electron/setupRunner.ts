@@ -1,6 +1,14 @@
-import { spawn, type SpawnOptions } from 'node:child_process';
-import fs from 'node:fs';
-import path from 'node:path';
+import { type SpawnOptions } from 'node:child_process';
+import {
+  appendCappedLogLines,
+  buildHostResourceCandidates,
+  createProcessLineBuffer,
+  resolveFirstRegularFile,
+  spawnDesktopSubprocess,
+  terminateManagedChild,
+  type ManagedChildProcessLike,
+  type ManagedReadableStreamLike,
+} from './managedSubprocess.js';
 
 export interface SetupRunOptions {
   checkOnly?: boolean;
@@ -31,20 +39,8 @@ export interface SetupProgressStatus {
   recentLogs: string[];
 }
 
-export interface SetupReadableStreamLike {
-  on(event: 'data', listener: (chunk: Buffer | string) => void): unknown;
-}
-
-export interface SetupChildProcessLike {
-  pid?: number;
-  exitCode: number | null;
-  stdout: SetupReadableStreamLike | null;
-  stderr: SetupReadableStreamLike | null;
-  once(event: 'error', listener: (err: Error) => void): unknown;
-  once(event: 'exit', listener: (code: number | null) => void): unknown;
-  on(event: 'exit', listener: (code: number | null) => void): unknown;
-  kill(signal?: NodeJS.Signals | number): boolean;
-}
+export type SetupReadableStreamLike = ManagedReadableStreamLike;
+export type SetupChildProcessLike = ManagedChildProcessLike;
 
 export interface SetupHostAdapter {
   resolveScriptPath: () => string | null;
@@ -175,47 +171,21 @@ export function createNodeSetupHostAdapter(
   options: NodeSetupHostOptions,
 ): SetupHostAdapter {
   const platform = options.platform ?? process.platform;
-  const getCwd = options.cwd ?? (() => process.cwd());
-  const fallbackDir = options.fallbackDir ?? getCwd();
 
   return {
     platform,
     spawnProcess: (command, args, spawnOptions) =>
-      spawn(command, args, spawnOptions),
+      spawnDesktopSubprocess(command, args, spawnOptions),
     resolveScriptPath: () => {
       if (platform !== 'linux') {
         return null;
       }
-      const candidates: string[] = [];
-      if (options.isPackaged) {
-        candidates.push('/opt/Aether/scripts/setup-worker.sh');
-        if (typeof options.resourcesPath === 'string' && options.resourcesPath) {
-          candidates.push(path.join(options.resourcesPath, 'scripts', 'setup-worker.sh'));
-        }
-      } else {
-        const appPath = options.getAppPath();
-        const cwd = getCwd();
-        candidates.push(
-          path.resolve(appPath, '..', 'scripts', 'setup-worker.sh'),
-          path.resolve(fallbackDir, '../../scripts', 'setup-worker.sh'),
-          path.resolve(cwd, '..', 'scripts', 'setup-worker.sh'),
-          path.resolve(cwd, 'scripts', 'setup-worker.sh'),
-        );
-      }
-
-      for (const candidate of candidates) {
-        try {
-          if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-            const real = fs.realpathSync(candidate);
-            if (path.basename(real) === 'setup-worker.sh') {
-              return real;
-            }
-          }
-        } catch {
-          continue;
-        }
-      }
-      return null;
+      const candidates = buildHostResourceCandidates(
+        options,
+        ['scripts', 'setup-worker.sh'],
+        { packagedFallbacks: ['/opt/Aether/resources/scripts/setup-worker.sh'] },
+      );
+      return resolveFirstRegularFile(candidates, 'setup-worker.sh');
     },
   };
 }
@@ -286,11 +256,11 @@ export class WorkerSetupRunner {
     const trimmed = rawLine.trimEnd();
     if (!trimmed) return;
 
-    const nextLogs = [...this.status.recentLogs, trimmed];
-    if (nextLogs.length > MAX_LOG_LINES) {
-      nextLogs.splice(0, nextLogs.length - MAX_LOG_LINES);
-    }
-    this.status.recentLogs = nextLogs;
+    this.status.recentLogs = appendCappedLogLines(
+      this.status.recentLogs,
+      [trimmed],
+      MAX_LOG_LINES,
+    );
 
     const parsed = parseSetupProgressLine(trimmed);
     if (parsed.step !== undefined) {
@@ -377,41 +347,15 @@ export class WorkerSetupRunner {
     });
     this.child = child;
 
-    let stdoutBuffer = '';
-    let stderrBuffer = '';
-
-    const handleChunk = (stream: 'stdout' | 'stderr', buf: Buffer | string) => {
-      if (this.child !== child) return;
-      const combined = (stream === 'stdout' ? stdoutBuffer : stderrBuffer) + buf.toString('utf-8');
-      const parts = combined.split(/\r?\n/);
-      const trailing = parts.pop() ?? '';
-      if (stream === 'stdout') {
-        stdoutBuffer = trailing;
-      } else {
-        stderrBuffer = trailing;
-      }
-      for (const line of parts) {
-        this.applyLine(line);
-      }
-    };
-
-    const flushBuffers = () => {
-      if (stdoutBuffer) {
-        this.applyLine(stdoutBuffer);
-        stdoutBuffer = '';
-      }
-      if (stderrBuffer) {
-        this.applyLine(stderrBuffer);
-        stderrBuffer = '';
-      }
-    };
-
-    child.stdout?.on('data', (buf) => handleChunk('stdout', buf));
-    child.stderr?.on('data', (buf) => handleChunk('stderr', buf));
+    const lineBuffer = createProcessLineBuffer({
+      isActive: () => this.child === child,
+      onLine: (line) => this.applyLine(line),
+    });
+    lineBuffer.attach(child);
 
     child.once('error', (err) => {
       if (this.child !== child) return;
-      flushBuffers();
+      lineBuffer.flush();
       this.child = null;
       this.status.running = false;
       this.status.state = 'error';
@@ -424,7 +368,7 @@ export class WorkerSetupRunner {
 
     child.on('exit', (code) => {
       if (this.child !== child) return;
-      flushBuffers();
+      lineBuffer.flush();
       this.child = null;
       this.status.running = false;
       this.status.exitCode = code;
@@ -480,12 +424,11 @@ export class WorkerSetupRunner {
     }
 
     this.cancelRequested = true;
-    const stopTask = new Promise<SetupProgressStatus>((resolve) => {
-      let finished = false;
-      const finalize = () => {
-        if (finished) return;
-        finished = true;
-        clearTimeout(forceTimer);
+    const stopTask = terminateManagedChild({
+      child,
+      platform: this.host.platform,
+      graceMs: this.stopGraceMs,
+      onFinalize: () => {
         if (this.child === child) {
           this.child = null;
           this.status.running = false;
@@ -497,27 +440,8 @@ export class WorkerSetupRunner {
         if (this.stopPromise === stopTask) {
           this.stopPromise = null;
         }
-        resolve(this.getStatus());
-      };
-
-      child.once('exit', () => finalize());
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        finalize();
-        return;
-      }
-
-      const forceTimer = setTimeout(() => {
-        if (child.exitCode === null) {
-          try {
-            child.kill('SIGKILL');
-          } catch {
-            // Process already gone.
-          }
-        }
-        finalize();
-      }, this.stopGraceMs);
+        return this.getStatus();
+      },
     });
     this.stopPromise = stopTask;
     return stopTask;

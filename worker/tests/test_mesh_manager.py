@@ -261,32 +261,6 @@ def test_mesh_manager_cleans_up_on_join_failure(
     assert not (base_dir / "aether-w-fail" / "tailscaled.sock").exists()
 
 
-def test_agent_resolve_mesh_endpoint_uses_kernel_tun_interface() -> None:
-    host, iface, updated = agent._resolve_mesh_endpoint(
-        mesh_ip=None,
-        fallback_host="192.168.1.20",
-        fallback_interface="wlp3s0",
-        resolve_iface=lambda _ip: "tailscale0",
-    )
-    assert (host, iface, updated) == ("192.168.1.20", "wlp3s0", False)
-
-    host2, iface2, updated2 = agent._resolve_mesh_endpoint(
-        mesh_ip="100.64.0.99",
-        fallback_host="192.168.1.20",
-        fallback_interface="wlp3s0",
-        resolve_iface=lambda _ip: "tailscale0",
-    )
-    assert (host2, iface2, updated2) == ("100.64.0.99", "tailscale0", True)
-
-    host3, iface3, updated3 = agent._resolve_mesh_endpoint(
-        mesh_ip="100.64.0.99",
-        fallback_host="192.168.1.20",
-        fallback_interface="wlp3s0",
-        resolve_iface=lambda _ip: None,
-    )
-    assert (host3, iface3, updated3) == ("100.64.0.99", None, True)
-
-
 def test_detect_active_tailscale_ipv4_and_preferred_advertise_host(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -336,3 +310,51 @@ def test_detect_active_tailscale_ipv4_and_preferred_advertise_host(
     monkeypatch.setattr(mesh_manager.subprocess, "run", fake_no_ts)
     assert mesh_manager.detect_active_tailscale_ipv4() is None
     assert agent.resolve_preferred_advertise_host("https://api.65.2.80.12.sslip.io") == "192.168.1.50"
+
+
+def test_agent_heartbeat_exits_immediately_on_stop_event() -> None:
+    import threading
+    import time
+    from unittest.mock import MagicMock
+    from gpu_probe import GpuProbeResult
+
+    stop_event = threading.Event()
+    cfg = agent.WorkerConfig(
+        api_url="http://127.0.0.1:8000",
+        access_token="tok",
+        email=None,
+        password=None,
+        worker_name="w-test",
+        hostname="host-test",
+        listen_port=8765,
+        heartbeat_interval_seconds=60.0,
+        once=False,
+    )
+    controller = agent.ActiveJobController()
+    fake_api = MagicMock()
+    probe = GpuProbeResult(cuda_version="13.0", gpus=[])
+
+    timer = threading.Timer(0.05, stop_event.set)
+    timer.start()
+    started = time.monotonic()
+    try:
+        agent._run_heartbeat_loop(
+            cfg,
+            fake_api,
+            agent.TokenManager(access_token="tok"),
+            controller,
+            stop_event,
+            worker_id="w-1",
+            sharing_enabled=False,
+            gpu_ids=[],
+            initial_probe=probe,
+            active_advertised_host="127.0.0.1",
+            active_ddp_interface=None,
+            gpu_probe=lambda: probe,
+        )
+    finally:
+        timer.cancel()
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.0
+    fake_api.send_heartbeat.assert_called_once()
+    assert fake_api.send_heartbeat.call_args.kwargs["worker_status"] == "offline"

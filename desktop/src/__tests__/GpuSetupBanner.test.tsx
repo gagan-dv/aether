@@ -22,7 +22,7 @@ const BASE_SETUP: GpuSetupStatus = {
   running: false,
   state: 'idle',
   step: 0,
-  totalSteps: 4,
+  totalSteps: 5,
   percent: 0,
   label: '',
   noGpuDetected: false,
@@ -123,7 +123,7 @@ describe('HomeView Enable GPU Sharing bootstrap progress UI', () => {
 
     const bar = screen.getByRole('progressbar', { name: 'GPU worker setup progress bar' });
     expect(bar.getAttribute('aria-valuenow')).toBe('72');
-    expect(screen.getByText('Step 3/4 · Configuring Docker NVIDIA runtime...')).toBeTruthy();
+    expect(screen.getByText('Step 3/5 · Configuring Docker NVIDIA runtime...')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
     expect(onCancel).toHaveBeenCalledTimes(1);
 

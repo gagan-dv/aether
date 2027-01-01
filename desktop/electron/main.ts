@@ -2,7 +2,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { app, BrowserWindow, ipcMain } from 'electron';
-import { scanLanControlPlanes } from './lanDiscovery.js';
 import {
   WorkerSetupRunner,
   createNodeSetupHostAdapter,
@@ -40,7 +39,6 @@ function registerIpcHandlers(): void {
   );
   ipcMain.handle('aether:worker:stop', () => workerController.stop());
   ipcMain.handle('aether:worker:status', () => workerController.getStatus());
-  ipcMain.handle('aether:discovery:scan', () => scanLanControlPlanes());
   ipcMain.handle('aether:setup:start', (_event, options?: SetupRunOptions) =>
     setupRunner.start(options),
   );

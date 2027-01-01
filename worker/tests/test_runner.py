@@ -14,15 +14,14 @@ from docker.errors import APIError, NotFound
 import pytest
 
 from config import DEFAULT_LOCAL_TRAINER_IMAGE
-from deps_staging import DepsContainerSpec, build_deps_container_spec, ensure_pip_wheel_cache_dir
-import docker_launcher
-from docker_launcher import (
-    ContainerLimits,
-    TrainContainerSpec,
+import ddp_network
+from ddp_network import (
     build_distributed_env,
-    build_train_container_spec,
+    format_distributed_failure,
     resolve_interface_for_host,
 )
+from deps_staging import DepsContainerSpec, build_deps_container_spec, ensure_pip_wheel_cache_dir
+from docker_launcher import ContainerLimits, TrainContainerSpec, build_train_container_spec
 from runner import (
     ContainerJobRunner,
     InsufficientVramError,
@@ -805,7 +804,7 @@ def test_distributed_container_env_and_network_policy(tmp_path: Path) -> None:
 
 def test_resolve_interface_for_host_and_ddp_pinning(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        docker_launcher.subprocess,
+        ddp_network.subprocess,
         "run",
         lambda *_args, **_kwargs: MagicMock(
             returncode=0,
@@ -838,7 +837,7 @@ def test_resolve_interface_for_host_and_ddp_pinning(monkeypatch: pytest.MonkeyPa
     assert env["GLOO_SOCKET_IFNAME"] == "tailscale0"
     assert env["NCCL_IB_DISABLE"] == "1"
 
-    nat_msg = docker_launcher.format_distributed_failure(
+    nat_msg = format_distributed_failure(
         1,
         ["[DDP_NETWORK_ERROR] TCPStore connect timed out"],
         False,
@@ -848,10 +847,10 @@ def test_resolve_interface_for_host_and_ddp_pinning(monkeypatch: pytest.MonkeyPa
     assert "203.0.113.10:29500" in nat_msg
     assert "NAT or firewall" in nat_msg
     assert "single-GPU jobs work over HTTPS" in nat_msg
-    assert docker_launcher.format_distributed_failure(1, ["plain error"], False) == (
+    assert format_distributed_failure(1, ["plain error"], False) == (
         "Container exited with status code 1."
     )
-    assert docker_launcher.format_distributed_failure(1, ["boom"], True) == (
+    assert format_distributed_failure(1, ["boom"], True) == (
         "CUDA out of memory inside trainer container."
     )
 
@@ -867,8 +866,8 @@ def test_resolve_interface_for_host_and_ddp_pinning(monkeypatch: pytest.MonkeyPa
 
     # Real _list_host_interface_ips skips lo and docker/bridge/veth entries.
     monkeypatch.undo()
-    real_ifaces = docker_launcher._list_host_interface_ips()
-    assert all(not docker_launcher._is_virtual_or_loopback_interface(name) for name, _ in real_ifaces)
+    real_ifaces = ddp_network._list_host_interface_ips()
+    assert all(not ddp_network._is_virtual_or_loopback_interface(name) for name, _ in real_ifaces)
 
 
 def test_persistent_pip_wheel_cache_spec_and_offline_reuse(tmp_path: Path) -> None:
@@ -1072,3 +1071,30 @@ def test_dangling_symlink_dir_max_files_and_non_utf8_requirements(tmp_path: Path
     bad_utf8.write_bytes(b"\xff\xfe\x00")
     with pytest.raises(RequirementsValidationError, match="UTF-8"):
         validate_requirements_file(bad_utf8, project_root=tmp_path)
+
+
+def test_remove_tree_safe_skips_container_pull_when_image_absent_locally(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import archive_utils
+    from docker.errors import ImageNotFound
+
+    locked_dir = tmp_path / "locked_stage"
+    locked_dir.mkdir()
+    mock_client = MagicMock()
+    mock_client.images.get.side_effect = ImageNotFound("missing locally")
+
+    def fake_rmtree(path: Path, ignore_errors: bool = False) -> None:
+        del path
+        if not ignore_errors:
+            raise PermissionError("uid 10001")
+
+    monkeypatch.setattr(archive_utils.shutil, "rmtree", fake_rmtree)
+    archive_utils.remove_tree_safe(
+        locked_dir,
+        image="ghcr.io/gagan-dv/aether-trainer:latest",
+        docker_client=mock_client,
+    )
+    mock_client.images.get.assert_called_once_with("ghcr.io/gagan-dv/aether-trainer:latest")
+    mock_client.containers.run.assert_not_called()
