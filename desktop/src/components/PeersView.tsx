@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
+  Check,
+  Info,
   Loader2,
   MoreHorizontal,
   Play,
@@ -8,7 +10,7 @@ import {
   RefreshCw,
   Trash2,
   Users,
-  Info,
+  X,
 } from 'lucide-react';
 import { useClusterSync } from '../context/ClusterSyncContext';
 import { authAndPeersApi } from '../services/authAndPeersApi';
@@ -19,7 +21,7 @@ import type {
   PeerReachabilityResult,
   User,
 } from '../types/aether';
-import { buildHardwarePills } from '../utils/format';
+import { buildHardwarePills, formatRelativeTime } from '../utils/format';
 import { resolvePeerStatus, selectFriendPeerGpu } from '../utils/peerStatus';
 import { trackCardSpotlight } from '../utils/spotlight';
 import {
@@ -33,11 +35,13 @@ import {
   probePeerReachability,
   type PeerFriendshipAction,
 } from '../workflows/peersWorkflow';
+import { NetworkTopologyCard } from './NetworkTopologyCard';
 import { PeerStatusBadge } from './PeerStatusBadge';
 import { PeersSidePanels } from './PeersSidePanels';
 
 interface PeersViewProps {
   user: User;
+  embedded?: boolean;
   onSubmitJobToWorker?: (workerId: string) => void;
 }
 
@@ -54,8 +58,14 @@ function getPeerInitials(name: string): string {
   return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
 }
 
-export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
+export function PeersView({
+  user,
+  embedded = false,
+  onSubmitJobToWorker,
+}: PeersViewProps) {
   const {
+    allJobs,
+    localGpu,
     friendsSnapshot: snapshot,
     peerGpus,
     isInitialLoading: isLoading,
@@ -75,6 +85,7 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
   const [actionError, setActionError] = useState<string | null>(null);
   const [confirmUnfriendId, setConfirmUnfriendId] = useState<string | null>(null);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const [leftTab, setLeftTab] = useState<'friends' | 'incoming' | 'outgoing'>('friends');
   const [expandedDetailsIds, setExpandedDetailsIds] = useState<Record<string, boolean>>({});
   const [reachabilityByWorker, setReachabilityByWorker] = useState<
     Record<string, PeerReachabilityResult>
@@ -271,28 +282,35 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
   const isInitialLoadError = Boolean(!snapshot && loadError && !isLoading);
   const inlineBannerError = actionError ?? (snapshot ? loadError : null);
 
+  const ContainerTag = embedded ? 'div' : 'main';
+  const containerClass = embedded
+    ? 'home-peers-section'
+    : 'main-workspace view-enter';
+
   return (
-    <main className="main-workspace view-enter">
-      <header className="workspace-header">
-        <h1 className="workspace-title">Peers &amp; GPUs</h1>
-        <div className="workspace-header-actions">
-          <button
-            type="button"
-            className="btn-secondary header-refresh-btn"
-            onClick={() => void loadFriends(true)}
-            disabled={isRefreshing}
-            aria-label="Refresh peers and GPUs"
-          >
-            <RefreshCw
-              size={13}
-              strokeWidth={1.75}
-              className={isRefreshing ? 'spin' : undefined}
-              aria-hidden="true"
-            />
-            <span>Refresh</span>
-          </button>
-        </div>
-      </header>
+    <ContainerTag className={containerClass}>
+      {!embedded ? (
+        <header className="workspace-header">
+          <h1 className="workspace-title">Peers &amp; GPUs</h1>
+          <div className="workspace-header-actions">
+            <button
+              type="button"
+              className="btn-secondary header-refresh-btn"
+              onClick={() => void loadFriends(true)}
+              disabled={isRefreshing}
+              aria-label="Refresh peers and GPUs"
+            >
+              <RefreshCw
+                size={13}
+                strokeWidth={1.75}
+                className={isRefreshing ? 'spin' : undefined}
+                aria-hidden="true"
+              />
+              <span>Refresh</span>
+            </button>
+          </div>
+        </header>
+      ) : null}
 
       {inlineBannerError ? (
         <div className="form-alert" role="alert">
@@ -360,12 +378,162 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
             <div className="panel-header">
               <div className="panel-title-group">
                 <h2 className="panel-title">Friends &amp; Shared GPUs</h2>
-                <span className="panel-count mono-data">{friends.length}</span>
+              </div>
+              <div className="workspace-header-actions">
+                <div className="requests-tabs" role="tablist" aria-label="Peers and requests">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={leftTab === 'friends'}
+                    className={`requests-tab${leftTab === 'friends' ? ' is-active' : ''}`}
+                    onClick={() => setLeftTab('friends')}
+                  >
+                    <span>Friends</span>
+                    <span className="requests-tab-count mono-data">{friends.length}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={leftTab === 'incoming'}
+                    className={`requests-tab${leftTab === 'incoming' ? ' is-active' : ''}`}
+                    onClick={() => setLeftTab('incoming')}
+                  >
+                    <span>Incoming</span>
+                    {incoming.length > 0 ? (
+                      <span className="requests-tab-count mono-data">{incoming.length}</span>
+                    ) : null}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={leftTab === 'outgoing'}
+                    className={`requests-tab${leftTab === 'outgoing' ? ' is-active' : ''}`}
+                    onClick={() => setLeftTab('outgoing')}
+                  >
+                    <span>Outgoing</span>
+                    {outgoing.length > 0 ? (
+                      <span className="requests-tab-count mono-data">{outgoing.length}</span>
+                    ) : null}
+                  </button>
+                </div>
+                {embedded ? (
+                  <button
+                    type="button"
+                    className="btn-secondary header-refresh-btn"
+                    onClick={() => void loadFriends(true)}
+                    disabled={isRefreshing}
+                    aria-label="Refresh peers and GPUs"
+                  >
+                    <RefreshCw
+                      size={13}
+                      strokeWidth={1.75}
+                      className={isRefreshing ? 'spin' : undefined}
+                      aria-hidden="true"
+                    />
+                    <span>Refresh</span>
+                  </button>
+                ) : null}
               </div>
             </div>
 
             <div className="panel-body">
-              {friends.length === 0 ? (
+              {leftTab === 'incoming' ? (
+                incoming.length === 0 ? (
+                  <p className="requests-empty-line">No pending requests</p>
+                ) : (
+                  <div className="peer-list">
+                    {incoming.map((req) => {
+                      const isBusy = Boolean(busyIds[req.friendship_id]);
+                      return (
+                        <div key={req.friendship_id} className="request-row">
+                          <div className="request-row-meta">
+                            <span className="cell-primary">{req.name}</span>
+                            <div className="request-row-sub">
+                              <span className="mono-data">{req.aether_id}</span>
+                              <span>·</span>
+                              <span className="mono-data">
+                                {formatRelativeTime(req.created_at)}
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="request-row-actions">
+                            <button
+                              type="button"
+                              className="btn-sage-sm"
+                              disabled={isBusy}
+                              onClick={() =>
+                                void runFriendshipRowAction(
+                                  req.friendship_id,
+                                  'accept',
+                                  markLookupFriends,
+                                )
+                              }
+                            >
+                              <Check size={13} strokeWidth={2} aria-hidden="true" />
+                              <span>Accept</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-danger-ghost"
+                              disabled={isBusy}
+                              onClick={() =>
+                                void runFriendshipRowAction(
+                                  req.friendship_id,
+                                  'reject',
+                                  clearLookupFriendship,
+                                )
+                              }
+                            >
+                              <X size={13} strokeWidth={2} aria-hidden="true" />
+                              <span>Reject</span>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )
+              ) : leftTab === 'outgoing' ? (
+                outgoing.length === 0 ? (
+                  <p className="requests-empty-line">No pending requests</p>
+                ) : (
+                  <div className="peer-list">
+                    {outgoing.map((req) => {
+                      const isBusy = Boolean(busyIds[req.friendship_id]);
+                      return (
+                        <div key={req.friendship_id} className="request-row">
+                          <div className="request-row-meta">
+                            <span className="cell-primary">{req.name}</span>
+                            <div className="request-row-sub">
+                              <span className="mono-data">{req.aether_id}</span>
+                              <span>·</span>
+                              <span className="mono-data">
+                                {formatRelativeTime(req.created_at)}
+                              </span>
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            className="btn-ghost-sm outgoing-cancel-btn"
+                            disabled={isBusy}
+                            onClick={() =>
+                              void runFriendshipRowAction(
+                                req.friendship_id,
+                                'cancel',
+                                clearLookupFriendship,
+                              )
+                            }
+                          >
+                            {isBusy ? 'Cancelling...' : 'Cancel'}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )
+              ) : friends.length === 0 ? (
                 <div className="empty-state">
                   <div className="empty-icon-frame">
                     <Users size={17} strokeWidth={1.75} aria-hidden="true" />
@@ -616,25 +784,25 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
             isSearching={isSearching}
             lookupResult={lookupResult}
             lookupActionBusy={lookupActionBusy}
-            incoming={incoming}
-            outgoing={outgoing}
             busyIds={busyIds}
             onLookupChange={handleLookupChange}
             onLookupSubmit={(e) => void handleLookupSubmit(e)}
             onLookupSendRequest={() => void handleLookupSendRequest()}
             onLookupAcceptIncoming={() => void handleLookupAcceptIncoming()}
-            onAcceptIncoming={(id) =>
-              void runFriendshipRowAction(id, 'accept', markLookupFriends)
-            }
-            onRejectIncoming={(id) =>
-              void runFriendshipRowAction(id, 'reject', clearLookupFriendship)
-            }
-            onCancelOutgoing={(id) =>
-              void runFriendshipRowAction(id, 'cancel', clearLookupFriendship)
+            bottomSlot={
+              embedded ? (
+                <NetworkTopologyCard
+                  localGpu={localGpu}
+                  friends={friends}
+                  peerGpus={peerGpus}
+                  activeJobs={allJobs}
+                  onSubmitJobToWorker={onSubmitJobToWorker}
+                />
+              ) : null
             }
           />
         </div>
       )}
-    </main>
+    </ContainerTag>
   );
 }

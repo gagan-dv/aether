@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { HomeView } from './components/HomeView';
 import { JobsView } from './components/JobsView';
 import { LoginView } from './components/LoginView';
-import { PeersView } from './components/PeersView';
 import { RegisterView } from './components/RegisterView';
 import { TopNavBar } from './components/TopNavBar';
 import { ClusterSyncProvider, useClusterSync } from './context/ClusterSyncContext';
@@ -86,19 +85,14 @@ function AuthenticatedShell({
       />
       <div className="workspace-frame">
         <div className="workspace-inner">
-          {activeNav === 'peers' ? (
-            <PeersView
-              user={user}
-              onSubmitJobToWorker={(workerId) => onOpenNewJob(workerId)}
-            />
-          ) : activeNav === 'jobs' ? (
+          {activeNav === 'jobs' ? (
             <JobsView
               user={user}
               requestedJobId={requestedJobId}
               preselectedWorkerId={preselectedWorkerId}
               openSubmitOnMount={openSubmitOnMount}
               onConsumeIntent={onConsumeJobIntent}
-              onNavigateToPeers={() => onSelectNav('peers')}
+              onNavigateToPeers={() => onSelectNav('home')}
             />
           ) : (
             <HomeView
@@ -114,7 +108,7 @@ function AuthenticatedShell({
               onSelectJob={onOpenJob}
               onNewJob={() => onOpenNewJob(null)}
               onSubmitJobToWorker={(workerId) => onOpenNewJob(workerId)}
-              onOpenPeers={() => onSelectNav('peers')}
+              onOpenPeers={() => onSelectNav('home')}
             />
           )}
         </div>

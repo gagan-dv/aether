@@ -342,12 +342,15 @@ describe('Unified peer status, Run Job actions, and Recent Jobs badge hierarchy'
     expect(screen.queryByText(/trusted ·/)).toBeNull();
     const sideColumn = container.querySelector('.peers-side-column');
     expect(sideColumn?.querySelector('[aria-label="Exact Aether ID lookup"]')).not.toBeNull();
-    expect(sideColumn?.querySelector('[aria-label="Friend requests"]')).not.toBeNull();
+    expect(sideColumn?.querySelector('[aria-label="Friend requests"]')).toBeNull();
+    expect(screen.getByRole('tab', { name: /Friends/ })).toBeTruthy();
     expect(screen.getByRole('tab', { name: 'Incoming' })).toBeTruthy();
     expect(screen.getByRole('tab', { name: 'Outgoing' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('tab', { name: 'Incoming' }));
     expect(screen.getByText('No pending requests')).toBeTruthy();
     fireEvent.click(screen.getByRole('tab', { name: 'Outgoing' }));
     expect(screen.getByText('No pending requests')).toBeTruthy();
+    fireEvent.click(screen.getByRole('tab', { name: /Friends/ }));
 
     const busyHardware = screen.getByText('RTX 4070 · 2.0 / 12.0 GB free');
     expect(busyHardware).toBeTruthy();
@@ -442,20 +445,25 @@ describe('Unified peer status, Run Job actions, and Recent Jobs badge hierarchy'
       </ClusterSyncProvider>,
     );
 
-    expect(await screen.findByText('This PC')).toBeTruthy();
+    expect((await screen.findAllByText('This PC')).length).toBeGreaterThanOrEqual(1);
     expect(screen.queryByText('Peer Network')).toBeNull();
     expect(screen.queryByText(/Local Node/)).toBeNull();
-    expect(screen.getByText('RTX 3050 Laptop')).toBeTruthy();
+    expect(screen.getAllByText('RTX 3050 Laptop').length).toBeGreaterThanOrEqual(1);
 
-    // Home shows ONLY local machine status: single VRAM meter, no duplicate top-strip VRAM, no radar, no remote peers.
+    // Unified Home combines This PC + Friends & Shared GPUs + Network Topology, with no duplicate top VRAM strip, no old radar, and no Jobs table.
     expect(container.querySelector('.local-node-strip')).toBeNull();
     expect(container.querySelectorAll('.home-vram-panel')).toHaveLength(1);
     expect(screen.getByText('VRAM Memory Usage')).toBeTruthy();
     expect(container.querySelector('.peer-mesh-svg')).toBeNull();
     expect(container.querySelector('.mesh-peer-node.is-ghost')).toBeNull();
     expect(screen.queryByText(/PEER-0/)).toBeNull();
-    expect(screen.queryByText("jibin's RTX 4050 Laptop")).toBeNull();
+    expect(await screen.findByText('Friends & Shared GPUs')).toBeTruthy();
+    expect(screen.getAllByText('jibin').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText('RTX 4050 Laptop · 5.4 / 6.0 GB free')).toBeTruthy();
     expect(screen.queryByText(/test-LOQ-15ARP9-gpu/)).toBeNull();
+    expect(screen.getByText('Add Peer')).toBeTruthy();
+    expect(screen.queryByText('Requests')).toBeNull();
+    expect(screen.getByText('Network Topology')).toBeTruthy();
     expect(screen.getByText(/No active jobs/)).toBeTruthy();
     expect(screen.getByRole('button', { name: 'New Training Job' })).toBeTruthy();
   });

@@ -132,13 +132,6 @@ export function JobsView({
   }, [snapshot, requestedJobId, filterTab, visibleJobs, selectedJobId, allJobs, pendingApprovals, selectJob]);
 
   async function handleDownloadArtifact(artifact: JobArtifact, signal?: AbortSignal) {
-    if (artifact.storage_key.startsWith('p2p://') && typeof window !== 'undefined' && window.aetherTransfer) {
-      await window.aetherTransfer.revealArtifact({
-        jobId: selectedJobId ?? '',
-        artifactName: artifact.artifact_name,
-      });
-      return;
-    }
     if (!artifact.download_url) return;
     await jobsApi.downloadJobArtifact(artifact.download_url, artifact.artifact_name, signal);
   }

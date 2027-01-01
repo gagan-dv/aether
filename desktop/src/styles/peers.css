@@ -693,3 +693,239 @@
   font-size: 13px;
   color: var(--text-muted);
 }
+
+/* Live Network Topology Card (Home bottom-right) */
+.network-topology-card {
+  flex: 1 1 0;
+  min-height: 190px;
+  display: flex;
+  flex-direction: column;
+}
+
+.topology-summary {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.topology-canvas-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding-top: 6px;
+}
+
+.topology-svg {
+  width: 100%;
+  height: 100%;
+  max-height: 280px;
+  display: block;
+}
+
+.topo-link {
+  fill: none;
+  stroke-width: 1.5;
+  stroke: var(--border-default);
+}
+
+.topo-link.is-online {
+  stroke: rgba(80, 250, 123, 0.45);
+  filter: drop-shadow(0 0 3px rgba(80, 250, 123, 0.28));
+}
+
+.topo-link.is-active {
+  stroke: var(--signal-indigo);
+  stroke-width: 2;
+  filter: drop-shadow(0 0 5px rgba(189, 147, 249, 0.65));
+}
+
+.topo-link.is-ddp {
+  stroke: var(--signal-sage);
+  stroke-width: 1.75;
+  stroke-dasharray: 5 5;
+  filter: drop-shadow(0 0 4px rgba(80, 250, 123, 0.55));
+  animation: topoDashFlow 1.6s linear infinite;
+}
+
+.topo-link.is-offline {
+  stroke: rgba(148, 163, 184, 0.42);
+  stroke-dasharray: 4 5;
+  animation: topoOfflineShimmer 3.8s ease-in-out infinite;
+}
+
+@keyframes topoOfflineShimmer {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 0.85;
+  }
+}
+
+@keyframes topoDashFlow {
+  from {
+    stroke-dashoffset: 20;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.topo-pulse {
+  fill: none;
+  stroke-linecap: round;
+  stroke-width: 2.25;
+  stroke-dasharray: 10 180;
+  animation: topoFlow 3.4s linear infinite;
+}
+
+.topo-pulse.is-heartbeat-idle {
+  stroke: rgba(148, 163, 184, 0.72);
+  animation-duration: 3.4s;
+}
+
+.topo-pulse.is-online {
+  stroke: var(--signal-sage);
+  animation-duration: 2.2s;
+}
+
+.topo-pulse.is-active {
+  stroke: var(--signal-indigo-light);
+  animation-duration: 1.25s;
+}
+
+.topo-packet {
+  filter: drop-shadow(0 0 4px currentColor);
+}
+
+.topo-packet.is-heartbeat-idle {
+  fill: #94a3b8;
+  color: #94a3b8;
+  opacity: 0.82;
+}
+
+.topo-packet.is-online {
+  fill: var(--signal-sage-bright);
+  color: var(--signal-sage-bright);
+}
+
+.topo-packet.is-active {
+  fill: var(--signal-indigo-light);
+  color: var(--signal-indigo-light);
+}
+
+.topo-packet.is-active-alt {
+  fill: var(--signal-sage-bright);
+  color: var(--signal-sage-bright);
+}
+
+.topo-packet.is-ddp {
+  fill: var(--signal-sage-bright);
+  color: var(--signal-sage-bright);
+}
+
+.topo-hub-radar {
+  fill: none;
+  stroke: var(--signal-indigo);
+  stroke-width: 1.4;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: topoHubPulse 2.8s ease-out infinite;
+  pointer-events: none;
+}
+
+.topo-hub-radar.is-delayed {
+  animation-delay: 1.4s;
+}
+
+@keyframes topoHubPulse {
+  0% {
+    transform: scale(1);
+    opacity: 0.65;
+  }
+  100% {
+    transform: scale(2.05);
+    opacity: 0;
+  }
+}
+
+@keyframes topoFlow {
+  from {
+    stroke-dashoffset: 190;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.topo-ring {
+  fill: var(--bg-recessed);
+  stroke: var(--border-default);
+  stroke-width: 1.5;
+}
+
+.topo-ring.is-hub {
+  stroke: var(--signal-indigo);
+}
+
+.topo-ring.is-online {
+  stroke: var(--signal-sage);
+}
+
+.topo-ring.is-active {
+  stroke: var(--signal-indigo-light);
+  filter: drop-shadow(0 0 5px rgba(189, 147, 249, 0.55));
+}
+
+.topo-ring.is-paused {
+  stroke: var(--signal-amber);
+}
+
+.topo-ring.is-offline {
+  stroke: var(--border-subtle);
+}
+
+.topo-core.is-hub {
+  fill: var(--signal-indigo);
+}
+
+.topo-core.is-online {
+  fill: var(--signal-sage);
+}
+
+.topo-core.is-active {
+  fill: var(--signal-indigo-light);
+}
+
+.topo-core.is-paused {
+  fill: var(--signal-amber);
+}
+
+.topo-core.is-offline {
+  fill: var(--text-muted);
+}
+
+.topo-node.is-clickable {
+  cursor: pointer;
+}
+
+.topo-initials {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  fill: var(--text-primary);
+}
+
+.topo-label {
+  font-size: 12px;
+  font-weight: 500;
+  fill: var(--text-primary);
+}
+
+.topo-sublabel {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  fill: var(--text-muted);
+}

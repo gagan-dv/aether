@@ -19,7 +19,7 @@ const user: User = {
 };
 
 describe('TopNavBar', () => {
-  it('renders brand, 3 centered pill tabs, actionable count badges, account name + Copy ID pill, Logout, and NO Settings button', () => {
+  it('renders brand, 2 centered pill tabs, actionable count badges, account name + Copy ID pill, Logout, and NO Settings or Peers tab', () => {
     const onSelectNav = vi.fn();
     const onLogout = vi.fn();
 
@@ -38,11 +38,12 @@ describe('TopNavBar', () => {
     expect(screen.getByText('Aether')).toBeTruthy();
     expect(screen.getByText('v0.1')).toBeTruthy();
     const centerNav = container.querySelector('.top-nav-pill');
-    expect(centerNav?.querySelectorAll('button')).toHaveLength(3);
+    expect(centerNav?.querySelectorAll('button')).toHaveLength(2);
     expect(centerNav?.textContent).not.toContain('Settings');
+    expect(centerNav?.textContent).not.toContain('Peers & GPUs');
     expect(screen.queryByRole('button', { name: 'Settings' })).toBeNull();
-    expect(screen.getByRole('button', { name: 'Home' }).getAttribute('aria-current')).toBe('page');
-    expect(screen.getByRole('button', { name: /Peers & GPUs/ })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Peers & GPUs/ })).toBeNull();
+    expect(screen.getByRole('button', { name: /Home/ }).getAttribute('aria-current')).toBe('page');
     expect(screen.getByRole('button', { name: /Jobs/ })).toBeTruthy();
     expect(screen.getByText('2')).toBeTruthy();
     expect(screen.getByText('3')).toBeTruthy();
@@ -52,8 +53,8 @@ describe('TopNavBar', () => {
     expect(screen.getByText('AETH-GAGA-1234')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Copy Aether ID AETH-GAGA-1234' })).toBeTruthy();
 
-    fireEvent.click(screen.getByRole('button', { name: /Peers & GPUs/ }));
-    expect(onSelectNav).toHaveBeenCalledWith('peers');
+    fireEvent.click(screen.getByRole('button', { name: /Jobs/ }));
+    expect(onSelectNav).toHaveBeenCalledWith('jobs');
 
     fireEvent.click(screen.getByRole('button', { name: 'Logout' }));
     expect(onLogout).toHaveBeenCalledTimes(1);
@@ -115,7 +116,7 @@ describe('TopNavBar', () => {
       />,
     );
 
-    expect(screen.getByRole('button', { name: 'Peers & GPUs' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Home' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Jobs' })).toBeTruthy();
     expect(screen.queryByTitle(/incoming friend request/i)).toBeNull();
     expect(screen.queryByTitle(/awaiting approval/i)).toBeNull();

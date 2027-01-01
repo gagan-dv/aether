@@ -1,13 +1,11 @@
-import { useState, type FormEvent } from 'react';
+import type { FormEvent, ReactNode } from 'react';
 import {
   Check,
   Loader2,
   Search,
   UserPlus,
-  X,
 } from 'lucide-react';
-import type { FriendRequestRecord, PeerLookupResult } from '../types/aether';
-import { formatRelativeTime } from '../utils/format';
+import type { PeerLookupResult } from '../types/aether';
 import { trackCardSpotlight } from '../utils/spotlight';
 
 interface PeersSidePanelsProps {
@@ -17,16 +15,12 @@ interface PeersSidePanelsProps {
   isSearching: boolean;
   lookupResult: PeerLookupResult | null;
   lookupActionBusy: boolean;
-  incoming: FriendRequestRecord[];
-  outgoing: FriendRequestRecord[];
   busyIds: Record<string, boolean>;
   onLookupChange: (value: string) => void;
   onLookupSubmit: (event: FormEvent<HTMLFormElement>) => void;
   onLookupSendRequest: () => void;
   onLookupAcceptIncoming: () => void;
-  onAcceptIncoming: (friendshipId: string) => void;
-  onRejectIncoming: (friendshipId: string) => void;
-  onCancelOutgoing: (friendshipId: string) => void;
+  bottomSlot?: ReactNode;
 }
 
 export function PeersSidePanels({
@@ -36,18 +30,13 @@ export function PeersSidePanels({
   isSearching,
   lookupResult,
   lookupActionBusy,
-  incoming,
-  outgoing,
   busyIds,
   onLookupChange,
   onLookupSubmit,
   onLookupSendRequest,
   onLookupAcceptIncoming,
-  onAcceptIncoming,
-  onRejectIncoming,
-  onCancelOutgoing,
+  bottomSlot,
 }: PeersSidePanelsProps) {
-  const [requestsTab, setRequestsTab] = useState<'incoming' | 'outgoing'>('incoming');
   const lookupErrorMessage = lookupError ?? lookupActionError ?? '';
   const lookupErrorId = 'peer-lookup-error';
 
@@ -193,125 +182,7 @@ export function PeersSidePanels({
         ) : null}
       </section>
 
-      <section
-        className={`panel-card bento-card peers-requests-card${
-          incoming.length > 0 ? ' is-wash-amber' : ''
-        }`}
-        onMouseMove={trackCardSpotlight}
-        aria-label="Friend requests"
-      >
-        <div className="panel-header">
-          <div className="panel-title-group">
-            <h2 className="panel-title">Requests</h2>
-          </div>
-          <div className="requests-tabs" role="tablist" aria-label="Request direction">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={requestsTab === 'incoming'}
-              className={`requests-tab${requestsTab === 'incoming' ? ' is-active' : ''}`}
-              onClick={() => setRequestsTab('incoming')}
-            >
-              <span>Incoming</span>
-              {incoming.length > 0 ? (
-                <span className="requests-tab-count mono-data">{incoming.length}</span>
-              ) : null}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={requestsTab === 'outgoing'}
-              className={`requests-tab${requestsTab === 'outgoing' ? ' is-active' : ''}`}
-              onClick={() => setRequestsTab('outgoing')}
-            >
-              <span>Outgoing</span>
-              {outgoing.length > 0 ? (
-                <span className="requests-tab-count mono-data">{outgoing.length}</span>
-              ) : null}
-            </button>
-          </div>
-        </div>
-
-        <div className="panel-body">
-          {requestsTab === 'incoming' ? (
-            incoming.length === 0 ? (
-              <p className="requests-empty-line">No pending requests</p>
-            ) : (
-              <div className="peer-list">
-                {incoming.map((req) => {
-                  const isBusy = Boolean(busyIds[req.friendship_id]);
-                  return (
-                    <div key={req.friendship_id} className="request-row">
-                      <div className="request-row-meta">
-                        <span className="cell-primary">{req.name}</span>
-                        <div className="request-row-sub">
-                          <span className="mono-data">{req.aether_id}</span>
-                          <span>·</span>
-                          <span className="mono-data">
-                            {formatRelativeTime(req.created_at)}
-                          </span>
-                        </div>
-                      </div>
-
-                      <div className="request-row-actions">
-                        <button
-                          type="button"
-                          className="btn-sage-sm"
-                          disabled={isBusy}
-                          onClick={() => onAcceptIncoming(req.friendship_id)}
-                        >
-                          <Check size={13} strokeWidth={2} aria-hidden="true" />
-                          <span>Accept</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="btn-danger-ghost"
-                          disabled={isBusy}
-                          onClick={() => onRejectIncoming(req.friendship_id)}
-                        >
-                          <X size={13} strokeWidth={2} aria-hidden="true" />
-                          <span>Reject</span>
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )
-          ) : outgoing.length === 0 ? (
-            <p className="requests-empty-line">No pending requests</p>
-          ) : (
-            <div className="peer-list">
-              {outgoing.map((req) => {
-                const isBusy = Boolean(busyIds[req.friendship_id]);
-                return (
-                  <div key={req.friendship_id} className="request-row">
-                    <div className="request-row-meta">
-                      <span className="cell-primary">{req.name}</span>
-                      <div className="request-row-sub">
-                        <span className="mono-data">{req.aether_id}</span>
-                        <span>·</span>
-                        <span className="mono-data">
-                          {formatRelativeTime(req.created_at)}
-                        </span>
-                      </div>
-                    </div>
-
-                    <button
-                      type="button"
-                      className="btn-ghost-sm outgoing-cancel-btn"
-                      disabled={isBusy}
-                      onClick={() => onCancelOutgoing(req.friendship_id)}
-                    >
-                      {isBusy ? 'Cancelling...' : 'Cancel'}
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      </section>
+      {bottomSlot}
     </div>
   );
 }

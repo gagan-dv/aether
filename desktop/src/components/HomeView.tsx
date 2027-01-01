@@ -7,6 +7,7 @@ import { deriveLocalGpuMetrics } from '../utils/format';
 import { trackCardSpotlight } from '../utils/spotlight';
 import { GpuSetupBanner } from './GpuSetupBanner';
 import { LocalVramMeter } from './LocalVramMeter';
+import { PeersView } from './PeersView';
 
 interface HomeViewProps {
   user: User;
@@ -25,6 +26,7 @@ interface HomeViewProps {
 }
 
 export function HomeView({
+  user,
   managedWorkerStatus = null,
   workerActionBusy = false,
   onStartManagedWorker,
@@ -34,6 +36,7 @@ export function HomeView({
   onRunGpuSetup,
   onCancelGpuSetup,
   onNewJob,
+  onSubmitJobToWorker,
 }: HomeViewProps) {
   const {
     allJobs,
@@ -88,86 +91,10 @@ export function HomeView({
 
   return (
     <main className="main-workspace home-workspace view-enter">
-      <header className="workspace-header">
-        <h1 className="workspace-title">This PC</h1>
-        <div className="workspace-header-actions">
-          {canSetupGpu && !isManagedRunning && !localMetrics.hasWorker ? (
-            <button
-              type="button"
-              className="btn-secondary strip-worker-btn"
-              disabled={setupRunning || workerActionBusy}
-              onClick={() => void onRunGpuSetup?.()}
-            >
-              {setupRunning ? (
-                <Loader2 size={13} className="spin" aria-hidden="true" />
-              ) : (
-                <ShieldCheck size={13} strokeWidth={2} aria-hidden="true" />
-              )}
-              <span>Enable GPU Sharing</span>
-            </button>
-          ) : null}
-
-          {canControlManagedWorker ? (
-            isManagedRunning ? (
-              <button
-                type="button"
-                className="btn-danger-ghost strip-worker-btn"
-                disabled={workerActionBusy}
-                onClick={() => void onStopManagedWorker?.()}
-              >
-                {workerActionBusy ? (
-                  <Loader2 size={13} className="spin" aria-hidden="true" />
-                ) : (
-                  <Square size={12} strokeWidth={2.2} aria-hidden="true" />
-                )}
-                <span>Stop Worker</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="btn-secondary strip-worker-btn"
-                disabled={workerActionBusy}
-                onClick={() => void onStartManagedWorker?.()}
-              >
-                {workerActionBusy ? (
-                  <Loader2 size={13} className="spin" aria-hidden="true" />
-                ) : (
-                  <Play size={12} strokeWidth={2.1} aria-hidden="true" />
-                )}
-                <span>Start Worker</span>
-              </button>
-            )
-          ) : null}
-        </div>
-      </header>
-
-      {gpuSetupStatus ? (
-        <GpuSetupBanner
-          status={gpuSetupStatus}
-          busy={setupRunning}
-          onCancel={() => void onCancelGpuSetup?.()}
-          onRetry={() => void onRunGpuSetup?.()}
-        />
-      ) : null}
-
-      {managedWorkerStatus?.error ? (
-        <div className="form-alert" role="alert">
-          <AlertCircle size={15} strokeWidth={1.75} aria-hidden="true" />
-          <span>{managedWorkerStatus.error}</span>
-        </div>
-      ) : null}
-
-      {loadError ? (
-        <div className="form-alert" role="alert">
-          <AlertCircle size={15} strokeWidth={1.75} aria-hidden="true" />
-          <span>{loadError}</span>
-        </div>
-      ) : null}
-
       {isInitialLoading || (!localGpu && !loadError) ? (
         <section className="panel-card bento-card home-this-pc-card">
           <div className="skeleton-block" style={{ height: '28px', width: '240px' }} />
-          <div className="skeleton-block" style={{ height: '92px', width: '100%' }} />
+          <div className="skeleton-block" style={{ height: '78px', width: '100%' }} />
         </section>
       ) : localGpu ? (
         <section
@@ -177,44 +104,95 @@ export function HomeView({
         >
           <div className="home-this-pc-header">
             <div className="home-this-pc-identity">
-              <h2 className="home-this-pc-gpu">{localMetrics.gpuLabel}</h2>
+              <h1 className="home-this-pc-title">This PC</h1>
+              <span className="home-this-pc-gpu">{localMetrics.gpuLabel}</span>
               <span className={`peer-status-pill ${localMetrics.statusDotTone}`}>
                 <span className="peer-status-dot" aria-hidden="true" />
                 <span>{localMetrics.statusLabel}</span>
               </span>
             </div>
 
-            <div
-              className="local-node-sharing"
-              title={
-                localMetrics.hasWorker
-                  ? `${accessibleSharingState} — ${sharingActionLabel}`
-                  : 'Start a local worker agent to toggle GPU sharing'
-              }
-            >
-              <span className="local-node-label">Sharing</span>
-              <strong
-                className={
-                  localMetrics.isSharingEnabled && !localMetrics.isOffline
-                    ? 'is-sharing-on'
-                    : 'is-sharing-off'
+            <div className="home-this-pc-controls">
+              {canSetupGpu && !isManagedRunning && !localMetrics.hasWorker ? (
+                <button
+                  type="button"
+                  className="btn-secondary strip-worker-btn"
+                  disabled={setupRunning || workerActionBusy}
+                  onClick={() => void onRunGpuSetup?.()}
+                >
+                  {setupRunning ? (
+                    <Loader2 size={13} className="spin" aria-hidden="true" />
+                  ) : (
+                    <ShieldCheck size={13} strokeWidth={2} aria-hidden="true" />
+                  )}
+                  <span>Enable GPU Sharing</span>
+                </button>
+              ) : null}
+
+              {canControlManagedWorker ? (
+                isManagedRunning ? (
+                  <button
+                    type="button"
+                    className="btn-danger-ghost strip-worker-btn"
+                    disabled={workerActionBusy}
+                    onClick={() => void onStopManagedWorker?.()}
+                  >
+                    {workerActionBusy ? (
+                      <Loader2 size={13} className="spin" aria-hidden="true" />
+                    ) : (
+                      <Square size={12} strokeWidth={2.2} aria-hidden="true" />
+                    )}
+                    <span>Stop Worker</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn-secondary strip-worker-btn"
+                    disabled={workerActionBusy}
+                    onClick={() => void onStartManagedWorker?.()}
+                  >
+                    {workerActionBusy ? (
+                      <Loader2 size={13} className="spin" aria-hidden="true" />
+                    ) : (
+                      <Play size={12} strokeWidth={2.1} aria-hidden="true" />
+                    )}
+                    <span>Start Worker</span>
+                  </button>
+                )
+              ) : null}
+
+              <div
+                className="local-node-sharing"
+                title={
+                  localMetrics.hasWorker
+                    ? `${accessibleSharingState} — ${sharingActionLabel}`
+                    : 'Start a local worker agent to toggle GPU sharing'
                 }
               >
-                {sharingText}
-              </strong>
-              <button
-                type="button"
-                className={`strip-switch-btn${localMetrics.isSharingEnabled ? ' is-armed' : ''}`}
-                aria-pressed={localMetrics.isSharingEnabled}
-                aria-busy={isTogglingSharing}
-                aria-label={sharingActionLabel}
-                disabled={isTogglingSharing || !localMetrics.hasWorker}
-                onClick={() => void toggleLocalGpuSharing()}
-                title={accessibleSharingState}
-              >
-                <span className="strip-switch-thumb" aria-hidden="true" />
-                <span className="sr-only">{accessibleSharingState}</span>
-              </button>
+                <span className="local-node-label">Sharing</span>
+                <strong
+                  className={
+                    localMetrics.isSharingEnabled && !localMetrics.isOffline
+                      ? 'is-sharing-on'
+                      : 'is-sharing-off'
+                  }
+                >
+                  {sharingText}
+                </strong>
+                <button
+                  type="button"
+                  className={`strip-switch-btn${localMetrics.isSharingEnabled ? ' is-armed' : ''}`}
+                  aria-pressed={localMetrics.isSharingEnabled}
+                  aria-busy={isTogglingSharing}
+                  aria-label={sharingActionLabel}
+                  disabled={isTogglingSharing || !localMetrics.hasWorker}
+                  onClick={() => void toggleLocalGpuSharing()}
+                  title={accessibleSharingState}
+                >
+                  <span className="strip-switch-thumb" aria-hidden="true" />
+                  <span className="sr-only">{accessibleSharingState}</span>
+                </button>
+              </div>
             </div>
           </div>
 
@@ -240,6 +218,35 @@ export function HomeView({
           </div>
         </section>
       ) : null}
+
+      {gpuSetupStatus ? (
+        <GpuSetupBanner
+          status={gpuSetupStatus}
+          busy={setupRunning}
+          onCancel={() => void onCancelGpuSetup?.()}
+          onRetry={() => void onRunGpuSetup?.()}
+        />
+      ) : null}
+
+      {managedWorkerStatus?.error ? (
+        <div className="form-alert" role="alert">
+          <AlertCircle size={15} strokeWidth={1.75} aria-hidden="true" />
+          <span>{managedWorkerStatus.error}</span>
+        </div>
+      ) : null}
+
+      {loadError ? (
+        <div className="form-alert" role="alert">
+          <AlertCircle size={15} strokeWidth={1.75} aria-hidden="true" />
+          <span>{loadError}</span>
+        </div>
+      ) : null}
+
+      <PeersView
+        user={user}
+        embedded
+        onSubmitJobToWorker={onSubmitJobToWorker}
+      />
     </main>
   );
 }

@@ -5,7 +5,6 @@ import {
   Home,
   Loader2,
   LogOut,
-  Network,
   Pencil,
   X,
 } from 'lucide-react';
@@ -34,7 +33,6 @@ interface TopNavItem {
 
 const NAV_ITEMS: TopNavItem[] = [
   { id: 'home', label: 'Home', icon: Home },
-  { id: 'peers', label: 'Peers & GPUs', icon: Network },
   { id: 'jobs', label: 'Jobs', icon: Activity },
 ];
 
@@ -151,7 +149,7 @@ export function TopNavBar({
               >
                 <Icon size={14} strokeWidth={1.75} aria-hidden="true" />
                 <span>{item.label}</span>
-                {item.id === 'peers' && incomingFriendRequestCount > 0 ? (
+                {item.id === 'home' && incomingFriendRequestCount > 0 ? (
                   <span
                     className="nav-count-pill is-peers mono-data"
                     title={`${incomingFriendRequestCount} incoming friend request${incomingFriendRequestCount === 1 ? '' : 's'}`}

@@ -78,8 +78,6 @@ class ClaimedJob:
     ddp_backend: Literal["auto", "nccl", "gloo"]
     min_vram_mb: int
     timeout_seconds: float | None
-    transfer_base_url: str | None = None
-    transfer_token: str | None = None
 
 
 class UploadedArtifact(TypedDict):
@@ -172,10 +170,8 @@ class _ClaimJobInner(BaseModel):
 class _ClaimPayload(BaseModel):
     model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
     job: _ClaimJobInner
-    input_download_url: str | None = None
+    input_download_url: str = Field(min_length=1)
     input_sha256: str = Field(min_length=1)
-    transfer_base_url: str | None = None
-    transfer_token: str | None = None
     archive_filename: _ArchiveName = "input.zip"
     resume_download_url: str | None = None
     resume_sha256: str | None = None
@@ -188,16 +184,7 @@ class _ClaimPayload(BaseModel):
     ddp_backend: Literal["auto", "nccl", "gloo"] | None = None
 
     @model_validator(mode="after")
-    def _validate_download_source(self) -> "_ClaimPayload":
-        has_input_url = bool(self.input_download_url and self.input_download_url.strip())
-        has_p2p = bool(
-            self.transfer_base_url
-            and self.transfer_base_url.strip()
-            and self.transfer_token
-            and self.transfer_token.strip()
-        )
-        if not has_input_url and not has_p2p:
-            raise ValueError("Claim payload must provide input_download_url or transfer_base_url + transfer_token.")
+    def _validate_resume_pair(self) -> "_ClaimPayload":
         has_url = bool(self.resume_download_url and self.resume_download_url.strip())
         has_sha = bool(self.resume_sha256 and self.resume_sha256.strip())
         if has_url != has_sha:
@@ -224,32 +211,14 @@ def parse_claimed_job(payload: dict[str, object]) -> ClaimedJob | None:
     )
     world_size = parsed.world_size if parsed.world_size is not None else (job.world_size if job.world_size is not None else 1)
 
-    transfer_base_url = (
-        parsed.transfer_base_url.strip().rstrip("/")
-        if parsed.transfer_base_url and parsed.transfer_base_url.strip()
-        else None
-    )
-    transfer_token = (
-        parsed.transfer_token.strip()
-        if parsed.transfer_token and parsed.transfer_token.strip()
-        else None
-    )
-    input_download_url = (
-        parsed.input_download_url.strip()
-        if parsed.input_download_url and parsed.input_download_url.strip()
-        else f"{transfer_base_url}/transfer/{job.job_id}/bundle"
-    )
-
     return ClaimedJob(
         job_id=job.job_id,
         job_worker_id=(assignment.job_worker_id if assignment and assignment.job_worker_id else None),
         entry_file=job.entry_file,
         requirements_file=(raw_req.strip() if raw_req and raw_req.strip() else None),
         archive_filename=parsed.archive_filename,
-        input_download_url=input_download_url,
+        input_download_url=parsed.input_download_url,
         input_sha256=parsed.input_sha256,
-        transfer_base_url=transfer_base_url,
-        transfer_token=transfer_token,
         resume_download_url=(parsed.resume_download_url.strip() if parsed.resume_download_url and parsed.resume_download_url.strip() else None),
         resume_sha256=(parsed.resume_sha256.strip() if parsed.resume_sha256 and parsed.resume_sha256.strip() else None),
         resume_filename=parsed.resume_filename,
@@ -359,15 +328,10 @@ def download_and_verify_archive(
     archive_path: Path,
     *,
     stop_check: Callable[[], bool] | None = None,
-    transfer_token: str | None = None,
     s3_client: httpx.Client | None = None,
 ) -> None:
-    """Stream an input bundle (P2P mesh or presigned URL) and verify SHA-256 digest."""
+    """Stream an input bundle from presigned S3 GET URL and verify SHA-256 digest."""
     last_exc: Exception | None = None
-    headers: dict[str, str] = {}
-    if transfer_token:
-        headers["Authorization"] = f"Bearer {transfer_token}"
-        headers["X-Aether-Transfer-Token"] = transfer_token
     client_ctx = (
         nullcontext(s3_client)
         if s3_client is not None
@@ -379,7 +343,7 @@ def download_and_verify_archive(
                 raise RuntimeError("Job cancelled before archive download finished.")
             hasher = hashlib.sha256()
             try:
-                with active_client.stream("GET", download_url, headers=headers) as response:
+                with active_client.stream("GET", download_url) as response:
                     if response.status_code in RETRYABLE_STATUS_CODES and attempt < 2:
                         time.sleep(0.5 * (2**attempt))
                         continue
@@ -404,67 +368,9 @@ def download_and_verify_archive(
 
     actual_sha256 = hasher.hexdigest()
     if actual_sha256 != expected_sha256.strip().lower():
-        try:
-            archive_path.unlink(missing_ok=True)
-        except OSError:
-            pass
         raise ValueError(
             f"Input archive SHA-256 mismatch: expected {expected_sha256}, got {actual_sha256}."
         )
-
-
-def upload_artifact_to_peer(
-    transfer_base_url: str,
-    job_id: str,
-    transfer_token: str,
-    artifact_name: str,
-    expected_sha256: str,
-    local_file: Path,
-    *,
-    max_attempts: int = 3,
-    base_delay: float = 0.5,
-    s3_client: httpx.Client | None = None,
-) -> dict[str, object]:
-    """Upload a trained artifact directly to the requester's mesh HTTP transfer server."""
-    url = f"{transfer_base_url.rstrip('/')}/transfer/{job_id}/artifacts"
-    file_size = local_file.stat().st_size
-    headers = {
-        "Authorization": f"Bearer {transfer_token}",
-        "X-Aether-Transfer-Token": transfer_token,
-        "X-Aether-Artifact-Name": artifact_name,
-        "X-Aether-SHA256": expected_sha256.strip().lower(),
-        "Content-Type": "application/octet-stream",
-        "Content-Length": str(file_size),
-    }
-    client_ctx = (
-        nullcontext(s3_client)
-        if s3_client is not None
-        else httpx.Client(timeout=120.0, follow_redirects=True)
-    )
-    last_exc: Exception | None = None
-    with client_ctx as active_client:
-        for attempt in range(max_attempts):
-            try:
-                response = active_client.post(
-                    url,
-                    content=_iter_file_chunks(local_file),
-                    headers=headers,
-                )
-                if response.status_code in RETRYABLE_STATUS_CODES and attempt < max_attempts - 1:
-                    time.sleep(base_delay * (2**attempt))
-                    continue
-                response.raise_for_status()
-                return response.json() if response.content else {}
-            except (httpx.TransportError, httpx.TimeoutException) as exc:
-                last_exc = exc
-                if attempt >= max_attempts - 1:
-                    raise RuntimeError(
-                        f"Failed to upload artifact '{artifact_name}' to requester at "
-                        f"{transfer_base_url} after {max_attempts} attempt(s) "
-                        f"(requester may be offline): {exc}"
-                    ) from exc
-                time.sleep(base_delay * (2**attempt))
-    raise RuntimeError(f"Failed to upload artifact '{artifact_name}': {last_exc}")
 
 
 def upload_file_to_presigned_url(

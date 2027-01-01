@@ -10,40 +10,9 @@ interface SetupRunOptions {
   image?: string;
 }
 
-interface StageBundleOptions {
-  filename: string;
-  bytes: Uint8Array;
-}
-
-interface RegisterTransferJobOptions {
-  jobId: string;
-  transferToken: string;
-  bundlePath: string;
-  expectedBundleSha256: string;
-  outputDir?: string;
-}
-
-interface RevealArtifactOptions {
-  jobId: string;
-  artifactName?: string;
-}
-
 contextBridge.exposeInMainWorld('aetherDesktop', {
   platform: process.platform,
   runtime: 'electron',
-});
-
-contextBridge.exposeInMainWorld('aetherTransfer', {
-  start: () => ipcRenderer.invoke('aether:transfer:start'),
-  status: () => ipcRenderer.invoke('aether:transfer:status'),
-  stageBundle: (options: StageBundleOptions) =>
-    ipcRenderer.invoke('aether:transfer:stageBundle', options),
-  registerJob: (options: RegisterTransferJobOptions) =>
-    ipcRenderer.invoke('aether:transfer:registerJob', options),
-  unregisterJob: (jobId: string) =>
-    ipcRenderer.invoke('aether:transfer:unregisterJob', jobId),
-  revealArtifact: (options: RevealArtifactOptions) =>
-    ipcRenderer.invoke('aether:transfer:revealArtifact', options),
 });
 
 contextBridge.exposeInMainWorld('aetherWorker', {

@@ -72,37 +72,10 @@ export interface AetherSetupBridge {
   onProgress: (listener: (status: GpuSetupStatus) => void) => () => void;
 }
 
-export interface MeshTransferStatus {
-  supported: boolean;
-  running: boolean;
-  bindHost: string | null;
-  transferBaseUrl: string | null;
-  error: string | null;
-}
-
-export interface AetherTransferBridge {
-  start: () => Promise<MeshTransferStatus>;
-  status: () => Promise<MeshTransferStatus>;
-  stageBundle: (options: { filename: string; bytes: Uint8Array }) => Promise<{ bundlePath: string }>;
-  registerJob: (options: {
-    jobId: string;
-    transferToken: string;
-    bundlePath: string;
-    expectedBundleSha256: string;
-    outputDir?: string;
-  }) => Promise<{ outputDir: string; transferBaseUrl: string }>;
-  unregisterJob: (jobId: string) => Promise<void>;
-  revealArtifact: (options: {
-    jobId: string;
-    artifactName?: string;
-  }) => Promise<{ revealed: boolean; path: string }>;
-}
-
 declare global {
   interface Window {
     aetherDesktop?: AetherDesktopBridge;
     aetherWorker?: AetherWorkerBridge;
     aetherSetup?: AetherSetupBridge;
-    aetherTransfer?: AetherTransferBridge;
   }
 }

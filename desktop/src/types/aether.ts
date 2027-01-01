@@ -1,6 +1,6 @@
 export type AppScreen = 'login' | 'register' | 'home';
 
-export type ActiveNavId = 'home' | 'peers' | 'jobs';
+export type ActiveNavId = 'home' | 'jobs';
 
 export interface User {
   id: string;
@@ -315,15 +315,12 @@ export interface CreateJobPayload {
   archive_filename: string;
   archive_sha256: string;
   archive_size_bytes: number;
-  transfer_base_url?: string | null;
 }
 
 export interface CreateJobResponse {
   job: JobDetail;
-  upload_url: string | null;
+  upload_url: string;
   storage_key: string;
-  transfer_base_url?: string | null;
-  transfer_token?: string | null;
 }
 
 export interface JobEvent {

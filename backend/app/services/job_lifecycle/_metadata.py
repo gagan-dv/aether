@@ -87,8 +87,6 @@ class JobRuntimeMetadata:
     archive_filename: str | None = None
     archive_sha256: str | None = None
     archive_size_bytes: int | None = None
-    transfer_base_url: str | None = None
-    transfer_token: str | None = None
     artifacts_expired_at: str | None = None
     artifacts_purge_pending: bool = False
     ddp: DdpRendezvous | None = None
@@ -107,18 +105,12 @@ class JobRuntimeMetadata:
             "archive_filename",
             "archive_sha256",
             "archive_size_bytes",
-            "transfer_base_url",
-            "transfer_token",
             META_KEY_ARTIFACTS_EXPIRED_AT,
             META_KEY_ARTIFACTS_PURGE_PENDING,
             "ddp",
             "resume",
         }
     )
-
-    @property
-    def is_p2p_transfer(self) -> bool:
-        return bool(self.transfer_base_url and self.transfer_token)
 
     @classmethod
     def from_raw(cls, raw: dict[str, Any] | None) -> "JobRuntimeMetadata":
@@ -175,12 +167,6 @@ class JobRuntimeMetadata:
                 str(data["archive_sha256"]) if data.get("archive_sha256") is not None else None
             ),
             archive_size_bytes=int(raw_archive_size) if _is_int_not_bool(raw_archive_size) else None,
-            transfer_base_url=(
-                str(data["transfer_base_url"]) if data.get("transfer_base_url") else None
-            ),
-            transfer_token=(
-                str(data["transfer_token"]) if data.get("transfer_token") else None
-            ),
             artifacts_expired_at=(
                 str(data[META_KEY_ARTIFACTS_EXPIRED_AT])
                 if data.get(META_KEY_ARTIFACTS_EXPIRED_AT)
@@ -213,10 +199,6 @@ class JobRuntimeMetadata:
             out["archive_sha256"] = self.archive_sha256
         if self.archive_size_bytes is not None:
             out["archive_size_bytes"] = self.archive_size_bytes
-        if self.transfer_base_url is not None:
-            out["transfer_base_url"] = self.transfer_base_url
-        if self.transfer_token is not None:
-            out["transfer_token"] = self.transfer_token
         if self.artifacts_expired_at is not None:
             out[META_KEY_ARTIFACTS_EXPIRED_AT] = self.artifacts_expired_at
         if self.artifacts_purge_pending:

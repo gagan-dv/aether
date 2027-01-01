@@ -212,55 +212,11 @@ def resolve_target_worker_ids(payload: JobCreateRequest) -> tuple[list[UUID], st
     return worker_ids, "target_worker_ids"
 
 
-def validate_transfer_base_url(raw_url: str | None) -> str | None:
-    """Validate requester mesh transfer base URL (Tailscale 100.64.0.0/10 or loopback; never 0.0.0.0)."""
-    if raw_url is None:
-        return None
-    cleaned = raw_url.strip().rstrip("/")
-    if not cleaned:
-        return None
-    import ipaddress
-    from urllib.parse import urlparse
-    from shared.aether_policy import TAILSCALE_IPV4_NET
-
-    parsed = urlparse(cleaned)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise _validation_error(
-            "transfer_base_url must be a valid http:// or https:// URL.",
-            "transfer_base_url",
-        )
-    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
-        raise _validation_error(
-            "transfer_base_url must not include a path, query, or fragment.",
-            "transfer_base_url",
-        )
-    try:
-        ip = ipaddress.ip_address(parsed.hostname)
-    except ValueError as exc:
-        raise _validation_error(
-            "transfer_base_url host must be a Tailscale/Headscale IPv4 address (100.64.0.0/10).",
-            "transfer_base_url",
-        ) from exc
-    if ip.is_unspecified:
-        raise _validation_error(
-            "transfer_base_url must never bind to 0.0.0.0 or ::.",
-            "transfer_base_url",
-        )
-    if not ((ip.version == 4 and ip in TAILSCALE_IPV4_NET) or str(ip) == "127.0.0.1"):
-        raise _validation_error(
-            "transfer_base_url host must be inside Tailscale/Headscale range 100.64.0.0/10.",
-            "transfer_base_url",
-        )
-    return cleaned
-
-
 def validate_declared_artifacts(
     job_id: UUID,
     artifacts: list[CompletedArtifactInput],
-    *,
-    is_p2p: bool = False,
 ) -> list[tuple[str, str, str, str, int]]:
-    """Validate worker-declared output artifacts match allowed types and logical/storage keys."""
+    """Validate worker-declared output artifacts match allowed types and exact storage keys."""
     validated: list[tuple[str, str, str, str, int]] = []
     seen_keys: set[str] = set()
     for item in artifacts:
@@ -271,28 +227,16 @@ def validate_declared_artifacts(
                 "artifact_type",
             )
         rel_name = validate_relative_path(item.artifact_name, "artifact_name")
-        if is_p2p:
-            expected_key = f"p2p://{job_id}/output/{rel_name}"
-            if item.storage_key is not None and item.storage_key not in {
-                expected_key,
-                job_output_key(job_id, rel_name),
-            }:
-                raise JobServiceError(
-                    status_code=422,
-                    message=f"Output artifact storage_key must equal '{expected_key}'.",
-                    code="INVALID_STORAGE_KEY",
-                )
-        else:
-            expected_key = job_output_key(job_id, rel_name)
-            if item.storage_key != expected_key:
-                raise JobServiceError(
-                    status_code=422,
-                    message=f"Output artifact storage_key must equal '{expected_key}'.",
-                    code="INVALID_STORAGE_KEY",
-                )
-        if expected_key in seen_keys:
+        expected_key = job_output_key(job_id, rel_name)
+        if item.storage_key != expected_key:
+            raise JobServiceError(
+                status_code=422,
+                message=f"Output artifact storage_key must equal '{expected_key}'.",
+                code="INVALID_STORAGE_KEY",
+            )
+        if item.storage_key in seen_keys:
             continue
-        seen_keys.add(expected_key)
+        seen_keys.add(item.storage_key)
         validated.append(
             (
                 rel_name,
