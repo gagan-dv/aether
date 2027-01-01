@@ -42,6 +42,7 @@ from docker_launcher import (
     build_base_labels,
     build_container_name,
     build_train_container_spec,
+    check_docker_socket_access,
     cleanup_orphan_containers,
 )
 from gpu_probe import GpuProbeError, GpuProbeResult, probe_gpus
@@ -60,6 +61,7 @@ __all__ = [
     "RunnerError",
     "SafetyViolationError",
     "UnsafeArchiveError",
+    "check_docker_socket_access",
     "cleanup_orphan_containers",
     "collect_checkpoint_artifacts",
     "compute_output_artifacts",

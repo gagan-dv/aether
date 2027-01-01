@@ -407,6 +407,7 @@ export function JobsView({
         isOpen={isSubmitModalOpen}
         preselectedWorkerId={modalWorkerId}
         initialPeerGpus={peerGpus}
+        localGpu={localGpu}
         onClose={() => {
           setIsSubmitModalOpen(false);
           setModalWorkerId(null);

@@ -407,10 +407,12 @@ async def create_job(
     await asyncio.to_thread(storage.ensure_bucket_exists)
     upload_url = await asyncio.to_thread(storage.generate_presigned_put_url, storage_key, expires_in=900)
 
+    now = datetime.now(UTC)
     worker_by_id = await lock_and_validate_job_targets(
         db, sender_user_id, target_worker_ids,
         field_name=target_field, min_vram_mb=min_vram_mb,
-        now=datetime.now(UTC), timeout_seconds=timeout_seconds,
+        now=now, timeout_seconds=timeout_seconds,
+        allow_self_with_peers=(payload.training_mode == "distributed"),
     )
     config = dict(payload.configuration or {})
     config["ddp_backend"] = payload.ddp_backend
@@ -437,7 +439,16 @@ async def create_job(
     await db.flush()
     db.add_all(
         [
-            *[JobApproval(job_id=job_id, worker_id=wid, approver_user_id=worker_by_id[wid].owner_user_id, decision="pending") for wid in target_worker_ids],
+            *[
+                JobApproval(
+                    job_id=job_id,
+                    worker_id=wid,
+                    approver_user_id=worker_by_id[wid].owner_user_id,
+                    decision="approved" if worker_by_id[wid].owner_user_id == sender_user_id else "pending",
+                    decided_at=now if worker_by_id[wid].owner_user_id == sender_user_id else None,
+                )
+                for wid in target_worker_ids
+            ],
             *[JobWorker(job_id=job_id, worker_id=wid, worker_rank=idx, status="pending") for idx, wid in enumerate(target_worker_ids)],
             Artifact(job_id=job_id, worker_id=None, artifact_name=archive_filename, artifact_type=ARTIFACT_TYPE_INPUT, storage_key=storage_key, file_hash=archive_sha256, size_bytes=payload.archive_size_bytes),
             JobEvent(job_id=job_id, worker_id=target_worker_ids[0], event_type="job_created", message=f"Job '{job_name}' ({payload.training_mode}, world_size={len(target_worker_ids)}) created by {sender_name}; awaiting archive upload."),

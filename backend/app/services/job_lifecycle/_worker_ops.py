@@ -219,7 +219,8 @@ async def claim_next_worker_job(
         job, candidate_jw_id = row
         excluded_job_ids.add(job.job_id)
         if (
-            await find_friendship_between(
+            worker.owner_user_id != job.sender_user_id
+            and await find_friendship_between(
                 db, job.sender_user_id, worker.owner_user_id, accepted_only=True
             )
             is None

@@ -126,8 +126,8 @@ async def lock_friendships_sorted(
     *,
     field_name: str = "target_worker_ids",
 ) -> dict[UUID, Friendship]:
-    """Lock accepted Friendship rows sorted by UUID to guarantee deadlock freedom."""
-    unique_peers = sorted(set(peer_user_ids))
+    """Lock accepted Friendship rows sorted by UUID, ignoring self."""
+    unique_peers = sorted({pid for pid in peer_user_ids if pid != sender_user_id})
     if not unique_peers:
         return {}
     rows = list(
@@ -239,12 +239,14 @@ async def lock_and_validate_job_targets(
     min_vram_mb: int,
     now: datetime,
     timeout_seconds: int,
+    allow_self_with_peers: bool = False,
 ) -> dict[UUID, Worker]:
     """Lock accepted friendships + target workers and verify liveness, sharing, and VRAM."""
     peek_workers = list(
         (await db.scalars(select(Worker).where(Worker.worker_id.in_(target_worker_ids)))).all()
     )
     peek_by_id = {w.worker_id: w for w in peek_workers}
+    has_peer_worker = False
     for wid in target_worker_ids:
         worker = peek_by_id.get(wid)
         if worker is None:
@@ -255,14 +257,25 @@ async def lock_and_validate_job_targets(
                 field=field_name,
             )
         if worker.owner_user_id == sender_user_id:
-            raise JobServiceError(
-                status_code=403,
-                message="Cannot submit a peer training job to your own worker.",
-                code="SELF_TARGET_FORBIDDEN",
-                field=field_name,
-            )
+            if not allow_self_with_peers:
+                raise JobServiceError(
+                    status_code=403,
+                    message="Cannot submit a peer training job to your own worker.",
+                    code="SELF_TARGET_FORBIDDEN",
+                    field=field_name,
+                )
+        else:
+            has_peer_worker = True
 
-    # Invariant: Worker.owner_user_id is immutable after creation, so the unlocked peek check remains valid after locking.
+    if allow_self_with_peers and not has_peer_worker:
+        raise JobServiceError(
+            status_code=403,
+            message="Distributed job must include at least one accepted friend's worker alongside your own.",
+            code="SELF_TARGET_FORBIDDEN",
+            field=field_name,
+        )
+
+    # Invariant: Worker.owner_user_id is immutable after creation; lock_friendships_sorted ignores self.
     await lock_friendships_sorted(
         db,
         sender_user_id,

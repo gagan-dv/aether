@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  Copy,
   FileCode2,
   FileText,
   Loader2,
@@ -98,7 +99,40 @@ export function JobDetailPanel({
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [selectedPreviewPath, setSelectedPreviewPath] = useState<string | null>(null);
   const [previewReloadSeq, setPreviewReloadSeq] = useState(0);
+  const [logsCopied, setLogsCopied] = useState(false);
   const fetchedPreviewKeyRef = useRef<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  async function handleCopyLogs() {
+    if (!job || events.length === 0) return;
+    const text = events
+      .map((ev) => {
+        const rank =
+          ev.worker_rank !== null && ev.worker_rank !== undefined
+            ? ` [R${ev.worker_rank}]`
+            : '';
+        return `${ev.created_at}${rank} ${ev.message}`;
+      })
+      .join('\n');
+    try {
+      await navigator.clipboard.writeText(text);
+      setLogsCopied(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => setLogsCopied(false), 1800);
+    } catch {
+      // Clipboard unavailable in restricted contexts; ignore silently.
+    }
+  }
 
   useEffect(() => {
     fetchedPreviewKeyRef.current = null;
@@ -237,17 +271,6 @@ export function JobDetailPanel({
   const diagnostic = resolveJobDiagnostic(job, events);
 
   const timings = job.phase_timings;
-  const phaseEntries = [
-    { key: 'download', val: timings?.t_download ?? 0, tone: 'is-download' },
-    { key: 'setup', val: timings?.t_setup ?? 0, tone: 'is-setup' },
-    { key: 'train', val: timings?.t_train ?? 0, tone: 'is-train' },
-    { key: 'upload', val: timings?.t_upload ?? 0, tone: 'is-upload' },
-  ];
-  const totalPhaseSeconds = phaseEntries.reduce(
-    (sum, item) => sum + Math.max(0, item.val),
-    0,
-  );
-
   const detailWashClass =
     job.status === 'running'
       ? ' is-wash-indigo'
@@ -269,27 +292,31 @@ export function JobDetailPanel({
         <div className="job-detail-identity">
           <div className="job-detail-title-row">
             <h2 className="job-detail-title">{job.job_name}</h2>
+          </div>
+          <div className="job-detail-meta-bar mono-data">
             <span className={`status-badge ${statusBadge.tone}`}>
               {statusBadge.label}
             </span>
-            {isDistributed ? (
-              <span className="status-badge is-indigo mono-data">
-                DDP · World Size {job.world_size} · {ddpBackendLabel}
+            <span className="status-badge is-indigo mono-data">
+              {isDistributed
+                ? `DDP · World Size ${job.world_size} · ${ddpBackendLabel}`
+                : 'Single GPU'}
+            </span>
+            {isDistributed && job.master_addr && job.master_port ? (
+              <span className="job-master-inline">
+                Master {job.master_addr}:{job.master_port}
               </span>
             ) : null}
+            <span className="job-detail-meta-text">
+              {job.sender_name} →{' '}
+              {isDistributed
+                ? `${job.world_size} workers`
+                : `${job.target_worker_name ?? 'worker'} · ${job.target_gpu_name ?? 'GPU'}`}{' '}
+              · {job.entry_file}
+              {datasetReference ? ` · Dataset ${datasetReference}` : ''}
+              {inputArtifact ? ` · ${formatBytes(inputArtifact.size_bytes)}` : ''}
+            </span>
           </div>
-          <p className="job-detail-meta mono-data">
-            {job.sender_name} ({job.sender_aether_id}) →{' '}
-            {isDistributed
-              ? `${job.world_size} workers`
-              : `${job.target_worker_name ?? 'worker'} · ${job.target_gpu_name ?? 'GPU'}`}{' '}
-            · {job.entry_file}
-            {isDistributed && job.master_addr && job.master_port
-              ? ` · Master ${job.master_addr}:${job.master_port}`
-              : ''}
-            {datasetReference ? ` · Dataset ${datasetReference}` : ''}
-            {inputArtifact ? ` · ${formatBytes(inputArtifact.size_bytes)}` : ''}
-          </p>
         </div>
 
         <div className="job-detail-actions">
@@ -306,6 +333,21 @@ export function JobDetailPanel({
           >
             <FileText size={13} strokeWidth={1.85} aria-hidden="true" />
             <span>Download Logs (.txt)</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn-secondary job-copy-logs-btn"
+            disabled={events.length === 0}
+            title={events.length === 0 ? 'No logs to copy yet' : 'Copy console logs'}
+            onClick={() => void handleCopyLogs()}
+          >
+            {logsCopied ? (
+              <Check size={13} strokeWidth={2} aria-hidden="true" />
+            ) : (
+              <Copy size={13} strokeWidth={1.85} aria-hidden="true" />
+            )}
+            <span>{logsCopied ? 'Copied' : 'Copy Logs'}</span>
           </button>
 
           {hasInputArtifact ? (
@@ -340,11 +382,14 @@ export function JobDetailPanel({
 
       {previewOpen ? (
         <JobCodePreviewPanel
+          jobName={job.job_name}
+          jobStatus={job.status}
           preview={preview}
           selectedPath={selectedPreviewPath}
           isLoading={previewLoading}
           error={previewError}
           onSelectPath={setSelectedPreviewPath}
+          onClose={() => setPreviewOpen(false)}
           onRetry={() => setPreviewReloadSeq((seq) => seq + 1)}
         />
       ) : null}
@@ -408,103 +453,54 @@ export function JobDetailPanel({
         peerGpus={peerGpus}
       />
 
-      {isDistributed && sortedWorkers.length > 0 ? (
-        <div className="ranks-strip-block" aria-label="Ranks">
-          <div className="ranks-strip-header">
-            <span className="metric-label">Ranks</span>
-            {job.master_addr && job.master_port ? (
-              <span className="ranks-rendezvous mono-data">
-                {job.master_addr}:{job.master_port}
-              </span>
-            ) : null}
-          </div>
-          <div className="ranks-strip">
-            {sortedWorkers.map((worker) => {
+      <div className="ranks-timing-compact-strip" aria-label="Execution phase timings">
+        <div className="ranks-compact-left">
+          {isDistributed && sortedWorkers.length > 0 ? (
+            sortedWorkers.map((worker) => {
               const rankStatus = getRankStatusMeta(
                 worker.status,
                 approvalByWorkerId.get(worker.worker_id),
               );
-              const isMaster = worker.worker_rank === 0;
               return (
-                <div key={worker.job_worker_id} className="rank-chip-card">
-                  <div className="rank-chip-top">
-                    <span className="rank-chip-title mono-data">
-                      {isMaster ? 'Rank 0 · Master' : `Rank ${worker.worker_rank}`}
-                    </span>
-                    <span className={`status-badge ${rankStatus.tone}`}>
-                      {rankStatus.label}
-                    </span>
-                  </div>
-                  <div className="rank-chip-worker mono-data">
-                    {worker.worker_name ?? 'worker'}
-                    {worker.owner_name ? ` · ${worker.owner_name}` : ''}
-                  </div>
+                <div
+                  key={worker.job_worker_id}
+                  className="rank-compact-pill mono-data"
+                  title={`${worker.worker_name ?? 'worker'}${worker.owner_name ? ` · ${worker.owner_name}` : ''}`}
+                >
+                  <span className="rank-compact-label">R{worker.worker_rank}</span>
+                  <span className="rank-compact-name">
+                    {worker.owner_name ?? worker.worker_name ?? 'worker'}
+                  </span>
+                  <span className={`status-badge ${rankStatus.tone}`}>
+                    {rankStatus.label}
+                  </span>
                 </div>
               );
-            })}
-          </div>
-        </div>
-      ) : null}
-
-      <div className="phase-timings-block" aria-label="Execution phase timings">
-        <div
-          className={`phase-progress-track${
-            totalPhaseSeconds <= 0 ? ' is-idle' : ''
-          }`}
-          aria-hidden="true"
-        >
-          {totalPhaseSeconds > 0
-            ? phaseEntries.map((phase) =>
-                phase.val > 0 ? (
-                  <div
-                    key={phase.key}
-                    className={`phase-progress-segment ${phase.tone}`}
-                    style={{
-                      flexGrow: Math.max(0.03, phase.val / totalPhaseSeconds),
-                    }}
-                  />
-                ) : null,
-              )
-            : null}
+            })
+          ) : (
+            <span className="rank-compact-single mono-data">
+              {job.target_worker_name ?? 'worker'}
+            </span>
+          )}
         </div>
 
-        <div className="phase-timings-strip">
-          <div className="timing-cell">
-            <span className="timing-label-row">
-              <span className="timing-dot is-download" aria-hidden="true" />
-              <span className="metric-label">Download</span>
-            </span>
-            <span className="timing-value mono-data">
-              {timings ? formatSeconds(timings.t_download) : '--'}
-            </span>
-          </div>
-          <div className="timing-cell">
-            <span className="timing-label-row">
-              <span className="timing-dot is-setup" aria-hidden="true" />
-              <span className="metric-label">Setup</span>
-            </span>
-            <span className="timing-value mono-data">
-              {timings ? formatSeconds(timings.t_setup) : '--'}
-            </span>
-          </div>
-          <div className="timing-cell">
-            <span className="timing-label-row">
-              <span className="timing-dot is-train" aria-hidden="true" />
-              <span className="metric-label">Train</span>
-            </span>
-            <span className="timing-value mono-data">
-              {timings ? formatSeconds(timings.t_train) : '--'}
-            </span>
-          </div>
-          <div className="timing-cell">
-            <span className="timing-label-row">
-              <span className="timing-dot is-upload" aria-hidden="true" />
-              <span className="metric-label">Upload</span>
-            </span>
-            <span className="timing-value mono-data">
-              {timings ? formatSeconds(timings.t_upload) : '--'}
-            </span>
-          </div>
+        <div className="timings-compact-right mono-data">
+          <span className="timing-inline-chip">
+            <span className="timing-dot is-download" aria-hidden="true" />
+            <span>dl: {timings ? formatSeconds(timings.t_download) : '--'}</span>
+          </span>
+          <span className="timing-inline-chip">
+            <span className="timing-dot is-setup" aria-hidden="true" />
+            <span>setup: {timings ? formatSeconds(timings.t_setup) : '--'}</span>
+          </span>
+          <span className="timing-inline-chip">
+            <span className="timing-dot is-train" aria-hidden="true" />
+            <span>train: {timings ? formatSeconds(timings.t_train) : '--'}</span>
+          </span>
+          <span className="timing-inline-chip">
+            <span className="timing-dot is-upload" aria-hidden="true" />
+            <span>up: {timings ? formatSeconds(timings.t_upload) : '--'}</span>
+          </span>
         </div>
       </div>
 

@@ -129,6 +129,70 @@ venv_has_worker_deps() {
   [[ -x "$py" ]] && "$py" -c "import docker, httpx, pynvml, pydantic_settings" >/dev/null 2>&1
 }
 
+DOCKER_GROUP_ADDED=0
+
+ensure_docker_group() {
+  local target_user="${INVOKING_USER:-}"
+  if [[ -z "$target_user" ]]; then
+    resolve_invoking_user_and_home
+    target_user="${INVOKING_USER:-}"
+  fi
+  if [[ -z "$target_user" && -n "${USER:-}" && "${USER}" != "root" ]]; then
+    target_user="$USER"
+  fi
+
+  if [[ "$CHECK_ONLY" -eq 0 ]]; then
+    groupadd -f docker
+    if [[ -n "$target_user" && "$target_user" != "root" ]] && id "$target_user" >/dev/null 2>&1; then
+      if ! id -nG "$target_user" 2>/dev/null | tr ' ' '\n' | grep -qx 'docker'; then
+        usermod -aG docker "$target_user"
+        DOCKER_GROUP_ADDED=1
+      fi
+    fi
+  fi
+
+  if [[ -n "$target_user" && "$target_user" != "root" ]]; then
+    if id -nG "$target_user" 2>/dev/null | tr ' ' '\n' | grep -qx 'docker'; then
+      mark_ok "docker-group"
+    elif [[ "$CHECK_ONLY" -eq 1 ]]; then
+      mark_missing "docker-group"
+    fi
+  fi
+}
+
+verify_docker_ps_no_sudo() {
+  local target_user="${INVOKING_USER:-}"
+  if [[ -z "$target_user" && -n "${USER:-}" && "${USER}" != "root" ]]; then
+    target_user="$USER"
+  fi
+
+  if [[ "$(id -u)" -eq 0 && -n "$target_user" && "$target_user" != "root" ]]; then
+    if su -s /bin/sh "$target_user" -c "docker ps" >/dev/null 2>&1; then
+      mark_ok "docker-ps"
+      return 0
+    fi
+    if su -s /bin/sh "$target_user" -c 'sg docker -c "docker ps"' >/dev/null 2>&1; then
+      mark_ok "docker-ps"
+      return 0
+    fi
+  else
+    if docker ps >/dev/null 2>&1; then
+      mark_ok "docker-ps"
+      return 0
+    fi
+    if command -v sg >/dev/null 2>&1 && sg docker -c "docker ps" >/dev/null 2>&1; then
+      mark_ok "docker-ps"
+      return 0
+    fi
+  fi
+
+  mark_missing "docker-ps"
+  if [[ "$CHECK_ONLY" -eq 0 ]]; then
+    printf '[WARNING] Unable to verify `docker ps` without sudo yet. Log out and back in once to activate docker group access.\n' >&2
+  fi
+  return 0
+}
+
 ensure_docker() {
   if command -v docker >/dev/null 2>&1; then
     mark_ok "docker"
@@ -156,14 +220,21 @@ ensure_docker() {
     fi
   fi
 
-  if docker info >/dev/null 2>&1; then
+  ensure_docker_group
+
+  if docker info >/dev/null 2>&1 || { command -v sg >/dev/null 2>&1 && sg docker -c "docker info" >/dev/null 2>&1; }; then
     mark_ok "docker-daemon"
+    verify_docker_ps_no_sudo
   else
     mark_missing "docker-daemon"
     if [[ "$CHECK_ONLY" -eq 0 ]]; then
       printf '[ERROR] Docker daemon is not responding after setup.\n' >&2
       exit 1
     fi
+  fi
+
+  if [[ "$DOCKER_GROUP_ADDED" -eq 1 ]]; then
+    printf '[NOTICE] Docker permissions configured. Please log out and log back in once before launching Aether from the app menu (or run `sg docker -c aether` right now).\n'
   fi
 }
 
@@ -178,6 +249,7 @@ ensure_nvidia_toolkit() {
   fi
   if [[ "$CHECK_ONLY" -eq 1 ]]; then
     mark_missing "nvidia-container-toolkit"
+    printf '[WARNING] NVIDIA GPU detected, but nvidia-ctk or Docker NVIDIA runtime is not configured yet.\n'
     return 0
   fi
   require_root_for_install

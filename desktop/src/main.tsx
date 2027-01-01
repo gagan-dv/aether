@@ -9,6 +9,7 @@ import './styles/nav.css';
 import './styles/home.css';
 import './styles/peers.css';
 import './styles/jobs.css';
+import './styles/jobs-inspector.css';
 import './styles/modals.css';
 import './styles/interactions.css';
 

@@ -3,7 +3,13 @@ import { AlertCircle, FileArchive, Loader2, Upload } from 'lucide-react';
 import { getErrorMessage } from '../utils/errors';
 import { jobsApi } from '../services/jobsApi';
 import { workersApi } from '../services/workersApi';
-import type { DdpBackend, JobDetail, PeerGpu, TrainingMode } from '../types/aether';
+import type {
+  DdpBackend,
+  JobDetail,
+  LocalGpuTelemetry,
+  PeerGpu,
+  TrainingMode,
+} from '../types/aether';
 import { computeBlobSha256, formatBytes, truncateSha256 } from '../utils/format';
 import {
   SUBMIT_STAGE_LABEL,
@@ -20,6 +26,7 @@ interface SubmitJobModalProps {
   isOpen: boolean;
   preselectedWorkerId?: string | null;
   initialPeerGpus?: PeerGpu[];
+  localGpu?: LocalGpuTelemetry | null;
   onClose: () => void;
   onJobCreated: (job: JobDetail) => void;
   onGoToPeers?: () => void;
@@ -29,6 +36,7 @@ export function SubmitJobModal({
   isOpen,
   preselectedWorkerId,
   initialPeerGpus,
+  localGpu = null,
   onClose,
   onJobCreated,
   onGoToPeers,
@@ -213,6 +221,43 @@ export function SubmitJobModal({
     }
   }
 
+  const selfWorker = useMemo<PeerGpu | null>(() => {
+    if (!localGpu?.worker_id) return null;
+    if (localGpu.worker_status === 'offline' || !localGpu.sharing_enabled) return null;
+    return {
+      id: `self-${localGpu.worker_id}`,
+      worker_id: localGpu.worker_id,
+      worker_name: localGpu.worker_name ?? 'This PC',
+      owner_name: 'You · Auto-approved',
+      owner_aether_id: '',
+      gpu_name: localGpu.gpu_name ?? 'GPU',
+      free_vram_mb: localGpu.available_vram_mb,
+      total_vram_mb: localGpu.total_vram_mb,
+      utilization_percent: localGpu.utilization_percent,
+      availability: 'available',
+      advertised_host: localGpu.advertised_host,
+      listen_port: localGpu.listen_port,
+      cuda_version: localGpu.cuda_version,
+      last_seen: new Date().toISOString(),
+    };
+  }, [localGpu]);
+
+  const ddpWorkerOptions = useMemo(() => {
+    if (!selfWorker) return uniqueWorkerPeers;
+    if (uniqueWorkerPeers.some((g) => g.worker_id === selfWorker.worker_id)) {
+      return uniqueWorkerPeers;
+    }
+    return [selfWorker, ...uniqueWorkerPeers];
+  }, [selfWorker, uniqueWorkerPeers]);
+
+  // Default-include local self worker as Rank 0 when opening DDP mode (user may opt out anytime).
+  useEffect(() => {
+    if (!isOpen || trainingMode !== 'distributed' || !selfWorker) return;
+    setSelectedWorkerIds((prev) =>
+      prev.includes(selfWorker.worker_id) ? prev : [selfWorker.worker_id, ...prev],
+    );
+  }, [isOpen, trainingMode, selfWorker]);
+
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (isSubmitBusy || isSubmittingRef.current) return;
@@ -327,8 +372,9 @@ export function SubmitJobModal({
           ddpBackend={ddpBackend}
           targetWorkerId={targetWorkerId}
           selectedWorkerIds={selectedWorkerIds}
+          selfWorkerId={selfWorker?.worker_id ?? null}
           peerGpus={peerGpus}
-          uniqueWorkerPeers={uniqueWorkerPeers}
+          uniqueWorkerPeers={ddpWorkerOptions}
           isLoadingPeers={isLoadingPeers}
           isBusy={isSubmitBusy}
           onChangeTargetWorker={setTargetWorkerId}

@@ -56,6 +56,7 @@ interface ModalDialogProps {
   closeLabel: string;
   closeDisabled?: boolean;
   onClose: () => void;
+  size?: 'default' | 'xl';
   backdropClassName?: string;
   dialogClassName?: string;
   headerClassName?: string;
@@ -75,6 +76,7 @@ export function ModalDialog({
   closeLabel,
   closeDisabled = false,
   onClose,
+  size = 'default',
   backdropClassName,
   dialogClassName,
   headerClassName,
@@ -227,6 +229,7 @@ export function ModalDialog({
     .join(' ');
   const dialogClasses = [
     'modal-dialog',
+    size === 'xl' ? 'is-xl' : '',
     dialogClassName,
     isClosing ? 'is-exiting' : '',
   ]

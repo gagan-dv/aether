@@ -2274,3 +2274,89 @@ async def test_timeout_seconds_validation_and_heartbeat_orphan_claim_grace(
         assert (await client.get(f"/api/v1/jobs/{job_id}", headers=sender_h)).json()["status"] == "failed"
     finally:
         StorageService.from_settings().delete_prefix(f"jobs/{job_id}/")
+
+
+@pytest.mark.asyncio
+async def test_distributed_job_allows_self_worker_with_peer_and_auto_approves_self(
+    client: AsyncClient,
+) -> None:
+    alice = await register_user(client, "Alice DDP", "alice-ddp-self@aether.dev")
+    bob = await register_user(client, "Bob Peer", "bob-ddp-self@aether.dev")
+    alice_h = auth_headers(alice["token"])
+    bob_h = auth_headers(bob["token"])
+
+    alice_w1 = await _register_worker(client, alice_h, worker_name="alice-gpu-1", sharing_enabled=True)
+    alice_w2 = await _register_worker(client, alice_h, worker_name="alice-gpu-2", sharing_enabled=True)
+    bob_w1 = await _register_worker(client, bob_h, worker_name="bob-gpu-1", sharing_enabled=True)
+    await _become_friends(client, alice_h, bob["aether_id"], bob_h)
+
+    zip_bytes, zip_sha256 = _build_zip_bytes({"train.py": "print('ddp')\n"})
+
+    # All-self distributed job is still rejected.
+    self_only = await client.post(
+        "/api/v1/jobs",
+        json={
+            "job_name": "self-only-ddp",
+            "training_mode": "distributed",
+            "target_worker_ids": [alice_w1, alice_w2],
+            "entry_file": "train.py",
+            "archive_filename": "bundle.zip",
+            "archive_sha256": zip_sha256,
+            "archive_size_bytes": len(zip_bytes),
+        },
+        headers=alice_h,
+    )
+    assert self_only.status_code == 403
+    assert self_only.json()["code"] == "SELF_TARGET_FORBIDDEN"
+
+    # Self + friend distributed job succeeds and auto-approves Alice's own rank.
+    created = await client.post(
+        "/api/v1/jobs",
+        json={
+            "job_name": "hybrid-ddp",
+            "training_mode": "distributed",
+            "target_worker_ids": [alice_w1, bob_w1],
+            "entry_file": "train.py",
+            "archive_filename": "bundle.zip",
+            "archive_sha256": zip_sha256,
+            "archive_size_bytes": len(zip_bytes),
+        },
+        headers=alice_h,
+    )
+    assert created.status_code == 201, created.text
+    created_data = created.json()
+    job_id = created_data["job"]["job_id"]
+    try:
+        assert created_data["job"]["status"] == "pending_approval"
+        approvals = {a["worker_id"]: a for a in created_data["job"]["approvals"]}
+        assert approvals[alice_w1]["decision"] == "approved"
+        assert approvals[alice_w1]["decided_at"] is not None
+        assert approvals[bob_w1]["decision"] == "pending"
+
+        # Upload and verify archive, then Bob approves -> job becomes approved immediately.
+        async with httpx.AsyncClient() as s3_client:
+            up = await s3_client.put(created_data["upload_url"], content=zip_bytes)
+            assert up.status_code == 200
+        verified = await client.post(f"/api/v1/jobs/{job_id}/upload-complete", headers=alice_h)
+        assert verified.status_code == 200, verified.text
+
+        bob_resp = await client.post(
+            f"/api/v1/jobs/{job_id}/respond",
+            json={"decision": "approved"},
+            headers=bob_h,
+        )
+        assert bob_resp.status_code == 200, bob_resp.text
+        assert bob_resp.json()["status"] == "approved"
+
+        # Both Alice's self-owned rank 0 and Bob's peer rank 1 can claim without friendship failure.
+        claim_self = await client.post(f"/api/v1/workers/{alice_w1}/jobs/claim", headers=alice_h)
+        assert claim_self.status_code == 200, claim_self.text
+        assert claim_self.json()["job"]["job_id"] == job_id
+        assert claim_self.json()["worker_rank"] == 0
+
+        claim_peer = await client.post(f"/api/v1/workers/{bob_w1}/jobs/claim", headers=bob_h)
+        assert claim_peer.status_code == 200, claim_peer.text
+        assert claim_peer.json()["job"]["job_id"] == job_id
+        assert claim_peer.json()["worker_rank"] == 1
+    finally:
+        StorageService.from_settings().delete_prefix(f"jobs/{job_id}/")

@@ -97,6 +97,9 @@
         "deb"
       ]
     },
+    "deb": {
+      "afterInstall": "scripts/deb-postinst.sh"
+    },
     "win": {
       "target": [
         {

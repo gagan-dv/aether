@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+import errno
 import logging
 from pathlib import Path
 import re
@@ -38,6 +39,7 @@ __all__ = [
     "build_container_name",
     "build_distributed_env",
     "build_train_container_spec",
+    "check_docker_socket_access",
     "cleanup_orphan_containers",
     "format_distributed_failure",
     "resolve_interface_for_host",
@@ -170,6 +172,51 @@ def build_train_container_spec(spec: TrainContainerSpec) -> dict[str, Any]:
         "shm_size": spec.shm_size,
         "labels": spec.labels,
     }
+
+
+DOCKER_PERMISSION_ERROR_MESSAGE = (
+    "Docker group permission pending — log out and back in once, then click Start Worker."
+)
+
+
+def _is_permission_denied_error(exc: BaseException) -> bool:
+    """Return True when exc or its cause chain indicates Docker socket EACCES/PermissionError."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, PermissionError):
+            return True
+        errno_val = getattr(cur, "errno", None)
+        if errno_val == errno.EACCES:
+            return True
+        msg = str(cur).lower()
+        if "permission denied" in msg or "permissionerror" in msg:
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def check_docker_socket_access(
+    docker_client: docker.DockerClient | None = None,
+) -> tuple[bool, str | None]:
+    """Verify the current process can reach the Docker daemon socket without sudo."""
+    owns_client = docker_client is None
+    client: docker.DockerClient | None = None
+    try:
+        client = docker_client or docker.from_env()
+        client.ping()
+        return True, None
+    except (DockerException, RequestException, OSError) as exc:
+        if _is_permission_denied_error(exc):
+            return False, DOCKER_PERMISSION_ERROR_MESSAGE
+        return False, f"Docker daemon is unavailable: {exc}"
+    finally:
+        if owns_client and client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
 
 
 def cleanup_orphan_containers(

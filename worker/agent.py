@@ -22,7 +22,7 @@ from ddp_network import resolve_interface_for_host
 from gpu_probe import GpuProbeError, GpuProbeResult, probe_gpus
 from job_executor import ActiveJobController, execute_claimed_job
 from mesh_manager import detect_active_tailscale_ipv4
-from runner import RunnerConfig, cleanup_orphan_containers
+from runner import RunnerConfig, check_docker_socket_access, cleanup_orphan_containers
 
 __all__ = [
     "TokenManager",
@@ -308,6 +308,7 @@ def run_agent(
     *,
     external_stop_event: threading.Event | None = None,
     gpu_probe: Callable[[], GpuProbeResult] = probe_gpus,
+    docker_check: Callable[[], tuple[bool, str | None]] = check_docker_socket_access,
 ) -> int:
     """Authenticate, register worker + NVML GPUs, stream heartbeats, and dispatch claimed jobs."""
     stop_event = external_stop_event or threading.Event()
@@ -333,6 +334,12 @@ def run_agent(
     except GpuProbeError as exc:
         logger.error("%s", exc)
         return 1
+
+    if config.enable_job_execution and not config.once:
+        docker_ok, docker_error = docker_check()
+        if not docker_ok:
+            logger.error("%s", docker_error or "Docker daemon is unavailable.")
+            return 3
 
     controller = ActiveJobController()
     token_mgr = TokenManager(

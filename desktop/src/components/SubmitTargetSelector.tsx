@@ -7,6 +7,7 @@ interface SubmitTargetSelectorProps {
   ddpBackend: DdpBackend;
   targetWorkerId: string;
   selectedWorkerIds: string[];
+  selfWorkerId?: string | null;
   peerGpus: PeerGpu[];
   uniqueWorkerPeers: PeerGpu[];
   isLoadingPeers: boolean;
@@ -23,6 +24,7 @@ export function SubmitTargetSelector({
   ddpBackend,
   targetWorkerId,
   selectedWorkerIds,
+  selfWorkerId = null,
   peerGpus,
   uniqueWorkerPeers,
   isLoadingPeers,
@@ -127,8 +129,9 @@ export function SubmitTargetSelector({
           aria-label="Select distributed peer workers"
         >
           {uniqueWorkerPeers.map((gpu) => {
-            const rankIndex = selectedWorkerIds.indexOf(gpu.worker_id);
-            const isChecked = rankIndex !== -1;
+            const rankNumber = selectedWorkerIds.indexOf(gpu.worker_id);
+            const isChecked = rankNumber !== -1;
+            const isSelf = Boolean(selfWorkerId && gpu.worker_id === selfWorkerId);
             return (
               <label
                 key={gpu.worker_id}
@@ -150,16 +153,18 @@ export function SubmitTargetSelector({
                 <span className="ddp-worker-info">
                   <span className="ddp-worker-primary mono-data">
                     {gpu.worker_name}
+                    {isSelf ? ' (This PC)' : ''}
                   </span>
                   <span className="ddp-worker-sub">
                     {formatCompactGpuName(gpu.gpu_name)} ·{' '}
-                    {formatVramMb(gpu.free_vram_mb)} free · {gpu.owner_name}
+                    {formatVramMb(gpu.free_vram_mb)} free ·{' '}
+                    {isSelf ? 'Auto-approved' : gpu.owner_name}
                     {gpu.advertised_host ? ` · ${gpu.advertised_host}` : ''}
                   </span>
                 </span>
                 {isChecked ? (
                   <span className="status-badge is-indigo mono-data">
-                    {rankIndex === 0 ? 'Rank 0 · Master' : `Rank ${rankIndex}`}
+                    {rankNumber === 0 ? 'Rank 0 · Master' : `Rank ${rankNumber}`}
                   </span>
                 ) : null}
               </label>
@@ -169,7 +174,7 @@ export function SubmitTargetSelector({
       )}
 
       {uniqueWorkerPeers.length > 0 && selectedWorkerIds.length < 2 ? (
-        <div className="ddp-min-hint">Select at least 2 peer workers.</div>
+        <div className="ddp-min-hint">Select at least 2 workers (include at least 1 friend).</div>
       ) : null}
     </div>
   );

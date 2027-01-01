@@ -330,7 +330,9 @@ export class ManagedWorkerController {
           this.state = 'error';
           const tailMsg = this.recentLogs[this.recentLogs.length - 1];
           this.error =
-            tailMsg || `Worker exited unexpectedly with status ${code ?? 'unknown'}.`;
+            code === 3
+              ? 'Docker group permission pending — log out and back in once, then click Start Worker.'
+              : tailMsg || `Worker exited unexpectedly with status ${code ?? 'unknown'}.`;
         } else {
           this.state = 'stopped';
         }

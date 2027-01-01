@@ -2,8 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Download, Loader2, Package } from 'lucide-react';
 import { getErrorMessage, isAbortError } from '../utils/errors';
 import type { JobArtifact, JobStatus } from '../types/aether';
-import { formatBytes, truncateSha256 } from '../utils/format';
-import { CopyIdControl } from './CopyIdControl';
+import { formatBytes } from '../utils/format';
 
 interface JobArtifactsListProps {
   resetKey: string;
@@ -103,14 +102,17 @@ export function JobArtifactsList({
             const isDownloading = downloadingIds.has(artifact.artifact_id);
             const rowError = downloadErrors.get(artifact.artifact_id);
             return (
-              <div key={artifact.artifact_id} className="artifact-row">
+              <div
+                key={artifact.artifact_id}
+                className="artifact-row"
+                title={`sha256: ${artifact.file_hash}`}
+              >
                 <div className="artifact-meta">
                   <span className="cell-primary mono-data">
                     {artifact.artifact_name}
                   </span>
                   <span className="cell-secondary mono-data">
-                    {formatBytes(artifact.size_bytes)} · sha256:
-                    {truncateSha256(artifact.file_hash)}
+                    {formatBytes(artifact.size_bytes)}
                   </span>
                   {rowError ? (
                     <span className="field-error" role="alert">
@@ -119,12 +121,6 @@ export function JobArtifactsList({
                   ) : null}
                 </div>
                 <div className="artifact-actions">
-                  <CopyIdControl
-                    value={artifact.file_hash}
-                    variant="pill"
-                    idleLabel="SHA-256"
-                    labelPrefix="Copy SHA-256"
-                  />
                   <button
                     type="button"
                     className="btn-secondary job-download-btn"
@@ -132,7 +128,7 @@ export function JobArtifactsList({
                     title={
                       artifactsExpired
                         ? 'Object expired past retention policy'
-                        : undefined
+                        : `sha256: ${artifact.file_hash}`
                     }
                     onClick={() => void handleDownload(artifact)}
                   >

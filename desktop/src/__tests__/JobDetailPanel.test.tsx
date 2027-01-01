@@ -123,7 +123,7 @@ describe('JobDetailPanel pre-approval Code & Files inspector', () => {
     fireEvent.click(screen.getByRole('tab', { name: /weights\.pt/i }));
     expect(screen.getByText(/Binary or non-UTF-8 file/i)).toBeTruthy();
 
-    const inspector = screen.getByLabelText('Pre-approval Code and Files Inspector');
+    const inspector = screen.getByRole('dialog');
     const approveBtn = screen.getByRole('button', { name: 'Approve' });
     const rejectBtn = screen.getByRole('button', { name: 'Reject' });
     expect(
@@ -387,10 +387,10 @@ describe('JobDetailPanel pre-approval Code & Files inspector', () => {
       />,
     );
 
-    const workerLostTag = screen.getByText('WORKER_LOST');
-    expect(workerLostTag.className).toContain('is-error');
-    expect(screen.getByText('ABANDONED').className).toContain('is-error');
-    expect(screen.getByText('EXPIRED').className).toContain('is-warn');
+    const logEl = screen.getByRole('log');
+    expect(within(logEl).getByText('Worker connection lost mid-execution.').closest('.console-line')?.className).toContain('is-error');
+    expect(within(logEl).getByText('Upload abandoned.').closest('.console-line')?.className).toContain('is-error');
+    expect(within(logEl).getByText('Approval expired.').closest('.console-line')?.className).toContain('is-warn');
     const alertBanner = screen.getByRole('alert');
     expect(within(alertBanner).getByText('Worker Connection Lost')).toBeTruthy();
     expect(

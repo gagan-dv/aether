@@ -197,9 +197,6 @@ export function JobExecutionConsole({
                 {isDistributed ? (
                   <span className="console-rank-tag">{rankLabel}</span>
                 ) : null}
-                <span className={`console-tag ${tag.tone}`} title={ev.event_type}>
-                  {tag.label}
-                </span>
                 <span className="console-msg">{ev.message}</span>
               </div>
             );
