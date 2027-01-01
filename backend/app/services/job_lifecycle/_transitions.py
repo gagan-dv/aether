@@ -68,6 +68,7 @@ from app.services.job_lifecycle._validation import (
     validate_archive_filename,
     validate_relative_path,
     validate_sha256,
+    validate_transfer_base_url,
 )
 from app.services.storage_service import StorageService, StorageServiceError
 
@@ -399,13 +400,22 @@ async def create_job(
         resume_from_artifact_id=payload.resume_from_artifact_id,
         resume_from_job_id=payload.resume_from_job_id,
     )
-    # Release any implicit DB transaction before performing S3 network I/O.
+    # Release any implicit DB transaction before performing network I/O.
     await db.rollback()
 
+    import secrets
+
     job_id = uuid4()
-    storage_key = job_input_key(job_id, archive_filename)
-    await asyncio.to_thread(storage.ensure_bucket_exists)
-    upload_url = await asyncio.to_thread(storage.generate_presigned_put_url, storage_key, expires_in=900)
+    transfer_base_url = validate_transfer_base_url(payload.transfer_base_url)
+    transfer_token: str | None = None
+    upload_url: str | None = None
+    if transfer_base_url is not None:
+        transfer_token = secrets.token_urlsafe(32)
+        storage_key = f"p2p://{job_id}/input/{archive_filename}"
+    else:
+        storage_key = job_input_key(job_id, archive_filename)
+        await asyncio.to_thread(storage.ensure_bucket_exists)
+        upload_url = await asyncio.to_thread(storage.generate_presigned_put_url, storage_key, expires_in=900)
 
     worker_by_id = await lock_and_validate_job_targets(
         db, sender_user_id, target_worker_ids,
@@ -414,11 +424,15 @@ async def create_job(
     )
     config = dict(payload.configuration or {})
     config["ddp_backend"] = payload.ddp_backend
+    now_iso = datetime.now(UTC).isoformat() if transfer_base_url is not None else None
     meta = JobRuntimeMetadata(
-        upload_verified=False,
+        upload_verified=(transfer_base_url is not None),
+        upload_verified_at=now_iso,
         archive_filename=archive_filename,
         archive_sha256=archive_sha256,
         archive_size_bytes=payload.archive_size_bytes,
+        transfer_base_url=transfer_base_url,
+        transfer_token=transfer_token,
         resume=resume_meta,
     )
     job = Job(
@@ -435,18 +449,29 @@ async def create_job(
     )
     db.add(job)
     await db.flush()
+    created_msg = (
+        f"Job '{job_name}' ({payload.training_mode}, world_size={len(target_worker_ids)}) created by {sender_name}; ready for peer approval (P2P mesh transfer)."
+        if transfer_base_url is not None
+        else f"Job '{job_name}' ({payload.training_mode}, world_size={len(target_worker_ids)}) created by {sender_name}; awaiting archive upload."
+    )
     db.add_all(
         [
             *[JobApproval(job_id=job_id, worker_id=wid, approver_user_id=worker_by_id[wid].owner_user_id, decision="pending") for wid in target_worker_ids],
             *[JobWorker(job_id=job_id, worker_id=wid, worker_rank=idx, status="pending") for idx, wid in enumerate(target_worker_ids)],
             Artifact(job_id=job_id, worker_id=None, artifact_name=archive_filename, artifact_type=ARTIFACT_TYPE_INPUT, storage_key=storage_key, file_hash=archive_sha256, size_bytes=payload.archive_size_bytes),
-            JobEvent(job_id=job_id, worker_id=target_worker_ids[0], event_type="job_created", message=f"Job '{job_name}' ({payload.training_mode}, world_size={len(target_worker_ids)}) created by {sender_name}; awaiting archive upload."),
+            JobEvent(job_id=job_id, worker_id=target_worker_ids[0], event_type="job_created", message=created_msg),
         ]
     )
     await db.commit()
     await db.refresh(job)
     detail = await load_job_detail(db, job, viewer_user_id=sender_user_id)
-    return JobCreateResponse(job=detail, upload_url=upload_url, storage_key=storage_key)
+    return JobCreateResponse(
+        job=detail,
+        upload_url=upload_url,
+        storage_key=storage_key,
+        transfer_base_url=transfer_base_url,
+        transfer_token=transfer_token,
+    )
 
 
 async def verify_job_input_upload(

@@ -444,11 +444,15 @@ def to_job_detail_response(
         else None
     )
 
+    sanitized_meta = dict(job.runtime_metadata or {})
+    sanitized_meta.pop("transfer_token", None)
+
     return JobDetailResponse(
         **base.model_dump(),
         requirements_file=job.requirements_file,
         configuration=dict(job.configuration or {}),
-        runtime_metadata=dict(job.runtime_metadata or {}),
+        runtime_metadata=sanitized_meta,
+        transfer_base_url=resolved_meta.transfer_base_url,
         phase_timings=resolved_meta.phase_timings,
         cuda_oom_detected=resolved_meta.cuda_oom_detected,
         error_message=resolved_meta.error_message,
@@ -488,7 +492,7 @@ async def load_job_detail(
     )
     meta = read_metadata(job)
     download_urls: dict[UUID, str] = {}
-    if include_download_urls and storage is not None and not meta.artifacts_expired_at:
+    if include_download_urls and storage is not None and not meta.artifacts_expired_at and not meta.is_p2p_transfer:
         downloadable = [
             item for item in artifacts if item.artifact_type != ARTIFACT_TYPE_INPUT
         ]

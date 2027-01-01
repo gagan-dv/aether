@@ -301,7 +301,7 @@
   transform: scale(0.97);
 }
 
-/* Main Workspace + Radial-Masked Technical Dot-Grid Backdrop */
+/* Main Workspace */
 .workspace-frame {
   position: relative;
   flex: 1;
@@ -312,29 +312,6 @@
   flex-direction: column;
   overflow-x: hidden;
   overflow-y: auto;
-}
-
-.workspace-frame::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  background-image: radial-gradient(
-    rgba(248, 248, 242, 0.13) 1px,
-    transparent 1px
-  );
-  background-size: 20px 20px;
-  -webkit-mask-image: radial-gradient(
-    ellipse 88% 78% at 52% 28%,
-    rgba(0, 0, 0, 0.72),
-    transparent 100%
-  );
-  mask-image: radial-gradient(
-    ellipse 88% 78% at 52% 28%,
-    rgba(0, 0, 0, 0.72),
-    transparent 100%
-  );
-  pointer-events: none;
-  z-index: 0;
 }
 
 .workspace-inner {

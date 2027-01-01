@@ -448,29 +448,6 @@ a {
   overflow: hidden;
 }
 
-.empty-state::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  background-image: radial-gradient(
-    rgba(248, 248, 242, 0.14) 1px,
-    transparent 1px
-  );
-  background-size: 16px 16px;
-  -webkit-mask-image: radial-gradient(
-    circle at 50% 45%,
-    rgba(0, 0, 0, 0.72),
-    transparent 74%
-  );
-  mask-image: radial-gradient(
-    circle at 50% 45%,
-    rgba(0, 0, 0, 0.72),
-    transparent 74%
-  );
-  pointer-events: none;
-  z-index: 0;
-}
-
 .empty-state > * {
   position: relative;
   z-index: 1;

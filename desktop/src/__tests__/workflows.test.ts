@@ -18,6 +18,7 @@ import {
 } from '../workflows/jobSubmission';
 import {
   createPeerLookupController,
+  formatGpuLabel,
   formatPeerReachabilityBadge,
   probePeerReachability,
 } from '../workflows/peersWorkflow';
@@ -274,6 +275,22 @@ describe('peersWorkflow', () => {
       label: 'Offline · No heartbeat',
       tone: 'fail',
     });
+  });
+
+  it('formats compact GPU labels with consistent GB VRAM availability', () => {
+    expect(formatGpuLabel('NVIDIA GeForce RTX 4050 Laptop GPU', 6144, 5530)).toBe(
+      'RTX 4050 Laptop · 5.4 / 6.0 GB free',
+    );
+    expect(formatGpuLabel('NVIDIA A100-SXM4-40GB GPU', 40960, 32768)).toBe(
+      'A100-SXM4-40GB · 32.0 / 40.0 GB free',
+    );
+    expect(formatGpuLabel('AMD Radeon RX 7900 XTX GPU', 24576, 16384)).toBe(
+      'RX 7900 XTX · 16.0 / 24.0 GB free',
+    );
+    expect(formatGpuLabel('NVIDIA GeForce RTX 3060', 12288, null)).toBe(
+      'RTX 3060 · 12.0 GB',
+    );
+    expect(formatGpuLabel('NVIDIA GeForce RTX 4070', 0)).toBe('RTX 4070');
   });
 });
 

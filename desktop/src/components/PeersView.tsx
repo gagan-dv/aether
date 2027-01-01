@@ -2,10 +2,13 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
   Loader2,
+  MoreHorizontal,
   Play,
   Radio,
   RefreshCw,
+  Trash2,
   Users,
+  Info,
 } from 'lucide-react';
 import { useClusterSync } from '../context/ClusterSyncContext';
 import { authAndPeersApi } from '../services/authAndPeersApi';
@@ -16,7 +19,7 @@ import type {
   PeerReachabilityResult,
   User,
 } from '../types/aether';
-import { buildHardwarePills, formatVramGb, formatVramMb } from '../utils/format';
+import { buildHardwarePills } from '../utils/format';
 import { resolvePeerStatus, selectFriendPeerGpu } from '../utils/peerStatus';
 import { trackCardSpotlight } from '../utils/spotlight';
 import {
@@ -24,6 +27,7 @@ import {
   createPeerLookupController,
   executeFriendshipAction,
   executeSendFriendRequest,
+  formatGpuLabel,
   formatPeerReachabilityBadge,
   markLookupFriends,
   probePeerReachability,
@@ -70,10 +74,30 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
   const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
   const [actionError, setActionError] = useState<string | null>(null);
   const [confirmUnfriendId, setConfirmUnfriendId] = useState<string | null>(null);
+  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const [expandedDetailsIds, setExpandedDetailsIds] = useState<Record<string, boolean>>({});
   const [reachabilityByWorker, setReachabilityByWorker] = useState<
     Record<string, PeerReachabilityResult>
   >({});
   const [probingWorkerIds, setProbingWorkerIds] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    if (!openMenuId) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') setOpenMenuId(null);
+    }
+    function onDocClick(e: MouseEvent) {
+      const target = e.target as HTMLElement | null;
+      if (target && target.closest('.peer-menu-wrap')) return;
+      setOpenMenuId(null);
+    }
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('mousedown', onDocClick);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('mousedown', onDocClick);
+    };
+  }, [openMenuId]);
 
   const lookupController = useMemo(
     () => createPeerLookupController(authAndPeersApi),
@@ -239,31 +263,19 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
     }
   }
 
-  const friends = snapshot?.friends ?? [];
+  const friends = (snapshot?.friends ?? []).filter(
+    (friend) => friend.peer_id !== user.id && friend.aether_id !== user.aether_id,
+  );
   const incoming = snapshot?.incoming_requests ?? [];
   const outgoing = snapshot?.outgoing_requests ?? [];
-  const pendingTotal = incoming.length + outgoing.length;
   const isInitialLoadError = Boolean(!snapshot && loadError && !isLoading);
   const inlineBannerError = actionError ?? (snapshot ? loadError : null);
-
-  let metaDotClass = 'meta-dot is-paused';
-  if (isInitialLoadError) metaDotClass = 'meta-dot is-error';
-  else if (friends.length > 0) metaDotClass = 'meta-dot';
-
-  let metaLabel = 'Loading peer mesh...';
-  if (snapshot) metaLabel = `${friends.length} trusted · ${pendingTotal} pending`;
-  else if (isInitialLoadError) metaLabel = 'Peer sync failed';
 
   return (
     <main className="main-workspace view-enter">
       <header className="workspace-header">
         <h1 className="workspace-title">Peers &amp; GPUs</h1>
         <div className="workspace-header-actions">
-          <div className="workspace-meta">
-            <span className={metaDotClass} aria-hidden="true" />
-            <span>{metaLabel}</span>
-          </div>
-
           <button
             type="button"
             className="btn-secondary header-refresh-btn"
@@ -393,6 +405,8 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
                       liveGpu && probingWorkerIds[liveGpu.worker_id],
                     );
                     const hwPills = buildHardwarePills(liveGpu);
+                    const isMenuOpen = openMenuId === friend.friendship_id;
+                    const isDetailsOpen = Boolean(expandedDetailsIds[friend.friendship_id]);
 
                     return (
                       <div key={friend.friendship_id} className="peer-list-row">
@@ -422,9 +436,6 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
                                   {busyDetail}
                                 </span>
                               ) : null}
-                              <span className="peer-host-label mono-data">
-                                Host: {friend.node_label}
-                              </span>
                               {reachabilityBadge ? (
                                 <span
                                   className={`reachability-pill mono-data is-${reachabilityBadge.tone}`}
@@ -438,24 +449,37 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
                                 </span>
                               ) : null}
                             </div>
-                            <div className="peer-live-hardware mono-data">
+                            <div
+                              className="peer-live-hardware mono-data"
+                              title={
+                                liveGpu
+                                  ? `Host: ${friend.node_label} · Worker: ${liveGpu.worker_name}`
+                                  : `Host: ${friend.node_label}`
+                              }
+                            >
                               {liveGpu ? (
-                                <>
-                                  {liveGpu.worker_name} · {liveGpu.gpu_name} (
-                                  {formatVramGb(liveGpu.total_vram_mb)} VRAM)
-                                  {peerStatus !== 'offline'
-                                    ? ` · ${formatVramMb(liveGpu.free_vram_mb)} free`
-                                    : ''}
-                                </>
+                                formatGpuLabel(
+                                  liveGpu.gpu_name,
+                                  liveGpu.total_vram_mb,
+                                  peerStatus !== 'offline' ? liveGpu.free_vram_mb : null,
+                                )
                               ) : (
                                 <>No live GPU telemetry</>
                               )}
                             </div>
-                            {hwPills.length > 0 ? (
+                            {isDetailsOpen ? (
                               <div
-                                className="hardware-pills-row mono-data"
-                                aria-label={`${friend.name} GPU hardware telemetry`}
+                                className="peer-details-row mono-data"
+                                aria-label={`${friend.name} peer details`}
                               >
+                                <span className="peer-host-label">
+                                  Host: {friend.node_label}
+                                </span>
+                                {liveGpu ? (
+                                  <span className="peer-host-label">
+                                    Worker: {liveGpu.worker_name}
+                                  </span>
+                                ) : null}
                                 {hwPills.map((label) => (
                                   <span key={label} className="hardware-telemetry-pill">
                                     {label}
@@ -495,22 +519,6 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
                             </>
                           ) : (
                             <>
-                              {peerStatus === 'ready' && liveGpu ? (
-                                <button
-                                  type="button"
-                                  className="btn-ghost-sm peer-reach-btn"
-                                  disabled={isBusy || isProbing}
-                                  title="Check connection latency to this peer GPU"
-                                  onClick={() => void handleTestReachability(liveGpu.worker_id)}
-                                >
-                                  {isProbing ? (
-                                    <Loader2 size={12} className="spin" aria-hidden="true" />
-                                  ) : (
-                                    <Radio size={12} strokeWidth={1.9} aria-hidden="true" />
-                                  )}
-                                  <span>Test Reachability</span>
-                                </button>
-                              ) : null}
                               {peerStatus === 'ready' && liveGpu && onSubmitJobToWorker ? (
                                 <button
                                   type="button"
@@ -523,14 +531,73 @@ export function PeersView({ user, onSubmitJobToWorker }: PeersViewProps) {
                                   <span>Run Job</span>
                                 </button>
                               ) : null}
-                              <button
-                                type="button"
-                                className="btn-ghost-sm peer-unfriend-btn"
-                                disabled={isBusy}
-                                onClick={() => setConfirmUnfriendId(friend.friendship_id)}
-                              >
-                                Unfriend
-                              </button>
+                              <div className="peer-menu-wrap">
+                                <button
+                                  type="button"
+                                  className="btn-ghost-sm peer-menu-btn"
+                                  aria-label={`More actions for ${friend.name}`}
+                                  aria-haspopup="menu"
+                                  aria-expanded={isMenuOpen}
+                                  disabled={isBusy}
+                                  onClick={() =>
+                                    setOpenMenuId((prev) =>
+                                      prev === friend.friendship_id ? null : friend.friendship_id,
+                                    )
+                                  }
+                                >
+                                  <MoreHorizontal size={15} strokeWidth={1.9} aria-hidden="true" />
+                                </button>
+                                {isMenuOpen ? (
+                                  <div className="peer-menu-popover" role="menu">
+                                    {peerStatus === 'ready' && liveGpu ? (
+                                      <button
+                                        type="button"
+                                        className="peer-menu-item"
+                                        role="menuitem"
+                                        disabled={isProbing}
+                                        onClick={() => {
+                                          setOpenMenuId(null);
+                                          void handleTestReachability(liveGpu.worker_id);
+                                        }}
+                                      >
+                                        {isProbing ? (
+                                          <Loader2 size={13} className="spin" aria-hidden="true" />
+                                        ) : (
+                                          <Radio size={13} strokeWidth={1.9} aria-hidden="true" />
+                                        )}
+                                        <span>Test Reachability</span>
+                                      </button>
+                                    ) : null}
+                                    <button
+                                      type="button"
+                                      className="peer-menu-item"
+                                      role="menuitem"
+                                      onClick={() => {
+                                        setOpenMenuId(null);
+                                        setExpandedDetailsIds((prev) => ({
+                                          ...prev,
+                                          [friend.friendship_id]: !prev[friend.friendship_id],
+                                        }));
+                                      }}
+                                    >
+                                      <Info size={13} strokeWidth={1.9} aria-hidden="true" />
+                                      <span>{isDetailsOpen ? 'Hide Details' : 'Details'}</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="peer-menu-item is-danger"
+                                      role="menuitem"
+                                      onClick={() => {
+                                        setOpenMenuId(null);
+                                        setConfirmUnfriendId(friend.friendship_id);
+                                      }}
+                                    >
+                                      <Trash2 size={13} strokeWidth={1.9} aria-hidden="true" />
+                                      <span>Unfriend</span>
+                                    </button>
+                                  </div>
+                                ) : null}
+                              </div>
                             </>
                           )}
                         </div>

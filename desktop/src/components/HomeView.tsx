@@ -1,20 +1,12 @@
 import { useEffect } from 'react';
-import { AlertCircle } from 'lucide-react';
+import { AlertCircle, Loader2, Play, Plus, ShieldCheck, Square } from 'lucide-react';
 import { useClusterSync } from '../context/ClusterSyncContext';
 import type { User } from '../types/aether';
-import type { ManagedWorkerStatus, GpuSetupStatus } from '../vite-env';
-import { deriveLocalGpuMetrics, summarizeJobCounts } from '../utils/format';
-import {
-  indexFriendsByAetherId,
-  resolvePeerStatus,
-} from '../utils/peerStatus';
+import type { GpuSetupStatus, ManagedWorkerStatus } from '../vite-env';
+import { deriveLocalGpuMetrics } from '../utils/format';
 import { trackCardSpotlight } from '../utils/spotlight';
-import { ClusterTopologyCard } from './ClusterTopologyCard';
 import { GpuSetupBanner } from './GpuSetupBanner';
-import { LocalNodeStrip } from './LocalNodeStrip';
 import { LocalVramMeter } from './LocalVramMeter';
-import { PeerGpusList } from './PeerGpusPanel';
-import { RecentJobsList } from './RecentJobsPanel';
 
 interface HomeViewProps {
   user: User;
@@ -33,7 +25,6 @@ interface HomeViewProps {
 }
 
 export function HomeView({
-  user,
   managedWorkerStatus = null,
   workerActionBusy = false,
   onStartManagedWorker,
@@ -42,15 +33,10 @@ export function HomeView({
   gpuSetupBusy = false,
   onRunGpuSetup,
   onCancelGpuSetup,
-  onSelectJob,
   onNewJob,
-  onSubmitJobToWorker,
-  onOpenPeers,
 }: HomeViewProps) {
   const {
     allJobs,
-    peerGpus,
-    friendsSnapshot,
     localGpu,
     isInitialLoading,
     jobsError,
@@ -77,18 +63,8 @@ export function HomeView({
     managedWorkerStatus?.running || managedWorkerStatus?.state === 'starting',
   );
 
-  const trustedFriends = friendsSnapshot?.friends ?? [];
-  const friendByAetherId = indexFriendsByAetherId(trustedFriends);
-  const readyPeerCount = peerGpus.filter(
-    (peer) =>
-      resolvePeerStatus({
-        gpu: peer,
-        friend: friendByAetherId.get(peer.owner_aether_id),
-      }) === 'ready',
-  ).length;
-
   const localMetrics = deriveLocalGpuMetrics(localGpu);
-  const jobCounts = summarizeJobCounts(allJobs);
+  const activeJobCount = allJobs.filter((j) => j.status === 'running').length;
   const loadError = workerError ?? jobsError;
 
   const canSetupGpu =
@@ -97,22 +73,73 @@ export function HomeView({
     gpuSetupBusy || gpuSetupStatus?.running || gpuSetupStatus?.state === 'running',
   );
 
+  const sharingActionLabel = localMetrics.hasWorker
+    ? localMetrics.isSharingEnabled
+      ? 'Disable GPU Sharing'
+      : 'Enable GPU Sharing'
+    : 'GPU sharing toggle (worker required)';
+  const sharingText = localMetrics.isSharingEnabled ? 'ON' : 'OFF';
+  const accessibleSharingState =
+    localMetrics.isOffline && localMetrics.hasWorker
+      ? 'WORKER OFFLINE'
+      : localMetrics.isSharingEnabled
+        ? 'SHARING ENABLED'
+        : 'SHARING PAUSED';
+
   return (
     <main className="main-workspace home-workspace view-enter">
-      <LocalNodeStrip
-        telemetry={localGpu}
-        isToggling={isTogglingSharing}
-        onToggleSharing={() => void toggleLocalGpuSharing()}
-        canControlManagedWorker={canControlManagedWorker}
-        isManagedRunning={isManagedRunning}
-        workerActionBusy={workerActionBusy}
-        onStartManagedWorker={onStartManagedWorker}
-        onStopManagedWorker={onStopManagedWorker}
-        canSetupGpu={canSetupGpu}
-        setupBusy={setupRunning}
-        onEnableGpuSetup={() => void onRunGpuSetup?.()}
-        onNewJob={onNewJob}
-      />
+      <header className="workspace-header">
+        <h1 className="workspace-title">This PC</h1>
+        <div className="workspace-header-actions">
+          {canSetupGpu && !isManagedRunning && !localMetrics.hasWorker ? (
+            <button
+              type="button"
+              className="btn-secondary strip-worker-btn"
+              disabled={setupRunning || workerActionBusy}
+              onClick={() => void onRunGpuSetup?.()}
+            >
+              {setupRunning ? (
+                <Loader2 size={13} className="spin" aria-hidden="true" />
+              ) : (
+                <ShieldCheck size={13} strokeWidth={2} aria-hidden="true" />
+              )}
+              <span>Enable GPU Sharing</span>
+            </button>
+          ) : null}
+
+          {canControlManagedWorker ? (
+            isManagedRunning ? (
+              <button
+                type="button"
+                className="btn-danger-ghost strip-worker-btn"
+                disabled={workerActionBusy}
+                onClick={() => void onStopManagedWorker?.()}
+              >
+                {workerActionBusy ? (
+                  <Loader2 size={13} className="spin" aria-hidden="true" />
+                ) : (
+                  <Square size={12} strokeWidth={2.2} aria-hidden="true" />
+                )}
+                <span>Stop Worker</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn-secondary strip-worker-btn"
+                disabled={workerActionBusy}
+                onClick={() => void onStartManagedWorker?.()}
+              >
+                {workerActionBusy ? (
+                  <Loader2 size={13} className="spin" aria-hidden="true" />
+                ) : (
+                  <Play size={12} strokeWidth={2.1} aria-hidden="true" />
+                )}
+                <span>Start Worker</span>
+              </button>
+            )
+          ) : null}
+        </div>
+      </header>
 
       {gpuSetupStatus ? (
         <GpuSetupBanner
@@ -138,85 +165,80 @@ export function HomeView({
       ) : null}
 
       {isInitialLoading || (!localGpu && !loadError) ? (
-        <div className="home-split-grid">
-          <section className="panel-card bento-card home-split-card">
-            <div className="skeleton-block" style={{ height: '24px', width: '160px' }} />
-            <div className="skeleton-block" style={{ height: '280px', width: '100%' }} />
-            <div className="skeleton-block" style={{ height: '120px', width: '100%' }} />
-          </section>
-          <section className="panel-card bento-card home-split-card">
-            <div className="skeleton-block" style={{ height: '24px', width: '120px' }} />
-            <div className="skeleton-block" style={{ height: '84px', width: '100%' }} />
-            <div className="skeleton-block" style={{ height: '240px', width: '100%' }} />
-          </section>
-        </div>
+        <section className="panel-card bento-card home-this-pc-card">
+          <div className="skeleton-block" style={{ height: '28px', width: '240px' }} />
+          <div className="skeleton-block" style={{ height: '92px', width: '100%' }} />
+        </section>
       ) : localGpu ? (
-        <div className="home-split-grid">
-          <section
-            className="panel-card bento-card home-split-card peer-network-card"
-            onMouseMove={trackCardSpotlight}
-            aria-label="Live peer cluster topology"
-          >
-            <div className="panel-header">
-              <div className="panel-title-group">
-                <h2 className="panel-title">Peer Network</h2>
-                <span className="panel-count mono-data">
-                  {readyPeerCount} ready
-                </span>
-              </div>
-              <button
-                type="button"
-                className="btn-secondary home-peers-btn"
-                onClick={onOpenPeers}
-              >
-                Peers
-              </button>
-            </div>
-
-            <ClusterTopologyCard
-              user={user}
-              localGpu={localGpu}
-              friends={trustedFriends}
-              peerGpus={peerGpus}
-            />
-
-            <div className="peer-network-list-well" aria-label="Available peer GPUs">
-              <PeerGpusList
-                peers={peerGpus}
-                friends={trustedFriends}
-                onSubmitJobToWorker={onSubmitJobToWorker}
-                emptyDescription="Trusted peers will appear in the mesh when active"
-              />
-            </div>
-          </section>
-
-          <section
-            className="panel-card bento-card home-split-card home-jobs-card"
-            onMouseMove={trackCardSpotlight}
-            aria-label="Jobs and VRAM telemetry"
-          >
-            <div className="panel-header">
-              <div className="panel-title-group">
-                <h2 className="panel-title">Jobs</h2>
-                <span className="panel-count mono-data">{allJobs.length}</span>
-              </div>
-              <span className="activity-summary-text mono-data">
-                {jobCounts.pending} pending · {jobCounts.running} running · {jobCounts.done} done
+        <section
+          className="panel-card bento-card home-this-pc-card"
+          onMouseMove={trackCardSpotlight}
+          aria-label="Local GPU status and sharing toggle"
+        >
+          <div className="home-this-pc-header">
+            <div className="home-this-pc-identity">
+              <h2 className="home-this-pc-gpu">{localMetrics.gpuLabel}</h2>
+              <span className={`peer-status-pill ${localMetrics.statusDotTone}`}>
+                <span className="peer-status-dot" aria-hidden="true" />
+                <span>{localMetrics.statusLabel}</span>
               </span>
             </div>
 
-            <LocalVramMeter metrics={localMetrics} />
-
-            <div className="home-jobs-feed" aria-label="Recent training jobs">
-              <RecentJobsList
-                jobs={allJobs}
-                currentUserId={user.id}
-                onSelectJob={onSelectJob}
-                emptyDescription="Submit a training job to start monitoring telemetry"
-              />
+            <div
+              className="local-node-sharing"
+              title={
+                localMetrics.hasWorker
+                  ? `${accessibleSharingState} — ${sharingActionLabel}`
+                  : 'Start a local worker agent to toggle GPU sharing'
+              }
+            >
+              <span className="local-node-label">Sharing</span>
+              <strong
+                className={
+                  localMetrics.isSharingEnabled && !localMetrics.isOffline
+                    ? 'is-sharing-on'
+                    : 'is-sharing-off'
+                }
+              >
+                {sharingText}
+              </strong>
+              <button
+                type="button"
+                className={`strip-switch-btn${localMetrics.isSharingEnabled ? ' is-armed' : ''}`}
+                aria-pressed={localMetrics.isSharingEnabled}
+                aria-busy={isTogglingSharing}
+                aria-label={sharingActionLabel}
+                disabled={isTogglingSharing || !localMetrics.hasWorker}
+                onClick={() => void toggleLocalGpuSharing()}
+                title={accessibleSharingState}
+              >
+                <span className="strip-switch-thumb" aria-hidden="true" />
+                <span className="sr-only">{accessibleSharingState}</span>
+              </button>
             </div>
-          </section>
-        </div>
+          </div>
+
+          <LocalVramMeter metrics={localMetrics} />
+
+          <div className="home-this-pc-footer">
+            <span className="home-this-pc-summary mono-data">
+              {localMetrics.utilPct}% load ·{' '}
+              {activeJobCount === 0
+                ? 'No active jobs'
+                : `${activeJobCount} active job${activeJobCount === 1 ? '' : 's'}`}
+            </span>
+            <button
+              type="button"
+              className="btn-primary strip-new-job-btn"
+              aria-label="New Training Job"
+              onClick={onNewJob}
+              title="Submit a training job to a shared peer GPU"
+            >
+              <Plus size={14} strokeWidth={2.25} aria-hidden="true" />
+              <span>New Job</span>
+            </button>
+          </div>
+        </section>
       ) : null}
     </main>
   );

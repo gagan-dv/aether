@@ -4,6 +4,7 @@ import type {
   PeerReachabilityResult,
 } from '../types/aether';
 import { AETHER_ID_REGEX } from '../utils/domainPolicy';
+import { formatCompactGpuName, formatVramAvailabilityGb } from '../utils/format';
 import type { PeerDisplayStatus } from '../utils/peerStatus';
 
 export interface PeersWorkflowAdapter {
@@ -219,4 +220,17 @@ export async function probePeerReachability(
       probe_mode: 'unreachable',
     };
   }
+}
+
+/**
+ * Formats a compact, vendor-stripped GPU and GB-consistent VRAM label for peer lists.
+ */
+export function formatGpuLabel(
+  rawName: string,
+  vramMb: number,
+  freeMb?: number | null,
+): string {
+  const shortName = formatCompactGpuName(rawName) || rawName.trim() || 'GPU';
+  const vramText = formatVramAvailabilityGb(vramMb, freeMb);
+  return vramText ? `${shortName} · ${vramText}` : shortName;
 }

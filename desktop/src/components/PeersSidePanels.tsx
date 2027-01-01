@@ -1,8 +1,6 @@
-import type { FormEvent } from 'react';
+import { useState, type FormEvent } from 'react';
 import {
   Check,
-  Clock,
-  Inbox,
   Loader2,
   Search,
   UserPlus,
@@ -49,6 +47,7 @@ export function PeersSidePanels({
   onRejectIncoming,
   onCancelOutgoing,
 }: PeersSidePanelsProps) {
+  const [requestsTab, setRequestsTab] = useState<'incoming' | 'outgoing'>('incoming');
   const lookupErrorMessage = lookupError ?? lookupActionError ?? '';
   const lookupErrorId = 'peer-lookup-error';
 
@@ -199,88 +198,88 @@ export function PeersSidePanels({
           incoming.length > 0 ? ' is-wash-amber' : ''
         }`}
         onMouseMove={trackCardSpotlight}
-        aria-label="Incoming friend requests"
+        aria-label="Friend requests"
       >
         <div className="panel-header">
           <div className="panel-title-group">
-            <h2 className="panel-title">Incoming Requests</h2>
-            <span className="panel-count mono-data">{incoming.length}</span>
+            <h2 className="panel-title">Requests</h2>
+          </div>
+          <div className="requests-tabs" role="tablist" aria-label="Request direction">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={requestsTab === 'incoming'}
+              className={`requests-tab${requestsTab === 'incoming' ? ' is-active' : ''}`}
+              onClick={() => setRequestsTab('incoming')}
+            >
+              <span>Incoming</span>
+              {incoming.length > 0 ? (
+                <span className="requests-tab-count mono-data">{incoming.length}</span>
+              ) : null}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={requestsTab === 'outgoing'}
+              className={`requests-tab${requestsTab === 'outgoing' ? ' is-active' : ''}`}
+              onClick={() => setRequestsTab('outgoing')}
+            >
+              <span>Outgoing</span>
+              {outgoing.length > 0 ? (
+                <span className="requests-tab-count mono-data">{outgoing.length}</span>
+              ) : null}
+            </button>
           </div>
         </div>
 
         <div className="panel-body">
-          {incoming.length === 0 ? (
-            <div className="empty-state">
-              <div className="empty-icon-frame">
-                <Inbox size={17} strokeWidth={1.75} aria-hidden="true" />
-              </div>
-              <p className="empty-title">No incoming requests</p>
-            </div>
-          ) : (
-            <div className="peer-list">
-              {incoming.map((req) => {
-                const isBusy = Boolean(busyIds[req.friendship_id]);
-                return (
-                  <div key={req.friendship_id} className="request-row">
-                    <div className="request-row-meta">
-                      <span className="cell-primary">{req.name}</span>
-                      <div className="request-row-sub">
-                        <span className="mono-data">{req.aether_id}</span>
-                        <span>·</span>
-                        <span className="mono-data">
-                          {formatRelativeTime(req.created_at)}
-                        </span>
+          {requestsTab === 'incoming' ? (
+            incoming.length === 0 ? (
+              <p className="requests-empty-line">No pending requests</p>
+            ) : (
+              <div className="peer-list">
+                {incoming.map((req) => {
+                  const isBusy = Boolean(busyIds[req.friendship_id]);
+                  return (
+                    <div key={req.friendship_id} className="request-row">
+                      <div className="request-row-meta">
+                        <span className="cell-primary">{req.name}</span>
+                        <div className="request-row-sub">
+                          <span className="mono-data">{req.aether_id}</span>
+                          <span>·</span>
+                          <span className="mono-data">
+                            {formatRelativeTime(req.created_at)}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="request-row-actions">
+                        <button
+                          type="button"
+                          className="btn-sage-sm"
+                          disabled={isBusy}
+                          onClick={() => onAcceptIncoming(req.friendship_id)}
+                        >
+                          <Check size={13} strokeWidth={2} aria-hidden="true" />
+                          <span>Accept</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-danger-ghost"
+                          disabled={isBusy}
+                          onClick={() => onRejectIncoming(req.friendship_id)}
+                        >
+                          <X size={13} strokeWidth={2} aria-hidden="true" />
+                          <span>Reject</span>
+                        </button>
                       </div>
                     </div>
-
-                    <div className="request-row-actions">
-                      <button
-                        type="button"
-                        className="btn-sage-sm"
-                        disabled={isBusy}
-                        onClick={() => onAcceptIncoming(req.friendship_id)}
-                      >
-                        <Check size={13} strokeWidth={2} aria-hidden="true" />
-                        <span>Accept</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-danger-ghost"
-                        disabled={isBusy}
-                        onClick={() => onRejectIncoming(req.friendship_id)}
-                      >
-                        <X size={13} strokeWidth={2} aria-hidden="true" />
-                        <span>Reject</span>
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      </section>
-
-      <section
-        className="panel-card bento-card outgoing-card"
-        onMouseMove={trackCardSpotlight}
-        aria-label="Outgoing pending requests"
-      >
-        <div className="panel-header">
-          <div className="panel-title-group">
-            <h2 className="panel-title">Outgoing Requests</h2>
-            <span className="panel-count mono-data">{outgoing.length}</span>
-          </div>
-        </div>
-
-        <div className="panel-body">
-          {outgoing.length === 0 ? (
-            <div className="empty-state">
-              <div className="empty-icon-frame">
-                <Clock size={17} strokeWidth={1.75} aria-hidden="true" />
+                  );
+                })}
               </div>
-              <p className="empty-title">No outgoing requests.</p>
-            </div>
+            )
+          ) : outgoing.length === 0 ? (
+            <p className="requests-empty-line">No pending requests</p>
           ) : (
             <div className="peer-list">
               {outgoing.map((req) => {

@@ -1,8 +1,7 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { PeerGpusPanel } from '../components/PeerGpusPanel';
+import { HomeView } from '../components/HomeView';
 import { PeersView } from '../components/PeersView';
-import { RecentJobsPanel } from '../components/RecentJobsPanel';
 import {
   ClusterSyncProvider,
   type ClusterSyncAdapter,
@@ -11,7 +10,6 @@ import { workersApi } from '../services/workersApi';
 import type {
   FriendsSnapshot,
   JobDetail,
-  JobSummary,
   PeerGpu,
   TrustedFriend,
   User,
@@ -121,7 +119,7 @@ describe('Unified peer status, Run Job actions, and Recent Jobs badge hierarchy'
     expect(resolvePeerStatus({ gpu: offlineGpu, friend: activeFriend })).toBe('offline');
   });
 
-  it('shows Busy (never Ready/Available/Online · Shared) and hides Run Job across Home PeerGpusPanel and PeersView when active', async () => {
+  it('shows Busy (never Ready/Available/Online · Shared) and hides Run Job in PeersView when active', async () => {
     const activeFriend = makeFriend({
       has_active_job: true,
       active_jobs_count: 1,
@@ -134,23 +132,6 @@ describe('Unified peer status, Run Job actions, and Recent Jobs badge hierarchy'
       has_active_job: false,
     });
     const gpuAvailable = makePeerGpu({ availability: 'available' });
-
-    const { container: homePanelContainer, unmount: unmountHome } = render(
-      <PeerGpusPanel
-        peers={[gpuAvailable]}
-        friends={[activeFriend, offlineFriend]}
-        onSubmitJobToWorker={vi.fn()}
-      />,
-    );
-
-    expect(screen.getByText('0 ready')).toBeTruthy();
-    expect(screen.getByText('Busy')).toBeTruthy();
-    expect(screen.queryByText('Available')).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Run Job' })).toBeNull();
-    expect(
-      homePanelContainer.querySelector('.peer-status-pill.is-busy'),
-    ).not.toBeNull();
-    unmountHome();
 
     const adapter = makeAdapter(
       {
@@ -178,28 +159,9 @@ describe('Unified peer status, Run Job actions, and Recent Jobs badge hierarchy'
     ).not.toBeNull();
   });
 
-  it('shows Ready and fires Run Job with worker_id in both Home PeerGpusPanel and PeersView', async () => {
+  it('shows Ready and fires Run Job with worker_id in PeersView', async () => {
     const idleFriend = makeFriend({ has_active_job: false });
     const gpuAvailable = makePeerGpu({ availability: 'available' });
-    const onRunFromHome = vi.fn();
-
-    const { container: homeContainer, unmount: unmountHome } = render(
-      <PeerGpusPanel
-        peers={[gpuAvailable]}
-        friends={[idleFriend]}
-        onSubmitJobToWorker={onRunFromHome}
-      />,
-    );
-
-    expect(screen.getByText('1 ready')).toBeTruthy();
-    expect(screen.getByText('Ready')).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Run Job' }));
-    expect(onRunFromHome).toHaveBeenCalledWith('worker-rohan');
-    expect(
-      homeContainer.querySelector('.peer-status-pill.is-ready'),
-    ).not.toBeNull();
-    unmountHome();
-
     const onRunFromPeers = vi.fn();
     const adapter = makeAdapter(
       {
@@ -261,12 +223,15 @@ describe('Unified peer status, Run Job actions, and Recent Jobs badge hierarchy'
       </ClusterSyncProvider>,
     );
 
+    fireEvent.click(await screen.findByRole('button', { name: 'More actions for Rohan' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Details' }));
     expect(await screen.findByText('CC 8.9')).toBeTruthy();
     expect(screen.getByText('Driver 570.133.20')).toBeTruthy();
     expect(screen.getByText('CUDA 12.8')).toBeTruthy();
     expect(screen.getByText('PyTorch 2.6.0')).toBeTruthy();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Test Reachability' }));
+    fireEvent.click(screen.getByRole('button', { name: 'More actions for Rohan' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Test Reachability' }));
     expect(await screen.findByText('9 ms · Private Mesh')).toBeTruthy();
     expect(reachSpy).toHaveBeenCalledWith('worker-rohan');
   });
@@ -301,7 +266,8 @@ describe('Unified peer status, Run Job actions, and Recent Jobs badge hierarchy'
     );
 
     expect(await screen.findByText('Ready')).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Test Reachability' }));
+    fireEvent.click(screen.getByRole('button', { name: 'More actions for Rohan' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Test Reachability' }));
     expect(await screen.findByText('Control plane · Online')).toBeTruthy();
     expect(screen.queryByText(/Unreachable/)).toBeNull();
     expect(container.querySelector('.reachability-pill.is-info')).not.toBeNull();
@@ -373,80 +339,124 @@ describe('Unified peer status, Run Job actions, and Recent Jobs badge hierarchy'
     expect(await screen.findByText('Friends & Shared GPUs')).toBeTruthy();
     expect(container.querySelector('.lookup-format-chip')).toBeNull();
     expect(screen.queryByText('AETH-XXXX-XXXX')).toBeNull();
+    expect(screen.queryByText(/trusted ·/)).toBeNull();
     const sideColumn = container.querySelector('.peers-side-column');
     expect(sideColumn?.querySelector('[aria-label="Exact Aether ID lookup"]')).not.toBeNull();
-    expect(sideColumn?.querySelector('[aria-label="Incoming friend requests"]')).not.toBeNull();
-    expect(sideColumn?.querySelector('[aria-label="Outgoing pending requests"]')).not.toBeNull();
-    expect(screen.getByText('Incoming Requests')).toBeTruthy();
-    expect(screen.getByText('Outgoing Requests')).toBeTruthy();
-    expect(screen.getByText('No outgoing requests.')).toBeTruthy();
+    expect(sideColumn?.querySelector('[aria-label="Friend requests"]')).not.toBeNull();
+    expect(screen.getByRole('tab', { name: 'Incoming' })).toBeTruthy();
+    expect(screen.getByRole('tab', { name: 'Outgoing' })).toBeTruthy();
+    expect(screen.getByText('No pending requests')).toBeTruthy();
+    fireEvent.click(screen.getByRole('tab', { name: 'Outgoing' }));
+    expect(screen.getByText('No pending requests')).toBeTruthy();
 
-    expect(
-      screen.getByText(/rohan-rtx · NVIDIA GeForce RTX 4070 \(12 GB VRAM\) · 2,048 MB free/),
-    ).toBeTruthy();
-    expect(screen.getByText('Host: rohan-node')).toBeTruthy();
+    const busyHardware = screen.getByText('RTX 4070 · 2.0 / 12.0 GB free');
+    expect(busyHardware).toBeTruthy();
+    expect(busyHardware.getAttribute('title')).toBe('Host: rohan-node · Worker: rohan-rtx');
+    expect(screen.queryByText(/rohan-rtx ·/)).toBeNull();
+    expect(screen.queryByText('Host: rohan-node')).toBeNull();
     expect(screen.getByText('1 active job')).toBeTruthy();
-    expect(screen.getByText('CUDA 12.8')).toBeTruthy();
-    expect(
-      screen.getByText(/kabir-3060 · NVIDIA GeForce RTX 3060 \(12 GB VRAM\)/),
-    ).toBeTruthy();
-    expect(screen.getByText('Host: kabir-node')).toBeTruthy();
-    expect(screen.getByText('CUDA 12.4')).toBeTruthy();
-    expect(screen.getByText('Host: meera-node')).toBeTruthy();
+    expect(screen.queryByText('CUDA 12.8')).toBeNull();
+    const offlineHardware = screen.getByText('RTX 3060 · 12.0 GB');
+    expect(offlineHardware).toBeTruthy();
+    expect(offlineHardware.getAttribute('title')).toBe('Host: kabir-node · Worker: kabir-3060');
+    expect(screen.queryByText(/kabir-3060 ·/)).toBeNull();
     expect(screen.getByText('No live GPU telemetry')).toBeTruthy();
 
-    const unfriendButtons = screen.getAllByRole('button', { name: 'Unfriend' });
-    expect(unfriendButtons).toHaveLength(3);
-    for (const button of unfriendButtons) {
-      expect(button.classList.contains('peer-unfriend-btn')).toBe(true);
-      expect(button.classList.contains('btn-danger-ghost')).toBe(false);
-    }
+    // Expand details via More actions menu for Rohan.
+    fireEvent.click(screen.getByRole('button', { name: 'More actions for Rohan' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Details' }));
+    expect(screen.getByText('Host: rohan-node')).toBeTruthy();
+    expect(screen.getByText('CUDA 12.8')).toBeTruthy();
+
+    // Unfriend is tucked inside the subtle More actions menu.
+    fireEvent.click(screen.getByRole('button', { name: 'More actions for Rohan' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Unfriend' }));
+    expect(screen.getByRole('button', { name: 'Confirm' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeTruthy();
   });
 
-  it('shows monochrome job summary counts and plain muted DDP metadata without rainbow or boxed mode pills', () => {
-    const nowIso = new Date().toISOString();
-    const jobs: JobSummary[] = [
+  it('uses human-friendly Home labels, deduplicates top-strip VRAM, and excludes fake radar slots and self', async () => {
+    const selfUser = makeUser();
+    const selfFriend = makeFriend({
+      friendship_id: 'fr-self',
+      peer_id: selfUser.id,
+      name: selfUser.name,
+      aether_id: selfUser.aether_id,
+    });
+    const jibinFriend = makeFriend({
+      friendship_id: 'fr-jibin',
+      peer_id: 'user-jibin',
+      name: 'jibin',
+      aether_id: 'AETH-JIBN-9999',
+      has_active_job: false,
+    });
+    const jibinGpu = makePeerGpu({
+      id: 'gpu-jibin',
+      worker_id: 'worker-jibin',
+      worker_name: 'test-LOQ-15ARP9-gpu',
+      owner_name: 'jibin',
+      owner_aether_id: 'AETH-JIBN-9999',
+      gpu_name: 'NVIDIA GeForce RTX 4050 Laptop GPU',
+      free_vram_mb: 5530,
+      total_vram_mb: 6144,
+      utilization_percent: 8,
+    });
+
+    const adapter = makeAdapter(
       {
-        job_id: 'job-1',
-        job_name: 'ddp-mlp-run-01',
-        entry_file: 'train.py',
-        training_mode: 'distributed',
-        world_size: 2,
-        ddp_backend: 'gloo',
-        master_addr: null,
-        master_port: null,
-        status: 'pending_approval',
-        sender_user_id: 'user-self',
-        sender_name: 'Aarav',
-        sender_aether_id: 'AETH-SELF-0001',
-        approver_user_id: 'user-rohan',
-        approver_name: 'Rohan',
-        approver_aether_id: 'AETH-ROHN-1111',
-        target_worker_id: 'worker-rohan',
-        target_worker_name: 'rohan-rtx',
-        target_gpu_name: 'NVIDIA GeForce RTX 4070',
-        approval_decision: 'pending',
-        upload_verified: true,
-        created_at: nowIso,
-        completed_at: null,
+        friends: [selfFriend, jibinFriend],
+        incoming_requests: [],
+        outgoing_requests: [],
       },
-    ];
+      [jibinGpu],
+    );
+    adapter.getLocalWorkerState = vi.fn().mockResolvedValue({
+      localGpu: {
+        worker_id: 'w-local',
+        gpu_name: 'NVIDIA GeForce RTX 3050 Laptop GPU',
+        architecture: 'Ampere',
+        worker_name: 'local-3050',
+        hostname: 'ryzen-box',
+        advertised_host: '100.64.0.2',
+        cuda_version: 'CUDA 13.2',
+        available_vram_mb: 3200,
+        total_vram_mb: 4096,
+        utilization_percent: 12,
+        temperature_c: 44,
+        sharing_enabled: true,
+        worker_status: 'online_ready',
+        listen_port: 8765,
+      },
+      localWorker: null,
+    });
 
     const { container } = render(
-      <RecentJobsPanel
-        jobs={jobs}
-        currentUserId="user-self"
-        onSelectJob={vi.fn()}
-        onNewJob={vi.fn()}
-      />,
+      <ClusterSyncProvider user={selfUser} adapter={adapter} pollIntervalMs={60_000}>
+        <HomeView
+          user={selfUser}
+          onSelectJob={vi.fn()}
+          onNewJob={vi.fn()}
+          onSubmitJobToWorker={vi.fn()}
+          onOpenPeers={vi.fn()}
+        />
+      </ClusterSyncProvider>,
     );
 
-    expect(
-      screen.getByText('1 pending · 0 running · 0 done'),
-    ).toBeTruthy();
-    expect(container.querySelector('.activity-stat-pill')).toBeNull();
-    expect(container.querySelector('.mode-tag')).toBeNull();
-    expect(screen.getByText('Pending Approval')).toBeTruthy();
-    expect(screen.getByText('DDP ×2 · Just now')).toBeTruthy();
+    expect(await screen.findByText('This PC')).toBeTruthy();
+    expect(screen.queryByText('Peer Network')).toBeNull();
+    expect(screen.queryByText(/Local Node/)).toBeNull();
+    expect(screen.getByText('RTX 3050 Laptop')).toBeTruthy();
+
+    // Home shows ONLY local machine status: single VRAM meter, no duplicate top-strip VRAM, no radar, no remote peers.
+    expect(container.querySelector('.local-node-strip')).toBeNull();
+    expect(container.querySelectorAll('.home-vram-panel')).toHaveLength(1);
+    expect(screen.getByText('VRAM Memory Usage')).toBeTruthy();
+    expect(container.querySelector('.peer-mesh-svg')).toBeNull();
+    expect(container.querySelector('.mesh-peer-node.is-ghost')).toBeNull();
+    expect(screen.queryByText(/PEER-0/)).toBeNull();
+    expect(screen.queryByText("jibin's RTX 4050 Laptop")).toBeNull();
+    expect(screen.queryByText(/test-LOQ-15ARP9-gpu/)).toBeNull();
+    expect(screen.getByText(/No active jobs/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'New Training Job' })).toBeTruthy();
   });
 });

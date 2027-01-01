@@ -162,7 +162,34 @@ export function formatCompactGpuName(gpuName: string): string {
     .replace(/^NVIDIA\s+GeForce\s+/i, '')
     .replace(/^NVIDIA\s+/i, '')
     .replace(/^AMD\s+Radeon\s+/i, '')
+    .replace(/\s+GPU$/i, '')
     .trim();
+}
+
+export function formatOwnerGpuLabel(ownerName: string, gpuName: string): string {
+  const shortGpu = formatCompactGpuName(gpuName) || gpuName.trim() || 'GPU';
+  const owner = ownerName.trim();
+  return owner ? `${owner}'s ${shortGpu}` : shortGpu;
+}
+
+export function formatVramAvailabilityGb(
+  totalVramMb: number,
+  freeVramMb?: number | null,
+): string | null {
+  if (!Number.isFinite(totalVramMb) || totalVramMb <= 0) {
+    return null;
+  }
+  const totalGb = (totalVramMb / 1024).toFixed(1);
+  if (
+    freeVramMb !== null &&
+    freeVramMb !== undefined &&
+    Number.isFinite(freeVramMb)
+  ) {
+    const clampedFree = Math.max(0, Math.min(totalVramMb, freeVramMb));
+    const freeGb = (clampedFree / 1024).toFixed(1);
+    return `${freeGb} / ${totalGb} GB free`;
+  }
+  return `${totalGb} GB`;
 }
 
 export interface HardwareTelemetryFields {

@@ -4,6 +4,51 @@
   gap: 14px;
 }
 
+.home-this-pc-card {
+  width: 100%;
+  max-width: 780px;
+  padding: 20px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.home-this-pc-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.home-this-pc-identity {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.home-this-pc-gpu {
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--text-primary);
+  letter-spacing: -0.015em;
+}
+
+.home-this-pc-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.home-this-pc-summary {
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
 .local-node-strip {
   display: flex;
   align-items: center;

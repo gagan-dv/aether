@@ -35,6 +35,7 @@ class JobCreateRequest(BaseModel):
     archive_filename: str = Field(min_length=1, max_length=255)
     archive_sha256: str = Field(min_length=64, max_length=64)
     archive_size_bytes: int = Field(gt=0)
+    transfer_base_url: str | None = Field(default=None, max_length=512)
     resume_from_artifact_id: UUID | None = None
     resume_from_job_id: UUID | None = None
 
@@ -133,6 +134,7 @@ class JobDetailResponse(JobListItemResponse):
     requirements_file: str | None = None
     configuration: dict[str, Any] = Field(default_factory=dict)
     runtime_metadata: dict[str, Any] = Field(default_factory=dict)
+    transfer_base_url: str | None = None
     phase_timings: PhaseTimingsPayload | None = None
     cuda_oom_detected: bool = False
     error_message: str | None = None
@@ -145,11 +147,13 @@ class JobDetailResponse(JobListItemResponse):
 
 
 class JobCreateResponse(BaseModel):
-    """Response after queuing a pending job and presigning its input bundle upload URL."""
+    """Response after queuing a pending job with P2P mesh transfer metadata (or legacy upload URL)."""
 
     job: JobDetailResponse
-    upload_url: str
+    upload_url: str | None = None
     storage_key: str
+    transfer_base_url: str | None = None
+    transfer_token: str | None = None
 
 
 class JobsListResponse(BaseModel):
@@ -160,7 +164,7 @@ class JobsListResponse(BaseModel):
 
 
 class WorkerJobClaimResponse(BaseModel):
-    """Claimed job descriptor, DDP rank context, and presigned input download URL."""
+    """Claimed job descriptor, DDP rank context, and P2P mesh transfer metadata."""
 
     job: JobDetailResponse | None = None
     training_mode: TrainingMode | None = None
@@ -169,6 +173,8 @@ class WorkerJobClaimResponse(BaseModel):
     master_addr: str | None = None
     master_port: int | None = None
     ddp_backend: DdpBackend | None = None
+    transfer_base_url: str | None = None
+    transfer_token: str | None = None
     input_download_url: str | None = None
     input_sha256: str | None = None
     archive_filename: str | None = None
@@ -218,7 +224,7 @@ class CompletedArtifactInput(BaseModel):
 
     artifact_name: str = Field(min_length=1, max_length=255)
     artifact_type: str = Field(default="output_artifact", min_length=1, max_length=64)
-    storage_key: str = Field(min_length=1, max_length=512)
+    storage_key: str | None = Field(default=None, max_length=512)
     file_hash: str = Field(min_length=64, max_length=64)
     size_bytes: int = Field(ge=0)
 

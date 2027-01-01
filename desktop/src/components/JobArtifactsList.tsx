@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Download, Loader2, Package } from 'lucide-react';
+import { Download, FolderOpen, Loader2, Package } from 'lucide-react';
 import { getErrorMessage, isAbortError } from '../utils/errors';
 import type { JobArtifact, JobStatus } from '../types/aether';
 import { formatBytes, truncateSha256 } from '../utils/format';
@@ -37,6 +37,14 @@ export function JobArtifactsList({
 
   async function handleDownload(artifact: JobArtifact) {
     const artifactId = artifact.artifact_id;
+    const isLocalP2p = artifact.storage_key.startsWith('p2p://');
+    if (isLocalP2p && typeof window !== 'undefined' && window.aetherTransfer) {
+      await window.aetherTransfer.revealArtifact({
+        jobId: resetKey,
+        artifactName: artifact.artifact_name,
+      });
+      return;
+    }
     if (!artifact.download_url || downloadControllersRef.current.has(artifactId)) return;
     const controller = new AbortController();
     downloadControllersRef.current.set(artifactId, controller);
@@ -102,6 +110,11 @@ export function JobArtifactsList({
           {artifacts.map((artifact) => {
             const isDownloading = downloadingIds.has(artifact.artifact_id);
             const rowError = downloadErrors.get(artifact.artifact_id);
+            const isLocalP2p = artifact.storage_key.startsWith('p2p://');
+            const canRevealLocal =
+              isLocalP2p &&
+              typeof window !== 'undefined' &&
+              Boolean(window.aetherTransfer);
             return (
               <div key={artifact.artifact_id} className="artifact-row">
                 <div className="artifact-meta">
@@ -128,20 +141,30 @@ export function JobArtifactsList({
                   <button
                     type="button"
                     className="btn-secondary job-download-btn"
-                    disabled={!artifact.download_url || isDownloading}
+                    disabled={(!canRevealLocal && !artifact.download_url) || isDownloading}
                     title={
-                      artifactsExpired
-                        ? 'Object expired past retention policy'
-                        : undefined
+                      canRevealLocal
+                        ? 'Reveal artifact in local job output folder'
+                        : artifactsExpired
+                          ? 'Object expired past retention policy'
+                          : undefined
                     }
                     onClick={() => void handleDownload(artifact)}
                   >
                     {isDownloading ? (
                       <Loader2 size={13} className="spin" aria-hidden="true" />
+                    ) : canRevealLocal ? (
+                      <FolderOpen size={13} strokeWidth={1.75} aria-hidden="true" />
                     ) : (
                       <Download size={13} strokeWidth={1.75} aria-hidden="true" />
                     )}
-                    <span>{artifactsExpired ? 'Expired' : 'Download'}</span>
+                    <span>
+                      {canRevealLocal
+                        ? 'Show in Folder'
+                        : artifactsExpired
+                          ? 'Expired'
+                          : 'Download'}
+                    </span>
                   </button>
                 </div>
               </div>

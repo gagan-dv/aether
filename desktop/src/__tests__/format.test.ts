@@ -3,7 +3,10 @@ import type { JobStatus } from '../types/aether';
 import {
   JOB_STATUS_META,
   formatBytes,
+  formatCompactGpuName,
+  formatOwnerGpuLabel,
   formatSeconds,
+  formatVramAvailabilityGb,
   isPendingJobStatus,
 } from '../utils/format';
 
@@ -43,5 +46,17 @@ describe('format helpers and unified job status metadata', () => {
     expect(formatBytes(512)).toBe('512 B');
     expect(formatBytes(1024)).toBe('1.0 KB');
     expect(formatBytes(1024 * 1024)).toBe('1.0 MB');
+  });
+
+  it('strips vendor prefixes and trailing GPU suffix cleanly for GPU and owner titles', () => {
+    expect(formatCompactGpuName('NVIDIA GeForce RTX 4050 Laptop GPU')).toBe('RTX 4050 Laptop');
+    expect(formatCompactGpuName('NVIDIA RTX A4000 GPU')).toBe('RTX A4000');
+    expect(formatCompactGpuName('AMD Radeon RX 7900 XTX GPU')).toBe('RX 7900 XTX');
+    expect(formatOwnerGpuLabel('jibin', 'NVIDIA GeForce RTX 4050 Laptop GPU')).toBe(
+      "jibin's RTX 4050 Laptop",
+    );
+    expect(formatVramAvailabilityGb(6144, 5530)).toBe('5.4 / 6.0 GB free');
+    expect(formatVramAvailabilityGb(12288, null)).toBe('12.0 GB');
+    expect(formatVramAvailabilityGb(0)).toBeNull();
   });
 });

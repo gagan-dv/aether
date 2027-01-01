@@ -330,23 +330,21 @@
   min-width: 0;
 }
 
-.peers-requests-card,
-.outgoing-card {
-  flex: 1 1 0;
+.peers-requests-card {
+  flex: 0 0 auto;
   min-height: 0;
+  max-height: 360px;
   display: flex;
   flex-direction: column;
 }
 
 .peers-friends-card .panel-body,
-.peers-requests-card .panel-body,
-.outgoing-card .panel-body {
+.peers-requests-card .panel-body {
   overflow: hidden;
 }
 
 .peers-friends-card .peer-list,
-.peers-requests-card .peer-list,
-.outgoing-card .peer-list {
+.peers-requests-card .peer-list {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -593,4 +591,105 @@
 
 .peers-error-panel {
   flex: 1;
+}
+
+.peer-menu-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.peer-menu-btn {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-sm);
+}
+
+.peer-menu-popover {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  min-width: 170px;
+  padding: 4px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 30;
+}
+
+.peer-menu-item {
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-primary);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.peer-menu-item:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.peer-menu-item.is-danger {
+  color: var(--signal-crimson-ink);
+}
+
+.peer-details-row {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  gap: 6px 10px;
+  flex-wrap: wrap;
+}
+
+.requests-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-recessed);
+  border: 1px solid var(--border-subtle);
+}
+
+.requests-tab {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: calc(var(--radius-sm) - 2px);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.requests-tab.is-active {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+.requests-tab-count {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.requests-empty-line {
+  padding: 12px 4px;
+  font-size: 13px;
+  color: var(--text-muted);
 }

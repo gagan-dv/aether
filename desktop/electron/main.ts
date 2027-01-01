@@ -3,6 +3,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { app, BrowserWindow, ipcMain } from 'electron';
 import {
+  MeshTransferManager,
+  type RegisterTransferJobOptions,
+  type RevealArtifactOptions,
+  type StageBundleOptions,
+} from './meshTransferManager.js';
+import {
   WorkerSetupRunner,
   createNodeSetupHostAdapter,
   type SetupRunOptions,
@@ -30,6 +36,12 @@ const setupRunner = new WorkerSetupRunner(
     fallbackDir: __dirname,
   }),
 );
+const meshTransferManager = new MeshTransferManager({
+  isPackaged: app.isPackaged,
+  getAppPath: () => app.getAppPath(),
+  resourcesPath: process.resourcesPath,
+  fallbackDir: __dirname,
+});
 let isQuittingAfterCleanup = false;
 let setupUnsubscribe: (() => void) | null = null;
 
@@ -44,6 +56,20 @@ function registerIpcHandlers(): void {
   );
   ipcMain.handle('aether:setup:cancel', () => setupRunner.cancel());
   ipcMain.handle('aether:setup:status', () => setupRunner.getStatus());
+  ipcMain.handle('aether:transfer:start', () => meshTransferManager.start());
+  ipcMain.handle('aether:transfer:status', () => meshTransferManager.getStatus());
+  ipcMain.handle('aether:transfer:stageBundle', (_event, options: StageBundleOptions) =>
+    meshTransferManager.stageBundle(options),
+  );
+  ipcMain.handle('aether:transfer:registerJob', (_event, options: RegisterTransferJobOptions) =>
+    meshTransferManager.registerJob(options),
+  );
+  ipcMain.handle('aether:transfer:unregisterJob', (_event, jobId: string) =>
+    meshTransferManager.unregisterJob(jobId),
+  );
+  ipcMain.handle('aether:transfer:revealArtifact', (_event, options: RevealArtifactOptions) =>
+    meshTransferManager.revealArtifact(options),
+  );
 }
 
 function createMainWindow(): void {
@@ -126,13 +152,16 @@ app.whenReady().then(() => {
 app.on('before-quit', (event) => {
   if (
     !isQuittingAfterCleanup &&
-    (workerController.hasActiveProcess() || setupRunner.hasActiveProcess())
+    (workerController.hasActiveProcess() ||
+      setupRunner.hasActiveProcess() ||
+      meshTransferManager.hasActiveProcess())
   ) {
     event.preventDefault();
     isQuittingAfterCleanup = true;
     void Promise.allSettled([
       workerController.stop(),
       setupRunner.cancel(),
+      meshTransferManager.stop(),
     ]).finally(() => {
       app.quit();
     });

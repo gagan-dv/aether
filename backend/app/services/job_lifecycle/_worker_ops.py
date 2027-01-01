@@ -312,18 +312,23 @@ async def claim_next_worker_job(
     await reclaim_job_prefixes(storage, prefixes_to_clean)
     await db.refresh(claimed_job)
 
-    input_download_url = await asyncio.to_thread(
-        storage.generate_presigned_get_url, input_storage_key, expires_in=900
-    )
+    input_download_url: str | None = None
     resume_download_url: str | None = None
     resume_sha256: str | None = None
     resume_filename: str | None = None
-    if resume_meta is not None:
-        resume_download_url = await asyncio.to_thread(
-            storage.generate_presigned_get_url,
-            resume_meta.storage_key,
-            expires_in=900,
+    if meta.is_p2p_transfer and meta.transfer_base_url is not None:
+        input_download_url = f"{meta.transfer_base_url.rstrip('/')}/transfer/{claimed_job.job_id}/bundle"
+    else:
+        input_download_url = await asyncio.to_thread(
+            storage.generate_presigned_get_url, input_storage_key, expires_in=900
         )
+        if resume_meta is not None:
+            resume_download_url = await asyncio.to_thread(
+                storage.generate_presigned_get_url,
+                resume_meta.storage_key,
+                expires_in=900,
+            )
+    if resume_meta is not None:
         resume_sha256 = resume_meta.file_hash
         resume_filename = resume_meta.artifact_name.split("/")[-1] or CHECKPOINT_LATEST_NAME
     detail = await load_job_detail(db, claimed_job, viewer_worker_id=target_worker_id)
@@ -335,6 +340,8 @@ async def claim_next_worker_job(
         master_addr=master_addr if claimed_mode == "distributed" else None,
         master_port=master_port if claimed_mode == "distributed" else None,
         ddp_backend=ddp_backend,
+        transfer_base_url=meta.transfer_base_url,
+        transfer_token=meta.transfer_token,
         input_download_url=input_download_url,
         input_sha256=input_sha256,
         archive_filename=archive_filename,
@@ -451,7 +458,11 @@ def _resolve_completion_plan(
         if rank_final_status == "completed"
         else [item for item in payload.artifacts if item.artifact_type.strip() == ARTIFACT_TYPE_CHECKPOINT]
     )
-    validated_artifacts = validate_declared_artifacts(job.job_id, declared_items)
+    validated_artifacts = validate_declared_artifacts(
+        job.job_id,
+        declared_items,
+        is_p2p=meta.is_p2p_transfer,
+    )
     has_new_checkpoint = any(
         atype == ARTIFACT_TYPE_CHECKPOINT for _n, atype, _k, _h, _s in validated_artifacts
     )
@@ -477,7 +488,7 @@ async def complete_worker_job(
     )
     target_worker_id = worker.worker_id
 
-    if validated_artifacts:
+    if validated_artifacts and not meta.is_p2p_transfer:
         await db.rollback()
         await _verify_artifacts_in_storage(storage, validated_artifacts)
         job, job_worker, worker, all_workers = await _lock_job_for_assigned_worker(
@@ -570,13 +581,15 @@ async def complete_worker_job(
         )
 
     final_job_status = job.status
+    is_p2p = meta.is_p2p_transfer
     await db.commit()
-    await reclaim_job_prefixes(storage, prefixes_to_clean)
+    if not is_p2p:
+        await reclaim_job_prefixes(storage, prefixes_to_clean)
     await db.refresh(job)
     return await load_job_detail(
         db,
         job,
-        storage=storage,
-        include_download_urls=(final_job_status == "completed" or has_new_checkpoint),
+        storage=None if is_p2p else storage,
+        include_download_urls=(not is_p2p) and (final_job_status == "completed" or has_new_checkpoint),
         viewer_worker_id=target_worker_id,
     )

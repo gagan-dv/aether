@@ -132,6 +132,13 @@ export function JobsView({
   }, [snapshot, requestedJobId, filterTab, visibleJobs, selectedJobId, allJobs, pendingApprovals, selectJob]);
 
   async function handleDownloadArtifact(artifact: JobArtifact, signal?: AbortSignal) {
+    if (artifact.storage_key.startsWith('p2p://') && typeof window !== 'undefined' && window.aetherTransfer) {
+      await window.aetherTransfer.revealArtifact({
+        jobId: selectedJobId ?? '',
+        artifactName: artifact.artifact_name,
+      });
+      return;
+    }
     if (!artifact.download_url) return;
     await jobsApi.downloadJobArtifact(artifact.download_url, artifact.artifact_name, signal);
   }
@@ -147,28 +154,12 @@ export function JobsView({
     void refreshSelectedJob();
   }, [refreshJobs, refreshSelectedJob]);
 
-  const runningCount = allJobs.filter((j) => j.status === 'running').length;
-
   return (
     <main className="main-workspace view-enter">
       <header className="workspace-header">
         <h1 className="workspace-title">Jobs</h1>
 
         <div className="workspace-header-actions jobs-header-actions">
-          <div className="workspace-meta">
-            <span
-              className={`meta-dot${
-                runningCount > 0 ? ' is-indigo is-pulsing' : ' is-paused'
-              }`}
-              aria-hidden="true"
-            />
-            <span>
-              {snapshot
-                ? `${runningCount} running · ${pendingApprovals.length} pending`
-                : 'Loading...'}
-            </span>
-          </div>
-
           <button
             type="button"
             className="btn-secondary header-refresh-btn jobs-refresh-btn"

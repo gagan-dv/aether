@@ -238,16 +238,50 @@ export function createJobSubmissionRunner(
 
       const signature = buildDraftSignature(input, sha256, archiveFile);
       let created = draft?.signature === signature ? draft.created : null;
+      const transferBridge =
+        typeof window !== 'undefined' ? window.aetherTransfer : undefined;
+
       if (!created) {
+        let transferBaseUrl: string | undefined;
+        let stagedBundlePath: string | null = null;
+        if (transferBridge) {
+          const transferStatus = await transferBridge.start();
+          if (!transferStatus.running || !transferStatus.transferBaseUrl) {
+            throw new Error(
+              transferStatus.error ||
+                'Local P2P mesh transfer server failed to start (join Headscale/Tailscale first).',
+            );
+          }
+          transferBaseUrl = transferStatus.transferBaseUrl;
+          const bytes = new Uint8Array(await archiveFile.arrayBuffer());
+          const staged = await transferBridge.stageBundle({
+            filename: archiveFile.name,
+            bytes,
+          });
+          stagedBundlePath = staged.bundlePath;
+        }
+
         onStage('creating');
-        created = await adapter.createJob(
-          buildCreateJobPayload(input, sha256, archiveFile),
-        );
+        const payload = buildCreateJobPayload(input, sha256, archiveFile);
+        if (transferBaseUrl) {
+          payload.transfer_base_url = transferBaseUrl;
+        }
+        created = await adapter.createJob(payload);
+        if (transferBridge && stagedBundlePath && created.transfer_token) {
+          await transferBridge.registerJob({
+            jobId: created.job.job_id,
+            transferToken: created.transfer_token,
+            bundlePath: stagedBundlePath,
+            expectedBundleSha256: sha256,
+          });
+        }
         draft = { signature, created };
       }
 
-      onStage('uploading');
-      await adapter.uploadJobArchive(created.upload_url, archiveFile);
+      if (created.upload_url && !created.transfer_base_url) {
+        onStage('uploading');
+        await adapter.uploadJobArchive(created.upload_url, archiveFile);
+      }
 
       onStage('verifying');
       const verifiedJob = await adapter.completeJobUpload(created.job.job_id);

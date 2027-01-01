@@ -24,6 +24,7 @@ from api_client import (
     UploadedArtifact,
     WorkerControlPlaneClient,
     download_and_verify_archive,
+    upload_artifact_to_peer,
     upload_file_to_presigned_url,
 )
 from archive_utils import remove_tree_safe
@@ -248,6 +249,7 @@ def _download_verified_stage_file(
     shutdown_event: threading.Event,
     events: JobEventStream,
     s3_client: httpx.Client,
+    transfer_token: str | None = None,
 ) -> tuple[Literal["ok", "cancelled", "failed"], float, str | None]:
     """Download and SHA-256-verify a staged archive or checkpoint with cancel handling."""
     start = time.monotonic()
@@ -257,6 +259,7 @@ def _download_verified_stage_file(
             expected_sha256,
             target_path,
             stop_check=lambda: controller.remote_stop_event.is_set() or shutdown_event.is_set(),
+            transfer_token=transfer_token,
             s3_client=s3_client,
         )
         return "ok", time.monotonic() - start, None
@@ -291,6 +294,47 @@ def _presign_and_upload_one(
     )
 
 
+def _upload_one_artifact(
+    api: WorkerControlPlaneClient,
+    s3_client: httpx.Client,
+    artifact: OutputArtifact,
+    *,
+    job_id: str,
+    worker_id: str,
+    output_dir: Path,
+    artifact_type: Literal["output_artifact", "checkpoint"],
+    transfer_base_url: str | None = None,
+    transfer_token: str | None = None,
+) -> UploadedArtifact:
+    rel_path = artifact.relative_path
+    if transfer_base_url and transfer_token:
+        upload_artifact_to_peer(
+            transfer_base_url,
+            job_id,
+            transfer_token,
+            rel_path,
+            artifact.sha256,
+            output_dir / rel_path,
+            s3_client=s3_client,
+        )
+        return UploadedArtifact(
+            artifact_name=rel_path,
+            artifact_type=artifact_type,
+            storage_key=f"p2p://{job_id}/output/{rel_path}",
+            file_hash=artifact.sha256,
+            size_bytes=artifact.size_bytes,
+        )
+    return _presign_and_upload_one(
+        api,
+        s3_client,
+        artifact,
+        job_id=job_id,
+        worker_id=worker_id,
+        output_dir=output_dir,
+        artifact_type=artifact_type,
+    )
+
+
 def _upload_completed_outputs(
     api: WorkerControlPlaneClient,
     s3_client: httpx.Client,
@@ -302,6 +346,8 @@ def _upload_completed_outputs(
     controller: ActiveJobController,
     shutdown_event: threading.Event,
     events: JobEventStream,
+    transfer_base_url: str | None = None,
+    transfer_token: str | None = None,
 ) -> tuple[list[UploadedArtifact], float, str | None]:
     """Fail-fast upload of completed job outputs, halting immediately on cancellation."""
     start = time.monotonic()
@@ -314,7 +360,7 @@ def _upload_completed_outputs(
         )
         try:
             uploaded.append(
-                _presign_and_upload_one(
+                _upload_one_artifact(
                     api,
                     s3_client,
                     artifact,
@@ -322,6 +368,8 @@ def _upload_completed_outputs(
                     worker_id=worker_id,
                     output_dir=output_dir,
                     artifact_type=artifact_type,
+                    transfer_base_url=transfer_base_url,
+                    transfer_token=transfer_token,
                 )
             )
         except Exception as exc:  # noqa: BLE001
@@ -339,6 +387,8 @@ def _preserve_failure_checkpoints(
     worker_id: str,
     output_dir: Path,
     events: JobEventStream,
+    transfer_base_url: str | None = None,
+    transfer_token: str | None = None,
 ) -> tuple[list[UploadedArtifact], float]:
     """Best-effort checkpoint preservation after job failure so retries can resume."""
     start = time.monotonic()
@@ -346,7 +396,7 @@ def _preserve_failure_checkpoints(
     for artifact in artifacts:
         try:
             uploaded.append(
-                _presign_and_upload_one(
+                _upload_one_artifact(
                     api,
                     s3_client,
                     artifact,
@@ -354,6 +404,8 @@ def _preserve_failure_checkpoints(
                     worker_id=worker_id,
                     output_dir=output_dir,
                     artifact_type="checkpoint",
+                    transfer_base_url=transfer_base_url,
+                    transfer_token=transfer_token,
                 )
             )
             events.enqueue("setup", f"Preserved checkpoint '{artifact.relative_path}' after job failure.")
@@ -446,6 +498,7 @@ def execute_claimed_job(
                     shutdown_event=shutdown_event,
                     events=events,
                     s3_client=s3_client,
+                    transfer_token=claimed.transfer_token,
                 )
                 if dl_status != "ok":
                     _finalize(api, events, status="stopped" if dl_status == "cancelled" else "failed", error_message=dl_err)
@@ -567,6 +620,8 @@ def execute_claimed_job(
                             controller=controller,
                             shutdown_event=shutdown_event,
                             events=events,
+                            transfer_base_url=claimed.transfer_base_url,
+                            transfer_token=claimed.transfer_token,
                         )
                         if upload_err is not None:
                             final_status, final_error = "failed", upload_err
@@ -585,6 +640,8 @@ def execute_claimed_job(
                             worker_id=worker_id,
                             output_dir=output_dir,
                             events=events,
+                            transfer_base_url=claimed.transfer_base_url,
+                            transfer_token=claimed.transfer_token,
                         )
 
                 uploaded_to_report = (
