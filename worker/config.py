@@ -12,7 +12,7 @@ from requests.exceptions import RequestException
 logger = logging.getLogger("aether.worker.config")
 
 DEFAULT_LOCAL_TRAINER_IMAGE = "aether-trainer:latest"
-DEFAULT_TRAINER_IMAGE = "ghcr.io/gagan-v/aether-trainer:latest"
+DEFAULT_TRAINER_IMAGE = "ghcr.io/gagan-dv/aether-trainer:latest"
 TRAINER_IMAGE_ENV = "AETHER_TRAINER_IMAGE"
 TRAINER_PULL_ENV = "AETHER_TRAINER_PULL"
 _FALSY_VALUES = frozenset({"0", "false", "no", "off"})

@@ -17,7 +17,7 @@ from runner import RunnerError
 
 def test_resolve_trainer_image_defaults_to_ghcr_and_supports_explicit_local() -> None:
     assert resolve_trainer_image(env={}) == DEFAULT_TRAINER_IMAGE
-    assert DEFAULT_TRAINER_IMAGE == "ghcr.io/gagan-v/aether-trainer:latest"
+    assert DEFAULT_TRAINER_IMAGE == "ghcr.io/gagan-dv/aether-trainer:latest"
     assert resolve_trainer_image(env={"AETHER_TRAINER_IMAGE": "   "}) == DEFAULT_TRAINER_IMAGE
     assert resolve_trainer_image(env={"AETHER_TRAINER_IMAGE": "local"}) == DEFAULT_LOCAL_TRAINER_IMAGE
     assert resolve_trainer_image("local") == DEFAULT_LOCAL_TRAINER_IMAGE

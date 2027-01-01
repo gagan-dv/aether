@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-DEFAULT_IMAGE="ghcr.io/gagan-v/aether-trainer:latest"
+DEFAULT_IMAGE="ghcr.io/gagan-dv/aether-trainer:latest"
 IMAGE="${AETHER_TRAINER_IMAGE:-$DEFAULT_IMAGE}"
 CHECK_ONLY=0
 

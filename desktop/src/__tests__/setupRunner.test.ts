@@ -76,8 +76,8 @@ describe('setupRunner progress parser, allowlist validation, and IPC runner', ()
   it('rejects shell metacharacters and invalid flags in setup options', () => {
     expect(validateSetupOptions()).toEqual({ checkOnly: false });
     expect(
-      validateSetupOptions({ checkOnly: true, image: 'ghcr.io/gagan-v/aether-trainer:latest' }),
-    ).toEqual({ checkOnly: true, image: 'ghcr.io/gagan-v/aether-trainer:latest' });
+      validateSetupOptions({ checkOnly: true, image: 'ghcr.io/gagan-dv/aether-trainer:latest' }),
+    ).toEqual({ checkOnly: true, image: 'ghcr.io/gagan-dv/aether-trainer:latest' });
     expect(() => validateSetupOptions({ image: 'ghcr.io/a; rm -rf /' })).toThrow();
     expect(() => validateSetupOptions({ image: '--evil-flag' })).toThrow();
     expect(() => validateSetupOptions({ image: 'bad image $(id)' })).toThrow();
