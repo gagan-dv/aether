@@ -4,6 +4,7 @@ set -euo pipefail
 DEFAULT_IMAGE="ghcr.io/gagan-dv/aether-trainer:latest"
 IMAGE="${AETHER_TRAINER_IMAGE:-$DEFAULT_IMAGE}"
 CHECK_ONLY=0
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
   cat <<'EOF'
@@ -13,7 +14,8 @@ Checks or installs Aether Linux GPU worker prerequisites:
   1. NVIDIA GPU driver (nvidia-smi)
   2. Docker Engine and tailscaled (installed without logging in to SaaS Tailscale)
   3. NVIDIA Container Toolkit configured for Docker
-  4. GHCR trainer image pull
+  4. Dedicated Python worker virtualenv (docker, httpx, nvidia-ml-py, pydantic-settings)
+  5. GHCR trainer image pull
 
 Options:
   --check-only     Inspect prerequisites without installing or pulling anything.
@@ -85,6 +87,48 @@ install_apt_prerequisites() {
   apt-get install -y --no-install-recommends ca-certificates curl gnupg lsb-release
 }
 
+resolve_worker_dir() {
+  if [[ -f "/opt/Aether/resources/worker/agent.py" ]]; then
+    printf '%s\n' "/opt/Aether/resources/worker"
+    return 0
+  fi
+  local sibling_worker
+  sibling_worker="$(dirname "$SCRIPT_DIR")/worker"
+  if [[ -f "${sibling_worker}/agent.py" ]]; then
+    printf '%s\n' "$sibling_worker"
+    return 0
+  fi
+  return 1
+}
+
+resolve_invoking_user_and_home() {
+  INVOKING_USER=""
+  INVOKING_HOME="${HOME:-/tmp}"
+  if [[ -n "${PKEXEC_UID:-}" ]]; then
+    local entry
+    entry="$(getent passwd "$PKEXEC_UID" || true)"
+    if [[ -n "$entry" ]]; then
+      INVOKING_USER="$(printf '%s' "$entry" | cut -d: -f1)"
+      INVOKING_HOME="$(printf '%s' "$entry" | cut -d: -f6)"
+      return 0
+    fi
+  fi
+  if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
+    local entry
+    entry="$(getent passwd "$SUDO_USER" || true)"
+    if [[ -n "$entry" ]]; then
+      INVOKING_USER="$SUDO_USER"
+      INVOKING_HOME="$(printf '%s' "$entry" | cut -d: -f6)"
+      return 0
+    fi
+  fi
+}
+
+venv_has_worker_deps() {
+  local py="$1"
+  [[ -x "$py" ]] && "$py" -c "import docker, httpx, pynvml, pydantic_settings" >/dev/null 2>&1
+}
+
 ensure_docker() {
   if command -v docker >/dev/null 2>&1; then
     mark_ok "docker"
@@ -97,7 +141,7 @@ ensure_docker() {
       printf '[ERROR] Automatic Docker installation currently supports Debian/Ubuntu (apt-get) only.\n' >&2
       exit 1
     fi
-    log_progress 25 "Installing Docker Engine..."
+    log_progress 22 "Installing Docker Engine..."
     install_apt_prerequisites
     apt-get install -y docker.io
     if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
@@ -137,7 +181,7 @@ ensure_tailscaled() {
     printf '[ERROR] Automatic tailscaled installation currently supports Debian/Ubuntu (apt-get) only.\n' >&2
     exit 1
   fi
-  log_progress 45 "Installing tailscaled (without SaaS login)..."
+  log_progress 38 "Installing tailscaled (without SaaS login)..."
   install_apt_prerequisites
   if [[ -r /etc/os-release ]]; then
     # shellcheck disable=SC1091
@@ -178,7 +222,7 @@ ensure_nvidia_toolkit() {
     exit 1
   fi
   if ! command -v nvidia-ctk >/dev/null 2>&1; then
-    log_progress 60 "Installing NVIDIA Container Toolkit..."
+    log_progress 55 "Installing NVIDIA Container Toolkit..."
     install_apt_prerequisites
     install -m 0755 -d /usr/share/keyrings
     curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey \
@@ -189,12 +233,105 @@ ensure_nvidia_toolkit() {
     apt-get update -y
     apt-get install -y nvidia-container-toolkit
   fi
-  log_progress 72 "Configuring Docker NVIDIA runtime..."
+  log_progress 65 "Configuring Docker NVIDIA runtime..."
   nvidia-ctk runtime configure --runtime=docker
   if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
     systemctl restart docker
   fi
   mark_ok "nvidia-container-toolkit"
+}
+
+ensure_worker_venv() {
+  resolve_invoking_user_and_home
+  local worker_dir=""
+  worker_dir="$(resolve_worker_dir || true)"
+  local primary_venv=""
+  if [[ -n "$worker_dir" ]]; then
+    primary_venv="${worker_dir}/.venv"
+  else
+    primary_venv="/opt/Aether/resources/worker/.venv"
+  fi
+  local fallback_venv="${INVOKING_HOME}/.local/share/aether/worker-venv"
+
+  if venv_has_worker_deps "${primary_venv}/bin/python" || venv_has_worker_deps "${fallback_venv}/bin/python"; then
+    mark_ok "worker-venv"
+    return 0
+  fi
+
+  if [[ "$CHECK_ONLY" -eq 1 ]]; then
+    mark_missing "worker-venv"
+    return 0
+  fi
+
+  require_root_for_install
+  umask 022
+
+  local target_venv="$primary_venv"
+  local use_fallback=0
+  local target_parent
+  target_parent="$(dirname "$primary_venv")"
+  if [[ ! -d "$target_parent" || ! -w "$target_parent" ]]; then
+    target_venv="$fallback_venv"
+    use_fallback=1
+    mkdir -p "$(dirname "$target_venv")"
+  fi
+
+  if ! command -v python3 >/dev/null 2>&1; then
+    if ! command -v apt-get >/dev/null 2>&1; then
+      printf '[ERROR] python3 is required to create the Aether worker environment.\n' >&2
+      exit 1
+    fi
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -y
+    apt-get install -y --no-install-recommends python3 python3-venv python3-pip
+  elif ! command -v uv >/dev/null 2>&1; then
+    if ! python3 -c "import venv, ensurepip" >/dev/null 2>&1; then
+      if command -v apt-get >/dev/null 2>&1; then
+        log_progress 75 "Installing python3-venv and pip..."
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -y
+        apt-get install -y --no-install-recommends python3-venv python3-pip
+      else
+        printf '[ERROR] python3-venv / ensurepip is missing. Install python3-venv or uv first.\n' >&2
+        exit 1
+      fi
+    fi
+  fi
+
+  local req_file=""
+  if [[ -n "$worker_dir" && -f "${worker_dir}/requirements.txt" ]]; then
+    req_file="${worker_dir}/requirements.txt"
+  fi
+
+  log_progress 78 "Creating worker Python virtualenv at ${target_venv}..."
+  if command -v uv >/dev/null 2>&1; then
+    uv venv --allow-existing "$target_venv"
+    if [[ -n "$req_file" ]]; then
+      uv pip install --python "${target_venv}/bin/python" -r "$req_file"
+    else
+      uv pip install --python "${target_venv}/bin/python" \
+        "docker>=7.1.0" "httpx>=0.28.1" "nvidia-ml-py>=12.570.86" "pydantic-settings>=2.8.1"
+    fi
+  else
+    python3 -m venv "$target_venv"
+    "${target_venv}/bin/python" -m pip install --upgrade pip
+    if [[ -n "$req_file" ]]; then
+      "${target_venv}/bin/python" -m pip install -r "$req_file"
+    else
+      "${target_venv}/bin/python" -m pip install \
+        "docker>=7.1.0" "httpx>=0.28.1" "nvidia-ml-py>=12.570.86" "pydantic-settings>=2.8.1"
+    fi
+  fi
+
+  if [[ "$use_fallback" -eq 1 && "$(id -u)" -eq 0 && -n "$INVOKING_USER" ]]; then
+    chown -R "${INVOKING_USER}:${INVOKING_USER}" "$(dirname "$target_venv")"
+  fi
+
+  if ! venv_has_worker_deps "${target_venv}/bin/python"; then
+    printf '[ERROR] Worker virtualenv verification failed (missing docker/httpx/pynvml/pydantic_settings).\n' >&2
+    exit 1
+  fi
+  mark_ok "worker-venv"
 }
 
 ensure_trainer_image() {
@@ -207,7 +344,7 @@ ensure_trainer_image() {
     return 0
   fi
   require_root_for_install
-  log_progress 85 "Pulling trainer image ${IMAGE}..."
+  log_progress 92 "Pulling trainer image ${IMAGE}..."
   if ! docker pull "$IMAGE"; then
     printf '[ERROR] Failed to pull trainer image %s. Confirm network access and that the GHCR package is published.\n' "$IMAGE" >&2
     exit 1
@@ -216,7 +353,7 @@ ensure_trainer_image() {
 }
 
 # Step 1: Verify NVIDIA GPU driver
-log_step "1/4" "Checking NVIDIA GPU driver..."
+log_step "1/5" "Checking NVIDIA GPU driver..."
 log_progress 10 "Checking NVIDIA GPU availability..."
 if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi >/dev/null 2>&1; then
   printf '[NO_GPU] No NVIDIA GPU or working driver detected (nvidia-smi unavailable). GPU sharing was skipped.\n'
@@ -224,21 +361,26 @@ if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi >/dev/null 2>&1; then
   exit 0
 fi
 mark_ok "nvidia-smi"
-log_progress 20 "NVIDIA GPU detected."
+log_progress 15 "NVIDIA GPU detected."
 
 # Step 2: Docker Engine & tailscaled
-log_step "2/4" "Checking Docker Engine and tailscaled..."
+log_step "2/5" "Checking Docker Engine and tailscaled..."
 ensure_docker
 ensure_tailscaled
-log_progress 50 "Docker Engine and tailscaled check complete."
+log_progress 45 "Docker Engine and tailscaled check complete."
 
 # Step 3: NVIDIA Container Toolkit
-log_step "3/4" "Configuring NVIDIA Container Toolkit..."
+log_step "3/5" "Configuring NVIDIA Container Toolkit..."
 ensure_nvidia_toolkit
-log_progress 78 "NVIDIA Container Toolkit check complete."
+log_progress 70 "NVIDIA Container Toolkit check complete."
 
-# Step 4: Trainer image
-log_step "4/4" "Checking trainer image ${IMAGE}..."
+# Step 4: Dedicated Python worker virtualenv
+log_step "4/5" "Setting up Python worker environment..."
+ensure_worker_venv
+log_progress 85 "Python worker environment check complete."
+
+# Step 5: Trainer image
+log_step "5/5" "Checking trainer image ${IMAGE}..."
 ensure_trainer_image
 
 if [[ "$CHECK_ONLY" -eq 1 ]]; then

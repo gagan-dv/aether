@@ -1,0 +1,4 @@
+docker>=7.1.0
+httpx>=0.28.1
+nvidia-ml-py>=12.570.86
+pydantic-settings>=2.8.1

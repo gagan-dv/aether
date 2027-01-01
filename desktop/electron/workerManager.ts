@@ -1,5 +1,6 @@
 import { spawn, type SpawnOptions } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 export interface WorkerStartOptions {
@@ -112,21 +113,30 @@ export function createNodeWorkerHostAdapter(
         if (!fs.existsSync(agentScript)) {
           continue;
         }
-        const venvPython =
-          platform === 'win32'
-            ? path.join(dir, '.venv', 'Scripts', 'python.exe')
-            : path.join(dir, '.venv', 'bin', 'python');
-        const venvPython3 = path.join(dir, '.venv', 'bin', 'python3');
-
-        const pythonBin =
-          env.AETHER_PYTHON?.trim() ||
-          (fs.existsSync(venvPython)
-            ? venvPython
-            : fs.existsSync(venvPython3)
-              ? venvPython3
-              : platform === 'win32'
-                ? 'python'
-                : 'python3');
+        const envPython = env.AETHER_PYTHON?.trim();
+        let pythonBin = platform === 'win32' ? 'python' : 'python3';
+        if (envPython) {
+          pythonBin = envPython;
+        } else {
+          const homeDir = env.HOME?.trim() || os.homedir();
+          const pythonCandidates =
+            platform === 'win32'
+              ? [path.join(dir, '.venv', 'Scripts', 'python.exe')]
+              : options.isPackaged
+                ? [
+                    path.join(dir, '.venv', 'bin', 'python'),
+                    '/opt/Aether/resources/worker/.venv/bin/python',
+                    path.join(homeDir, '.local', 'share', 'aether', 'worker-venv', 'bin', 'python'),
+                  ]
+                : [
+                    path.join(dir, '.venv', 'bin', 'python'),
+                    path.join(dir, '.venv', 'bin', 'python3'),
+                  ];
+          const foundPython = pythonCandidates.find((candidate) => fs.existsSync(candidate));
+          if (foundPython) {
+            pythonBin = foundPython;
+          }
+        }
 
         return { workerDir: dir, agentScript, pythonBin };
       }

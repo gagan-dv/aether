@@ -236,7 +236,7 @@ describe('ManagedWorkerController with injected WorkerHostAdapter', () => {
         resourcesPath: resourcesDir,
         cwd: () => path.join(tmpRoot, 'cwd'),
         platform: 'linux',
-        env: {},
+        env: { HOME: path.join(tmpRoot, 'home') },
       });
 
       const resolved = adapter.resolveWorkerPaths();
@@ -245,6 +245,38 @@ describe('ManagedWorkerController with injected WorkerHostAdapter', () => {
         agentScript: path.join(packagedWorkerDir, 'agent.py'),
         pythonBin: 'python3',
       });
+
+      // Fallback user venv is picked when packaged .venv is absent.
+      const fallbackPython = path.join(
+        tmpRoot,
+        'home',
+        '.local',
+        'share',
+        'aether',
+        'worker-venv',
+        'bin',
+        'python',
+      );
+      fs.mkdirSync(path.dirname(fallbackPython), { recursive: true });
+      fs.writeFileSync(fallbackPython, '');
+      expect(adapter.resolveWorkerPaths()?.pythonBin).toBe(fallbackPython);
+
+      // Packaged worker/.venv/bin/python takes priority over fallback user venv.
+      const packagedPython = path.join(packagedWorkerDir, '.venv', 'bin', 'python');
+      fs.mkdirSync(path.dirname(packagedPython), { recursive: true });
+      fs.writeFileSync(packagedPython, '');
+      expect(adapter.resolveWorkerPaths()?.pythonBin).toBe(packagedPython);
+
+      // Explicit AETHER_PYTHON takes priority over all venv paths.
+      const envOverrideAdapter = createNodeWorkerHostAdapter({
+        isPackaged: true,
+        getAppPath: () => path.join(resourcesDir, 'app.asar'),
+        resourcesPath: resourcesDir,
+        cwd: () => path.join(tmpRoot, 'cwd'),
+        platform: 'linux',
+        env: { HOME: path.join(tmpRoot, 'home'), AETHER_PYTHON: '/custom/bin/python3' },
+      });
+      expect(envOverrideAdapter.resolveWorkerPaths()?.pythonBin).toBe('/custom/bin/python3');
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
